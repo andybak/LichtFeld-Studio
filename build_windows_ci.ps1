@@ -72,7 +72,7 @@ Options:
   -PinnedToolsRoot <path>             Where the pinned PowerShell/CMake copies live (default: %LOCALAPPDATA%\LichtFeld\pinned-tools)
   -RefreshPinnedTools                 Re-copy the pinned PowerShell/CMake from the current system installs
   -RebuildDependencies                Force the vcpkg manifest install even if the dependency fingerprint is unchanged
-  -PruneBinaryCacheDays <n>           Delete vcpkg binary-cache entries older than n days (0 = keep everything)
+  -PruneBinaryCacheDays <n>           After success, prune archives older than n days except installed versions (0 = keep all)
   -PlanOnly                          Inspect dependencies and stop before configure
   -CachedDependenciesOnly            Require cached vcpkg binaries and preserve build outputs on failure
   -VcpkgVersionsDirectory <path>     Use a matching version index inside the vcpkg repository
@@ -918,12 +918,13 @@ function Clear-StaleBinaryCacheEntries {
             continue
         }
 
+        $directory = $Matches['path'].Trim().Trim('"')
         $modifiers = $Matches['modifiers']
         if ($modifiers -notmatch 'write') {
             continue
         }
 
-        $cachePaths.Add($Matches['path'].Trim().Trim('"'))
+        $cachePaths.Add($directory)
     }
 
     foreach ($cachePath in ($cachePaths | Select-Object -Unique)) {
@@ -931,14 +932,19 @@ function Clear-StaleBinaryCacheEntries {
             continue
         }
 
+        $status = Join-Path $VcpkgInstalledDirectory 'vcpkg\status'
+        if (!(Test-Path -LiteralPath $status)) { continue }
+        $active = @(Select-String -LiteralPath $status -Pattern '^Abi: [0-9a-f]{64}$' |
+            ForEach-Object { $_.Line.Substring(5) })
+        if (!$active.Count) { continue }
         $stale = @(Get-ChildItem -LiteralPath $cachePath -Recurse -File -Filter '*.zip' -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -lt $cutoff })
+            Where-Object { $_.BaseName -match '^[0-9a-f]{64}$' -and $_.BaseName -notin $active -and $_.LastWriteTime -lt $cutoff })
         if ($stale.Count -eq 0) {
             continue
         }
 
         $staleBytes = ($stale | Measure-Object -Sum Length).Sum
-        $stale | Remove-Item -Force
+        foreach ($archive in $stale) { Remove-Item -LiteralPath $archive.FullName -Force }
         Write-Host ("Pruned {0} binary-cache entries older than {1} days ({2:N2} GB) from {3}" -f $stale.Count, $Days, ($staleBytes / 1GB), $cachePath)
     }
 }
@@ -1180,11 +1186,6 @@ $vcpkgTripletsDirectory = Join-Path $BuildDirectory 'vcpkg-triplets'
 $tripletFile = Write-VcpkgOverlayTriplet -TripletsDirectory $vcpkgTripletsDirectory -TargetTriplet $vcpkgTargetTriplet -PlatformToolset $vcpkgPlatformToolset
 Write-Host "vcpkg overlay triplet: $tripletFile"
 
-if ($PruneBinaryCacheDays -gt 0) {
-    Write-Section 'Binary cache pruning'
-    Clear-StaleBinaryCacheEntries -Days $PruneBinaryCacheDays -BinarySources $env:VCPKG_BINARY_SOURCES
-}
-
 Write-Section 'Dependency cache'
 $dependencyFingerprintFile = Join-Path (Join-Path $PinnedToolsRoot 'state') ("{0}-{1}.deps-fingerprint" -f (Split-Path -Leaf $ProjectRoot), (Get-StringSha256 -Value $ProjectRoot).Substring(0, 8))
 $dependencyFingerprint = Get-StringSha256 -Value (@(
@@ -1410,6 +1411,10 @@ if (-not $SkipPackage) {
     Write-Host "Checksum path: $checksumPath"
 }
 
+if ($PruneBinaryCacheDays -gt 0) {
+    Write-Section 'Binary cache pruning'
+    Clear-StaleBinaryCacheEntries -Days $PruneBinaryCacheDays -BinarySources $env:VCPKG_BINARY_SOURCES
+}
 Write-Section 'Dependency Cleanup'
 foreach ($transientPath in @($vcpkgBuildtreesDirectory, $vcpkgPackagesDirectory)) {
     if (Test-Path -LiteralPath $transientPath) {

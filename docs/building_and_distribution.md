@@ -160,6 +160,11 @@ remove superseded packages before a cache miss stops the build. Use a separate
 `-MaxBuildSteps` checks Ninja's planned steps after configuration and dependency
 installation. Omit both limits to allow a full build.
 
+Use `-PruneBinaryCacheDays 90` to remove archives older than 90 days from
+writable local vcpkg binary caches after a successful build. The helper keeps
+archives matching the current installation. Other projects sharing the cache
+may still need older archives. Pruning is disabled by default.
+
 When multiple Visual Studio generations are installed, the helper generates a
 build-local overlay triplet that pins vcpkg to the same MSVC toolset selected
 for the application. It never edits the shared vcpkg checkout.
