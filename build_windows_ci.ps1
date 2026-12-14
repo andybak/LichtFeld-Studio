@@ -22,8 +22,11 @@ param(
     [string]$PinnedToolsRoot,
     [switch]$RefreshPinnedTools,
     [switch]$RebuildDependencies,
+    [switch]$PlanOnly,
+    [switch]$CachedDependenciesOnly,
     [string]$VcpkgVersionsDirectory,
     [string]$DependencyCacheRoot,
+    [int]$MaxBuildSteps = -1,
     [int]$PruneBinaryCacheDays = 0,
     [switch]$Help
 )
@@ -70,8 +73,11 @@ Options:
   -RefreshPinnedTools                 Re-copy the pinned PowerShell/CMake from the current system installs
   -RebuildDependencies                Force the vcpkg manifest install even if the dependency fingerprint is unchanged
   -PruneBinaryCacheDays <n>           Delete vcpkg binary-cache entries older than n days (0 = keep everything)
+  -PlanOnly                          Inspect dependencies and stop before configure
+  -CachedDependenciesOnly            Require cached vcpkg binaries and preserve build outputs on failure
   -VcpkgVersionsDirectory <path>     Use a matching version index inside the vcpkg repository
   -DependencyCacheRoot <path>        Store dependency downloads and vcpkg temporary files here
+  -MaxBuildSteps <n>                 Stop if Ninja plans more than n steps (-1 disables)
   -Help                               Show this message
 
 Examples:
@@ -858,7 +864,16 @@ function Invoke-VcpkgPlanProbe {
     )
 
     $logPath = Join-Path $env:TEMP ('lfs-vcpkg-plan-' + [guid]::NewGuid().ToString('N') + '.log')
+    # Match the Windows release features selected by CMakeLists.txt.
     $probeOptions = $planOptions + @("--x-buildtrees-root=$vcpkgBuildtreesDirectory", "--x-packages-root=$vcpkgPackagesDirectory")
+    $cachePath = Join-Path $BuildDirectory 'CMakeCache.txt'
+    $hasCache = Test-Path -LiteralPath $cachePath
+    if (!$hasCache -or (Select-String -LiteralPath $cachePath -Quiet -Pattern '^LFS_(GRAPHICS_BACKEND:STRING=Vulkan|TENSOR_VULKAN:BOOL=ON)$')) {
+        $probeOptions += '--x-feature=vulkan'
+        if ($Configuration -eq 'Debug' -or ($hasCache -and (Select-String -LiteralPath $cachePath -Quiet -Pattern '^LFS_ENABLE_VULKAN_VALIDATION:BOOL=ON$'))) {
+            $probeOptions += '--x-feature=vulkan-validation'
+        }
+    }
     $command = '"{0}" install --triplet {1} --host-triplet {2} --overlay-triplets "{3}" --dry-run --x-install-root="{4}" --downloads-root="{5}" {6} > "{7}" 2>&1' -f `
         $VcpkgExe, $TargetTriplet, $HostTriplet, $OverlayTripletsDirectory, $env:VCPKG_INSTALLED_DIR, $vcpkgDownloadsDirectory, (Join-CmdArguments -Arguments $probeOptions), $logPath
 
@@ -874,6 +889,7 @@ function Invoke-VcpkgPlanProbe {
     }
 
     $planLines = Get-Content -LiteralPath $logPath
+    if ($probeFailed) { $planLines | Select-Object -First 5 | ForEach-Object { Write-Warning $_ } }
     Remove-Item -LiteralPath $logPath -Force
 
     return [pscustomobject]@{
@@ -928,6 +944,9 @@ function Clear-StaleBinaryCacheEntries {
 }
 
 $script:ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ($PlanOnly -and ($Clean -or $CleanDependencies -or $PruneBinaryCacheDays -gt 0 -or $RefreshPinnedTools)) {
+    throw 'PlanOnly cannot be combined with cleanup or tool replacement.'
+}
 Set-Location $ProjectRoot
 
 $BuildDirectory = Resolve-AbsolutePath -BasePath $ProjectRoot -Path $BuildDirectory
@@ -1212,11 +1231,15 @@ if ($VcpkgVersionsDirectory) {
     }
     $planOptions += "--x-builtin-registry-versions-dir=$VcpkgVersionsDirectory"
 }
+if ($CachedDependenciesOnly) { $planOptions += @('--only-binarycaching', '--no-downloads') }
 if (-not $reuseInstalledDependencies) {
     Write-Section 'Dependency preflight'
     $planProbe = Invoke-VcpkgPlanProbe -VcpkgExe $vcpkgExe -VcVarsPath $vcVarsPath -WorkingDirectory $ProjectRoot `
         -TargetTriplet $vcpkgTargetTriplet -HostTriplet $vcpkgHostTriplet -OverlayTripletsDirectory $vcpkgTripletsDirectory `
         -ToolsetVersion $msvcToolsetVersion -WindowsSdkInfo $windowsSdkInfo
+    if (($PlanOnly -or $CachedDependenciesOnly) -and ($null -eq $planProbe -or $planProbe.Failed)) {
+        throw 'Unable to resolve the dependency plan. Stopped before configure.'
+    }
     if ($null -eq $planProbe) {
         Write-Host 'Dependency preflight produced no output; continuing with the configure step.' -ForegroundColor Yellow
     } else {
@@ -1232,6 +1255,7 @@ if (-not $reuseInstalledDependencies) {
     }
 }
 
+if ($PlanOnly) { return }
 New-Item -ItemType Directory -Force -Path $PackageOutputDirectory | Out-Null
 
 $configureArguments = @(
@@ -1259,6 +1283,11 @@ $configureArguments = @(
 
 if ($DependencyCacheRoot) {
     $configureArguments += "-DLFS_DOWNLOAD_CACHE_DIR=$workRoot\lichtfeld"
+}
+if ($CachedDependenciesOnly) {
+    $configureArguments += '-DFETCHCONTENT_FULLY_DISCONNECTED=ON'
+} elseif ($DependencyCacheRoot) {
+    $configureArguments += '-DFETCHCONTENT_FULLY_DISCONNECTED=OFF'
 }
 $configureCommand = (Join-CmdArguments -Arguments @($cmakePath)) + ' ' + (Join-CmdArguments -Arguments $configureArguments)
 $retryablePatterns = @(
@@ -1293,7 +1322,7 @@ for ($attempt = 1; $attempt -le 3; $attempt++) {
             }
         }
 
-        if ($DependencyCacheRoot -or -not $shouldRetry -or $attempt -eq 3) {
+        if ($CachedDependenciesOnly -or $DependencyCacheRoot -or -not $shouldRetry -or $attempt -eq 3) {
             throw
         }
 
@@ -1315,6 +1344,25 @@ if (-not $reuseInstalledDependencies) {
 }
 
 Write-Section 'Build'
+if ($MaxBuildSteps -ge 0) {
+    $env:NINJA_STATUS = '[%f/%t] '
+    # A normal dry run stops at CMake's always-dirty glob check. Inspect the
+    # freshly configured graph under another name to see the actual build.
+    $snapshot = Join-Path $BuildDirectory "preview-$([guid]::NewGuid()).ninja"
+    Copy-Item -LiteralPath (Join-Path $BuildDirectory 'build.ninja') -Destination $snapshot
+    try {
+        $preview = @(& $ninjaPath -C $BuildDirectory -n -f $snapshot)
+        if ($LASTEXITCODE -ne 0 -or $preview -match 'Re-running CMake') {
+            throw 'Ninja could not produce a final build plan.'
+        }
+    } finally {
+        Remove-Item -LiteralPath $snapshot
+    }
+    $steps = @($preview -match '^\[\d+/\d+\]').Count
+    if (!$steps -and !($preview -match 'no work to do')) { throw 'Unrecognized Ninja plan.' }
+    Write-Host "Ninja plans $steps steps (limit $MaxBuildSteps)."
+    if ($steps -gt $MaxBuildSteps) { throw 'Build stopped before compilation.' }
+}
 $buildArguments = @('--build', $BuildDirectory, '-j', '%NUMBER_OF_PROCESSORS%')
 $buildCommand = (Join-CmdArguments -Arguments @($cmakePath)) + ' ' + (Join-CmdArguments -Arguments $buildArguments)
 Invoke-VcCommand -VcVarsPath $vcVarsPath -WorkingDirectory $ProjectRoot -Command $buildCommand -ToolsetVersion $msvcToolsetVersion -WindowsSdkInfo $windowsSdkInfo

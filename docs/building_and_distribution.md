@@ -141,6 +141,25 @@ where vcpkg reads and writes binary archives. If the local vcpkg checkout
 predates the manifest baseline, `-VcpkgVersionsDirectory` can point to a
 matching version index inside that vcpkg repository.
 
+To preview the release dependencies, run the first command below. Run the
+second when you are ready to update the installed tree and build.
+
+```powershell
+$cache = Join-Path $HOME 'LichtFeldCache'
+.\build_windows_ci.ps1 -DependencyCacheRoot $cache -PlanOnly
+.\build_windows_ci.ps1 -DependencyCacheRoot $cache -CachedDependenciesOnly -MaxBuildSteps 100
+```
+
+`-PlanOnly` stops before CMake configuration. Add `-RebuildDependencies` to
+force a fresh dependency preview even when the saved fingerprint matches.
+The preview lists package changes without checking binary availability.
+
+`-CachedDependenciesOnly` requires cached vcpkg binaries. Installation can
+remove superseded packages before a cache miss stops the build. Use a separate
+`-VcpkgInstalledDirectory` if you need to preserve the previous installation.
+`-MaxBuildSteps` checks Ninja's planned steps after configuration and dependency
+installation. Omit both limits to allow a full build.
+
 When multiple Visual Studio generations are installed, the helper generates a
 build-local overlay triplet that pins vcpkg to the same MSVC toolset selected
 for the application. It never edits the shared vcpkg checkout.
