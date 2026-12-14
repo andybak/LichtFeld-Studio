@@ -131,13 +131,15 @@ installed tree so dependencies are not rebuilt after every clean app build. Use
 needs to be discarded.
 
 The helper builds both target and host ports with the Release-only
-`x64-windows-release` triplet. It retains the installed dependency tree and
-compressed binary packages for reuse. After a successful build it removes
-downloaded vcpkg sources/tools, build trees, and package staging directories;
-the binary packages are sufficient to restore the unchanged dependency tree
-without recompiling it. Set `VCPKG_ROOT`,
-`VCPKG_INSTALLED_DIR`, or `VCPKG_BINARY_SOURCES` when those retained files
-should live somewhere other than their defaults.
+`x64-windows-release` triplet. It keeps installed packages, binary archives,
+downloaded sources and tools for reuse. After a successful build it removes
+temporary vcpkg build trees and package staging directories.
+
+Use `-DependencyCacheRoot` to place downloads and temporary build files on
+a drive with room for them. Set `VCPKG_BINARY_SOURCES` separately to choose
+where vcpkg reads and writes binary archives. If the local vcpkg checkout
+predates the manifest baseline, `-VcpkgVersionsDirectory` can point to a
+matching version index inside that vcpkg repository.
 
 When multiple Visual Studio generations are installed, the helper generates a
 build-local overlay triplet that pins vcpkg to the same MSVC toolset selected

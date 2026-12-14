@@ -22,6 +22,8 @@ param(
     [string]$PinnedToolsRoot,
     [switch]$RefreshPinnedTools,
     [switch]$RebuildDependencies,
+    [string]$VcpkgVersionsDirectory,
+    [string]$DependencyCacheRoot,
     [int]$PruneBinaryCacheDays = 0,
     [switch]$Help
 )
@@ -68,6 +70,8 @@ Options:
   -RefreshPinnedTools                 Re-copy the pinned PowerShell/CMake from the current system installs
   -RebuildDependencies                Force the vcpkg manifest install even if the dependency fingerprint is unchanged
   -PruneBinaryCacheDays <n>           Delete vcpkg binary-cache entries older than n days (0 = keep everything)
+  -VcpkgVersionsDirectory <path>     Use a matching version index inside the vcpkg repository
+  -DependencyCacheRoot <path>        Store dependency downloads and vcpkg temporary files here
   -Help                               Show this message
 
 Examples:
@@ -854,8 +858,9 @@ function Invoke-VcpkgPlanProbe {
     )
 
     $logPath = Join-Path $env:TEMP ('lfs-vcpkg-plan-' + [guid]::NewGuid().ToString('N') + '.log')
-    $command = '"{0}" install --triplet {1} --host-triplet {2} --overlay-triplets "{3}" --dry-run > "{4}" 2>&1' -f `
-        $VcpkgExe, $TargetTriplet, $HostTriplet, $OverlayTripletsDirectory, $logPath
+    $probeOptions = $planOptions + @("--x-buildtrees-root=$vcpkgBuildtreesDirectory", "--x-packages-root=$vcpkgPackagesDirectory")
+    $command = '"{0}" install --triplet {1} --host-triplet {2} --overlay-triplets "{3}" --dry-run --x-install-root="{4}" --downloads-root="{5}" {6} > "{7}" 2>&1' -f `
+        $VcpkgExe, $TargetTriplet, $HostTriplet, $OverlayTripletsDirectory, $env:VCPKG_INSTALLED_DIR, $vcpkgDownloadsDirectory, (Join-CmdArguments -Arguments $probeOptions), $logPath
 
     $probeFailed = $false
     try {
@@ -1130,13 +1135,17 @@ if ([string]::IsNullOrWhiteSpace($configuredBinarySources)) {
     $env:VCPKG_BINARY_SOURCES = $configuredBinarySources
 }
 Write-Host "vcpkg binary sources: $($env:VCPKG_BINARY_SOURCES)"
-$vcpkgBuildtreesDirectory = Join-Path $env:LOCALAPPDATA 'vcpkg\buildtrees\lichtfeld'
+$workRoot = Join-Path $env:LOCALAPPDATA 'vcpkg'
+if ($DependencyCacheRoot) {
+    $workRoot = Resolve-AbsolutePath -BasePath $ProjectRoot -Path $DependencyCacheRoot
+}
+$vcpkgBuildtreesDirectory = Join-Path $workRoot 'buildtrees\lichtfeld'
 New-Item -ItemType Directory -Force -Path $vcpkgBuildtreesDirectory | Out-Null
 Write-Host "vcpkg transient build trees: $vcpkgBuildtreesDirectory"
-$vcpkgPackagesDirectory = Join-Path $env:LOCALAPPDATA 'vcpkg\packages\lichtfeld'
+$vcpkgPackagesDirectory = Join-Path $workRoot 'packages\lichtfeld'
 New-Item -ItemType Directory -Force -Path $vcpkgPackagesDirectory | Out-Null
 Write-Host "vcpkg transient package staging: $vcpkgPackagesDirectory"
-$vcpkgDownloadsDirectory = Join-Path $env:LOCALAPPDATA 'vcpkg\downloads\lichtfeld'
+$vcpkgDownloadsDirectory = Join-Path $workRoot 'downloads\lichtfeld'
 New-Item -ItemType Directory -Force -Path $vcpkgDownloadsDirectory | Out-Null
 Write-Host "vcpkg downloads and tools: $vcpkgDownloadsDirectory"
 $vcpkgTargetTriplet = 'x64-windows-release'
@@ -1196,6 +1205,13 @@ if ($RebuildDependencies) {
 
 $manifestInstallValue = if ($reuseInstalledDependencies) { 'OFF' } else { 'ON' }
 
+$planOptions = @('--no-print-usage')
+if ($VcpkgVersionsDirectory) {
+    if (-not (Test-Path -LiteralPath (Join-Path $VcpkgVersionsDirectory 'baseline.json'))) {
+        throw "Missing vcpkg version index at $VcpkgVersionsDirectory"
+    }
+    $planOptions += "--x-builtin-registry-versions-dir=$VcpkgVersionsDirectory"
+}
 if (-not $reuseInstalledDependencies) {
     Write-Section 'Dependency preflight'
     $planProbe = Invoke-VcpkgPlanProbe -VcpkgExe $vcpkgExe -VcVarsPath $vcVarsPath -WorkingDirectory $ProjectRoot `
@@ -1233,7 +1249,7 @@ $configureArguments = @(
     "-DCUDAToolkit_ROOT=$resolvedCudaPath",
     "-DCUDNN_ROOT_DIR=$resolvedCudnnRoot",
     '-DCMAKE_INSTALL_MESSAGE=LAZY',
-    "-DVCPKG_INSTALL_OPTIONS=--x-buildtrees-root=$vcpkgBuildtreesDirectory;--x-packages-root=$vcpkgPackagesDirectory;--downloads-root=$vcpkgDownloadsDirectory;--clean-buildtrees-after-build;--clean-packages-after-build;--no-print-usage",
+    "-DVCPKG_INSTALL_OPTIONS=--x-buildtrees-root=$vcpkgBuildtreesDirectory;--x-packages-root=$vcpkgPackagesDirectory;--downloads-root=$vcpkgDownloadsDirectory;--clean-buildtrees-after-build;--clean-packages-after-build;$($planOptions -join ';')",
     '-DBUILD_PORTABLE=ON',
     '-DBUILD_PYTHON_STUBS=OFF',
     '-DCUDA_DEVICE_DEBUG=OFF',
@@ -1241,6 +1257,9 @@ $configureArguments = @(
     "-DZ_VCPKG_POWERSHELL_PATH=$($pinnedPowerShell.Path)"
 )
 
+if ($DependencyCacheRoot) {
+    $configureArguments += "-DLFS_DOWNLOAD_CACHE_DIR=$workRoot\lichtfeld"
+}
 $configureCommand = (Join-CmdArguments -Arguments @($cmakePath)) + ' ' + (Join-CmdArguments -Arguments $configureArguments)
 $retryablePatterns = @(
     'status code 5\d\d',
@@ -1274,7 +1293,7 @@ for ($attempt = 1; $attempt -le 3; $attempt++) {
             }
         }
 
-        if (-not $shouldRetry -or $attempt -eq 3) {
+        if ($DependencyCacheRoot -or -not $shouldRetry -or $attempt -eq 3) {
             throw
         }
 
@@ -1344,7 +1363,7 @@ if (-not $SkipPackage) {
 }
 
 Write-Section 'Dependency Cleanup'
-foreach ($transientPath in @($vcpkgBuildtreesDirectory, $vcpkgPackagesDirectory, $vcpkgDownloadsDirectory)) {
+foreach ($transientPath in @($vcpkgBuildtreesDirectory, $vcpkgPackagesDirectory)) {
     if (Test-Path -LiteralPath $transientPath) {
         Write-Host "Removing transient vcpkg data: $transientPath"
         Remove-Item -LiteralPath $transientPath -Recurse -Force
