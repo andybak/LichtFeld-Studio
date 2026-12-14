@@ -5,10 +5,12 @@
 #include "core/parameters.hpp"
 #include "core/file_extensions.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/optimization_properties.hpp"
 #include "core/path_utils.hpp"
 #include "core/project_path.hpp"
 #include "core/property_registry.hpp"
+#include <algorithm>
 #include <any>
 #include <array>
 #include <cassert>
@@ -264,9 +266,17 @@ namespace lfs::core {
                         if (loading.contains(key) && !loading.at(key).is_boolean())
                             return std::format("Invalid type for dataset.loading_params.{}; expected boolean", key);
                     }
-                    for (const auto key : {"min_cpu_free_memory_ratio", "min_cpu_free_GB"}) {
+                    for (const auto key : {"min_cpu_free_memory_ratio", "min_cpu_free_GB", "sharpen_amount",
+                                           "sharpen_radius", "sharpen_threshold"}) {
                         if (loading.contains(key) && !loading.at(key).is_number())
                             return std::format("Invalid type for dataset.loading_params.{}; expected number", key);
+                    }
+                    if (loading.contains("sharpen_kernel")) {
+                        const auto& kernel = loading.at("sharpen_kernel");
+                        if (!kernel.is_string() || !sharpen_kernel_from_string(kernel.get<std::string>()))
+                            return std::format("Invalid value {} for dataset.loading_params.sharpen_kernel; expected "
+                                               "usm, laplacian4 or laplacian8",
+                                               kernel.dump());
                     }
                     if (loading.contains("print_status_freq_num") && !is_json_int32(loading.at("print_status_freq_num")))
                         return "Invalid type for dataset.loading_params.print_status_freq_num; expected integer";
@@ -556,7 +566,7 @@ namespace lfs::core {
             }
 
             std::expected<nlohmann::json, std::string> read_json_file(const std::filesystem::path& path) {
-                if (!std::filesystem::exists(path)) {
+                if (!lfs::core::native_fs::exists(path)) {
                     return std::unexpected(std::format("Config file not found: {}", path_to_utf8(path)));
                 }
 
@@ -575,27 +585,80 @@ namespace lfs::core {
             }
         } // namespace
 
-        void OptimizationParameters::scale_steps(const float ratio) {
-            const auto apply = [ratio](const size_t v) {
-                return static_cast<size_t>(std::lround(static_cast<float>(v) * ratio));
-            };
-            iterations = apply(iterations);
-            start_refine = apply(start_refine);
-            stop_refine = apply(stop_refine);
-            reset_every = apply(reset_every);
-            refine_every = apply(refine_every);
-            morton_reorder_interval = apply(morton_reorder_interval);
-            sh_degree_interval = apply(sh_degree_interval);
-            grow_until_iter = apply(grow_until_iter);
-
-            for (auto* steps : {&eval_steps, &save_steps}) {
-                std::set<size_t> unique;
-                for (const auto s : *steps) {
-                    if (const size_t scaled = apply(s); scaled > 0)
-                        unique.insert(scaled);
+        namespace {
+            template <typename Scale>
+            void scale_schedule(OptimizationParameters& p, Scale scale) {
+                const auto interval = [&](size_t v) { return std::max<size_t>(1, scale(v)); };
+                p.iterations = scale(p.iterations);
+                p.start_refine = scale(p.start_refine);
+                p.stop_refine = scale(p.stop_refine);
+                p.reset_every = interval(p.reset_every);
+                p.refine_every = interval(p.refine_every);
+                p.morton_reorder_interval = scale(p.morton_reorder_interval);
+                p.sh_degree_interval = interval(p.sh_degree_interval);
+                p.grow_until_iter = scale(p.grow_until_iter);
+                p.color_variance_warmup_iters = scale(p.color_variance_warmup_iters);
+                for (auto* steps : {&p.eval_steps, &p.save_steps}) {
+                    std::set<size_t> unique;
+                    for (const size_t step : *steps) {
+                        if (const size_t scaled = scale(step); scaled > 0)
+                            unique.insert(scaled);
+                    }
+                    steps->assign(unique.begin(), unique.end());
                 }
-                steps->assign(unique.begin(), unique.end());
             }
+        } // namespace
+
+        void OptimizationParameters::scale_steps(const float ratio) {
+            scale_schedule(*this, [ratio](const size_t step) {
+                const float product = static_cast<float>(step) * ratio;
+                if (!std::isfinite(product) || product >= 0x1p63f || product < -0x1p63f)
+                    return std::numeric_limits<size_t>::max();
+                return static_cast<size_t>(std::llround(product));
+            });
+        }
+
+        OptimizationParameters OptimizationParameters::scaled_to_iterations(const size_t target) const {
+            constexpr uint64_t limit = std::numeric_limits<int>::max();
+            if (!iterations || iterations > limit || !target || target > limit)
+                throw std::invalid_argument("Iteration count is outside the trainer range");
+            const float previous_factor = steps_scaler > 0.0f ? steps_scaler : 1.0f;
+            const double factor = previous_factor * (static_cast<double>(target) / iterations);
+            if (!std::isfinite(factor) || factor > std::numeric_limits<float>::max())
+                throw std::invalid_argument("Step scaling factor is outside the supported range");
+            auto scaled = *this;
+            scaled.steps_scaler = static_cast<float>(factor);
+            const float legacy_ratio = scaled.steps_scaler / previous_factor;
+            const uint64_t half = iterations / 2;
+            // Largest input whose rounded product still fits a signed trainer step.
+            const uint64_t last_reachable = ((limit + 1) * iterations - 1 - half) / target;
+            const auto unreachable = [&](size_t step) { return step > last_reachable; };
+            std::erase_if(scaled.eval_steps, unreachable);
+            std::erase_if(scaled.save_steps, unreachable);
+            scale_schedule(scaled, [&](const size_t step) {
+                if (unreachable(step))
+                    throw std::invalid_argument("Scaled step exceeds the trainer limit");
+                if (step == iterations)
+                    return target;
+                const uint64_t value = (static_cast<uint64_t>(step) * target + half) / iterations;
+                constexpr size_t consecutive_float_integers = size_t{1} << std::numeric_limits<float>::digits;
+                if (std::max({iterations, target, step}) <= consecutive_float_integers && value <= consecutive_float_integers)
+                    return static_cast<size_t>(std::llround(static_cast<float>(step) * legacy_ratio));
+                return static_cast<size_t>(value);
+            });
+            return scaled;
+        }
+
+        float OptimizationParameters::color_variance_weight_at(const int iteration) const {
+            return iteration > 0 && static_cast<size_t>(iteration) > color_variance_warmup_iters
+                       ? color_variance_weight
+                       : 0.0f;
+        }
+
+        int OptimizationParameters::calibration_correction_start_iteration() const {
+            // A scaler of zero or below means no step scaling; the field never starts on the untrained scene.
+            const float scaler = steps_scaler > 0.f ? steps_scaler : 1.f;
+            return std::max(1, static_cast<int>(std::lround(CALIBRATION_CORRECTION_START_ITER * scaler)));
         }
 
         void OptimizationParameters::apply_step_scaling() {
@@ -612,15 +675,19 @@ namespace lfs::core {
         }
 
         int OptimizationParameters::resolved_total_iterations() const {
-            const int base_iters = static_cast<int>(iterations);
-            const int sparse_tail = enable_sparsity ? std::max(0, sparsify_steps) : 0;
-            return base_iters + sparse_tail;
+            uint64_t total = std::min(uint64_t(iterations), uint64_t(std::numeric_limits<int>::max()));
+            if (enable_sparsity)
+                total += uint64_t(std::max(0, popspa_sparsify_steps)) + uint64_t(std::max(0, popspa_refine_steps));
+            return static_cast<int>(std::min(total, uint64_t(std::numeric_limits<int>::max())));
         }
 
         bool OptimizationParameters::normal_supervision_active(const int iter) const {
             if (!use_normal_loss)
                 return false;
-            const float total_f = static_cast<float>(std::max(1, resolved_total_iterations()));
+            const int total = std::max(1, resolved_total_iterations());
+            if (normal_start_fraction == 1.0f)
+                return iter >= total;
+            const float total_f = static_cast<float>(total);
             const int start_iter = static_cast<int>(normal_start_fraction * total_f);
             if (iter < start_iter)
                 return false;
@@ -653,8 +720,8 @@ namespace lfs::core {
                 return ppisp_controller_activation_step;
 
             const float clamped_scaler = std::max(steps_scaler, 1.0f);
-            const int tail_iters = static_cast<int>(std::lround(5000.0f * clamped_scaler));
-            return std::max(0, total_iterations - tail_iters);
+            const double tail = std::round(static_cast<double>(5000.0f * clamped_scaler));
+            return tail >= total_iterations ? 0 : total_iterations - static_cast<int>(tail);
         }
 
         bool is_eval_mask_box(const std::string_view spec) {
@@ -711,6 +778,10 @@ namespace lfs::core {
             return box;
         }
 
+        std::optional<std::array<float, 3>> parse_cropbox_rotation(const std::string_view spec) {
+            return parse_float_list<3>(spec);
+        }
+
         bool is_eval_mask_depth(const std::string_view spec) {
             return spec.starts_with("depth:");
         }
@@ -759,6 +830,20 @@ namespace lfs::core {
             return range;
         }
 
+        std::optional<std::string_view> eval_mask_mesh_file(const std::string_view spec) {
+            if (spec.empty() || spec == "none" || is_eval_mask_box(spec) || is_eval_mask_cropbox(spec) || is_eval_mask_folder(spec) ||
+                is_eval_mask_depth(spec) || is_eval_mask_points(spec) || eval_mask_points_file(spec) ||
+                eval_mask_splat_file(spec))
+                return std::nullopt;
+            return spec.starts_with("mesh:") ? spec.substr(5) : spec;
+        }
+
+        std::optional<std::string_view> eval_green_infill_mesh(const OptimizationParameters& params) {
+            if (!params.noise_infill_mesh.empty())
+                return std::string_view{params.noise_infill_mesh};
+            return eval_mask_mesh_file(params.eval_mask);
+        }
+
         std::string normalize_eval_mask(const std::string_view spec) {
             if (spec.empty())
                 return {};
@@ -771,7 +856,7 @@ namespace lfs::core {
                 auto absolute = std::filesystem::absolute(utf8_to_path(std::string(path)), error);
                 if (error)
                     return std::string(path);
-                auto canonical = std::filesystem::weakly_canonical(absolute, error);
+                auto canonical = lfs::core::native_fs::weakly_canonical(absolute, error);
                 return path_to_utf8((error ? absolute : canonical).lexically_normal());
             };
             if (const auto file = eval_mask_splat_file(spec))
@@ -786,6 +871,38 @@ namespace lfs::core {
             if (is_eval_mask_folder(spec))
                 return "masks:" + normalize_path(eval_mask_folder(spec));
             return normalize_path(spec);
+        }
+
+        lfs::Result<std::vector<EvalPixelSet>> parse_eval_pixel_sets(const std::string_view list) {
+            const auto invalid = [](std::string reason) {
+                return lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::InvalidArgument,
+                    .domain = lfs::ErrorDomain::Core,
+                    .user_message = std::move(reason),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            };
+            std::vector<EvalPixelSet> sets;
+            if (list.empty())
+                return sets;
+            std::string_view rest = list;
+            while (true) {
+                const auto comma = rest.find(',');
+                auto entry = rest.substr(0, comma);
+                while (!entry.empty() && std::isspace(static_cast<unsigned char>(entry.front())))
+                    entry.remove_prefix(1);
+                while (!entry.empty() && std::isspace(static_cast<unsigned char>(entry.back())))
+                    entry.remove_suffix(1);
+                const auto set = std::ranges::find(kEvalPixelSets, entry, eval_pixel_set_name);
+                if (set == kEvalPixelSets.end())
+                    return invalid(entry.empty() ? std::string("empty entry") : std::format("unknown set '{}'", entry));
+                if (std::ranges::find(sets, *set) != sets.end())
+                    return invalid(std::format("'{}' is listed twice", entry));
+                sets.push_back(*set);
+                if (comma == std::string_view::npos)
+                    return sets;
+                rest.remove_prefix(comma + 1);
+            }
         }
 
         nlohmann::json OptimizationParameters::to_json() const {
@@ -872,8 +989,9 @@ namespace lfs::core {
 
             if (!is_valid_strategy_name(strategy))
                 return std::format("strategy must be one of mcmc, mrnf, or igs+ (got '{}')", strategy);
-            if (eval_mask_invert && eval_mask.empty())
-                return "eval_mask_invert requires eval_mask";
+            if (const auto sets = parse_eval_pixel_sets(eval_mask_report); !sets)
+                return std::format("eval_mask_report must be a comma list of mask, unmasked and inverted ({}: '{}')",
+                                   sets.error().user_message(), eval_mask_report);
             if (!(eval_mask_opacity > 0.0f && eval_mask_opacity <= 1.0f))
                 return std::format("eval_mask_opacity must be greater than 0 and at most 1 (got {})", eval_mask_opacity);
             if (!eval_mask.empty() && !enable_eval)
@@ -903,6 +1021,10 @@ namespace lfs::core {
             }
             if (iterations == 0 || iterations > MAX_ITERATION_VALUE)
                 return std::format("iterations must be within [1, {}] (got {})", MAX_ITERATION_VALUE, iterations);
+            for (const auto* steps : {&eval_steps, &save_steps}) {
+                if (std::ranges::find(*steps, std::numeric_limits<size_t>::max()) != steps->end())
+                    return "Evaluation and save steps must fit the supported step range";
+            }
             if (refine_every == 0 || refine_every > MAX_ITERATION_VALUE)
                 return std::format("refine_every must be within [1, {}] (got {})", MAX_ITERATION_VALUE, refine_every);
             if (morton_reorder_interval > MAX_ITERATION_VALUE)
@@ -921,12 +1043,39 @@ namespace lfs::core {
                 return std::format("max_cap must be nonnegative (got {})", max_cap);
             if (sh_degree < 0 || sh_degree > 3)
                 return std::format("sh_degree must be within [0, 3] (got {})", sh_degree);
-            if (sparsify_steps < 0)
-                return std::format("sparsify_steps must be nonnegative (got {})", sparsify_steps);
-            if (enable_sparsity &&
-                static_cast<uint64_t>(iterations) + static_cast<uint64_t>(sparsify_steps) >
-                    static_cast<uint64_t>(std::numeric_limits<int>::max()))
-                return "iterations plus sparsify_steps must fit in a signed int";
+            {
+                if (popspa_target_count <= 0 || popspa_first_prune_count < 0 ||
+                    (popspa_first_prune_count != 0 && popspa_first_prune_count < popspa_target_count))
+                    return "POPSpa first prune count must be zero (auto) or at least the positive target count";
+                if (popspa_sparsify_steps < 0 || popspa_refine_steps < 0 || popspa_projection_interval <= 0 || popspa_seed < 0)
+                    return "POPSpa steps and seed must be nonnegative and projection interval positive";
+                if (enable_sparsity && uint64_t(iterations) + uint64_t(popspa_sparsify_steps) + uint64_t(popspa_refine_steps) > MAX_ITERATION_VALUE)
+                    return "iterations plus POPSpa steps must fit in a signed int";
+                if (const auto error = invalid_nonnegative(popspa_rho, "popspa_rho"); !error.empty())
+                    return error;
+                if (const auto error = invalid_nonnegative(popspa_erank_weight, "popspa_erank_weight"); !error.empty())
+                    return error;
+                if (const auto error = invalid_nonnegative(popspa_thin_scale_weight, "popspa_thin_scale_weight"); !error.empty())
+                    return error;
+                if (const auto error = invalid_nonnegative(popspa_erank_epsilon, "popspa_erank_epsilon"); !error.empty())
+                    return error;
+                if (const auto error = invalid_nonnegative(popspa_means_lr, "popspa_means_lr"); !error.empty())
+                    return error;
+                if (const auto error = invalid_nonnegative(popspa_scales_lr, "popspa_scales_lr"); !error.empty())
+                    return error;
+                if (const auto error = invalid_nonnegative(popspa_opacities_lr, "popspa_opacities_lr"); !error.empty())
+                    return error;
+                if (const auto error = invalid_nonnegative(popspa_quaternions_lr, "popspa_quaternions_lr"); !error.empty())
+                    return error;
+                if (const auto error = invalid_nonnegative(popspa_sh0_lr, "popspa_sh0_lr"); !error.empty())
+                    return error;
+                if (const auto error = invalid_nonnegative(popspa_shn_lr, "popspa_shn_lr"); !error.empty())
+                    return error;
+                if (const auto error = invalid_probability(popspa_ssim_weight, "popspa_ssim_weight"); !error.empty())
+                    return error;
+                if (popspa_rho == 0.0f || popspa_erank_epsilon == 0.0f)
+                    return "POPSpa rho and effective-rank epsilon must be positive";
+            }
             if (init_num_pts <= 0)
                 return std::format("init_num_pts must be positive (got {})", init_num_pts);
             if (!std::isfinite(init_extent) || init_extent <= 0.0f)
@@ -935,6 +1084,10 @@ namespace lfs::core {
                 !std::isfinite(init_origin_z))
                 return std::format("random initialization origin must be finite (got {}, {}, {})",
                                    init_origin_x, init_origin_y, init_origin_z);
+            if (init_mesh_resolution < Mesh2SplatOptions::kMinResolution ||
+                init_mesh_resolution > kMaxInitMeshResolution)
+                return std::format("init_mesh_resolution must be within [{}, {}] (got {})",
+                                   Mesh2SplatOptions::kMinResolution, kMaxInitMeshResolution, init_mesh_resolution);
             if (!std::isfinite(init_scaling) || init_scaling <= 0.0f)
                 return std::format("init_scaling must be finite and positive (got {})", init_scaling);
             if (!std::isfinite(init_opacity) || init_opacity <= 0.0f || init_opacity >= 1.0f)
@@ -953,6 +1106,22 @@ namespace lfs::core {
                 return std::format("densify_structure_weight must be finite and within [0, 4] (got {})", densify_structure_weight);
             if (!std::isfinite(gradient_loss_weight) || gradient_loss_weight < 0.0f || gradient_loss_weight > 8.0f)
                 return std::format("gradient_loss_weight must be finite and within [0, 8] (got {})", gradient_loss_weight);
+            if (!std::isfinite(color_variance_weight) || color_variance_weight < 0.0f || color_variance_weight > 8.0f)
+                return "color_variance_weight must be finite and within [0, 8]";
+            if (color_variance_warmup_iters > MAX_ITERATION_VALUE)
+                return "color_variance_warmup_iters must fit in a signed int";
+            if (color_variance_weight > 0.0f) {
+                if (color_variance_warmup_iters >= iterations)
+                    return "color_variance_warmup_iters must be less than iterations when color variance is enabled";
+                if (gut)
+                    return "Color variance requires the FastGS training renderer (GUT is not supported)";
+                if (mip_filter)
+                    return "Color variance does not yet support mip filtering";
+                if (mask_mode != MaskMode::None)
+                    return "Color variance does not yet support masked training";
+                if (enable_sparsity)
+                    return "Color variance does not yet support POPSpa";
+            }
             if (!std::isfinite(thin_structure_weight) || thin_structure_weight < 0.0f || thin_structure_weight > 4.0f)
                 return std::format("thin_structure_weight must be finite and within [0, 4] (got {})", thin_structure_weight);
             if (!std::isfinite(late_lr_anneal) || late_lr_anneal <= 0.0f || late_lr_anneal > 1.0f)
@@ -969,6 +1138,7 @@ namespace lfs::core {
             const std::array nonnegative_fields{
                 std::pair{"means_lr", means_lr},
                 std::pair{"means_lr_end", means_lr_end},
+                std::pair{"ray_depth_lr", ray_depth_lr},
                 std::pair{"shs_lr", shs_lr},
                 std::pair{"opacity_lr", opacity_lr},
                 std::pair{"scaling_lr", scaling_lr},
@@ -986,9 +1156,7 @@ namespace lfs::core {
                 std::pair{"ppisp_lr", ppisp_lr},
                 std::pair{"ppisp_reg_weight", ppisp_reg_weight},
                 std::pair{"ppisp_controller_lr", ppisp_controller_lr},
-                std::pair{"growth_grad_threshold", growth_grad_threshold},
                 std::pair{"means_noise_weight", means_noise_weight},
-                std::pair{"init_rho", init_rho},
                 std::pair{"screen_share_penalty", screen_share_penalty},
             };
             for (const auto& [name, value] : nonnegative_fields) {
@@ -1004,13 +1172,13 @@ namespace lfs::core {
                 std::pair{"min_opacity", min_opacity},
                 std::pair{"cropbox_lr_scale", cropbox_lr_scale},
                 std::pair{"cropbox_loss_weight", cropbox_loss_weight},
+                std::pair{"cropbox_growth_inside", cropbox_growth_inside},
                 std::pair{"mask_threshold", mask_threshold},
                 std::pair{"prune_opacity", prune_opacity},
                 std::pair{"grow_fraction", grow_fraction},
                 std::pair{"opacity_decay", opacity_decay},
                 std::pair{"scale_decay", scale_decay},
                 std::pair{"bounds_percentile", bounds_percentile},
-                std::pair{"prune_ratio", prune_ratio},
                 std::pair{"normal_start_fraction", normal_start_fraction},
                 std::pair{"normal_end_fraction", normal_end_fraction},
             };
@@ -1038,6 +1206,9 @@ namespace lfs::core {
             if (conflict != TrainingBackendConflict::None) {
                 return backend_conflict_message();
             }
+            if (gut && pose_opt)
+                return "pose_opt needs the standard rasterizer and cannot be combined with GUT "
+                       "(train distorted cameras with --undistort instead)";
             if (use_exposure_correction &&
                 (use_bilateral_grid || use_ppisp || ppisp_use_controller || ppisp_freeze_from_sidecar)) {
                 return "use_exposure_correction cannot be combined with use_bilateral_grid, "
@@ -1111,7 +1282,7 @@ namespace lfs::core {
                     if (path.empty()) {
                         return "--add-splat path cannot be empty";
                     }
-                    if (!add_splats_applied && !std::filesystem::exists(path)) {
+                    if (!add_splats_applied && !lfs::core::native_fs::exists(path)) {
                         return std::format("Added splat does not exist: '{}'",
                                            lfs::core::path_to_utf8(path));
                     }
@@ -1129,7 +1300,7 @@ namespace lfs::core {
                 return "--data-path project.licht and --resume are mutually exclusive";
             }
             if (project_path) {
-                auto extension = project_path->extension().string();
+                auto extension = lfs::core::path_to_utf8(project_path->extension());
                 std::ranges::transform(
                     extension, extension.begin(),
                     [](const unsigned char character) {
@@ -1145,7 +1316,7 @@ namespace lfs::core {
                 }
             }
             if (resume_project) {
-                auto resume_extension = resume_project->extension().string();
+                auto resume_extension = lfs::core::path_to_utf8(resume_project->extension());
                 std::ranges::transform(
                     resume_extension, resume_extension.begin(),
                     [](const unsigned char character) {
@@ -1160,17 +1331,22 @@ namespace lfs::core {
                         *resume_project);
                 }
             }
-            if (save_project_at_iteration && *save_project_at_iteration == 0) {
+            if (std::ranges::contains(save_project_at_iteration, size_t{0})) {
                 return "--save-project-at-iter must be positive";
             }
-            if (save_project_at_iteration &&
-                *save_project_at_iteration >
-                    optimization.iterations) {
+            const auto project_snapshot_limit = optimization.enable_sparsity
+                                                    ? static_cast<size_t>(optimization.resolved_total_iterations())
+                                                    : optimization.iterations;
+            if (!save_project_at_iteration.empty() &&
+                std::ranges::max(save_project_at_iteration) > project_snapshot_limit) {
                 return "--save-project-at-iter cannot exceed the training iteration limit";
             }
-            if (!save_project_at_iteration &&
+            if (save_project_at_iteration.empty() &&
                 !save_project_path.empty()) {
                 return "--save-project-path requires --save-project-at-iter";
+            }
+            if (save_project_at_iteration.size() > 1 && save_project_path.empty()) {
+                return "Several --save-project-at-iter iterations require --save-project-path";
             }
             if (!save_project_path.empty() &&
                 save_project_path.extension() != ".licht") {
@@ -1181,7 +1357,7 @@ namespace lfs::core {
                 if (optimization.ppisp_sidecar_path.empty()) {
                     return "PPISP sidecar freeze requires a sidecar path";
                 }
-                if (!std::filesystem::exists(optimization.ppisp_sidecar_path)) {
+                if (!lfs::core::native_fs::exists(optimization.ppisp_sidecar_path)) {
                     return std::format("PPISP sidecar does not exist: '{}'",
                                        lfs::core::path_to_utf8(optimization.ppisp_sidecar_path));
                 }
@@ -1219,6 +1395,15 @@ namespace lfs::core {
             if (loading_params.print_status_freq_num <= 0)
                 return std::format("print_status_freq_num must be positive (got {})",
                                    loading_params.print_status_freq_num);
+            const auto& sharpen = loading_params.sharpen;
+            if (!std::isfinite(sharpen.amount) || sharpen.amount < 0.0f || sharpen.amount > kMaxSharpenAmount)
+                return std::format("sharpen_amount must be finite and within [0, {}] (got {})", kMaxSharpenAmount,
+                                   sharpen.amount);
+            if (!std::isfinite(sharpen.radius) || sharpen.radius < kMinSharpenRadius || sharpen.radius > kMaxSharpenRadius)
+                return std::format("sharpen_radius must be finite and within [{}, {}] (got {})", kMinSharpenRadius,
+                                   kMaxSharpenRadius, sharpen.radius);
+            if (!std::isfinite(sharpen.threshold) || sharpen.threshold < 0.0f || sharpen.threshold > 1.0f)
+                return std::format("sharpen_threshold must be finite and within [0, 1] (got {})", sharpen.threshold);
             return {};
         }
 
@@ -1257,6 +1442,7 @@ namespace lfs::core {
             p.refine_every = 200;
             p.start_refine = 0;
             p.stop_refine = 28'500;
+            p.grow_until_iter = 27'500;
             p.max_cap = 5'000'000;
             p.grow_fraction = -1.0f;
             p.shs_lr = -1.0f;
@@ -1266,11 +1452,10 @@ namespace lfs::core {
             p.densify_structure_weight = 1.0f;
             p.min_opacity = 1.0f / 255.0f;
             p.means_lr_end = 2e-7f;
-            p.opacity_lr = 0.012f;
+            p.opacity_lr = 0.025f;
             p.scaling_lr_end = 5e-3f;
             p.late_lr_anneal = 0.3f;
             p.lambda_dssim = 0.22f;
-            p.growth_grad_threshold = 0.00309693f;
             p.max_screen_share = 0.586511f;
             p.screen_share_penalty = 0.847085f;
             p.means_lr = 2.17871e-5f;
@@ -1282,9 +1467,10 @@ namespace lfs::core {
             p.scale_reg_decay_power = 0.4f;
             p.erank_reg = 0.001f;
             p.dc_reg = 0.001f;
-            p.sh_rest_reg = 0.001f;
+            p.sh_rest_reg = 0.375f;
             p.use_error_map = true;
             p.use_edge_map = true;
+            p.sh_degree_interval = 1; // every SH degree from the first steps
             return p;
         }
 
@@ -1315,21 +1501,33 @@ namespace lfs::core {
             return mrnf_defaults();
         }
 
-        OptimizationParameters OptimizationParameters::from_json(const nlohmann::json& json) {
-            OptimizationParameters params;
-            if (json.contains("strategy")) {
-                const auto strategy = json.at("strategy").get<std::string>();
-                if (const auto canonical = canonical_strategy_name(strategy); !canonical.empty()) {
-                    params = defaults_for_strategy(canonical);
-                } else {
-                    LOG_WARN("Invalid strategy '{}' in JSON, using default", strategy);
+        namespace {
+            // The strategy's defaults with every stored value applied.
+            OptimizationParameters optimization_from_json(const nlohmann::json& json) {
+                OptimizationParameters params;
+                if (json.contains("strategy")) {
+                    const auto strategy = json.at("strategy").get<std::string>();
+                    if (const auto canonical = canonical_strategy_name(strategy); !canonical.empty()) {
+                        params = OptimizationParameters::defaults_for_strategy(canonical);
+                    } else {
+                        LOG_WARN("Invalid strategy '{}' in JSON, using default", strategy);
+                    }
                 }
+                apply_optimization_json_overlay(params, json, false);
+                params.eval_mask = normalize_eval_mask(params.eval_mask);
+                // Legacy GUI saves recorded the image factor in steps_scaler.
+                if (!stored_image_count_scaler(json, params.steps_scaler))
+                    params.image_count_scaler = params.steps_scaler > 0.f ? params.steps_scaler : 1.f;
+                return params;
             }
-            apply_optimization_json_overlay(params, json, false);
-            params.eval_mask = normalize_eval_mask(params.eval_mask);
-            // Legacy GUI saves recorded the image factor in steps_scaler.
-            if (!stored_image_count_scaler(json, params.steps_scaler))
-                params.image_count_scaler = params.steps_scaler > 0.f ? params.steps_scaler : 1.f;
+        } // namespace
+
+        OptimizationParameters OptimizationParameters::from_json(const nlohmann::json& json) {
+            auto params = optimization_from_json(json);
+            // Parameters stored without this key were saved by a build that had no calibration correction, so the run
+            // they belong to trained without it and keeps it off when resumed.
+            if (!json.contains("calibration_correction"))
+                params.calibration_correction = false;
             return params;
         }
 
@@ -1397,7 +1595,8 @@ namespace lfs::core {
                         return std::unexpected(*error);
                 }
 
-                auto params = OptimizationParameters::from_json(opt_json);
+                // A parameter file is no saved run: a key it leaves out takes the strategy's default.
+                auto params = optimization_from_json(opt_json);
                 if (auto error = params.validate(); !error.empty())
                     return std::unexpected("Invalid optimization parameters: " + error);
                 if (opt_json.is_object() && !opt_json.empty())
@@ -1516,6 +1715,10 @@ namespace lfs::core {
                 json["dataset"] = params.dataset.to_json();
                 json["server"] = params.server.to_json();
                 json["optimization"] = opt_copy.to_json();
+                if (params.cropbox)
+                    json["cropbox"] = *params.cropbox;
+                if (params.cropbox_rotation)
+                    json["cropbox_rotation"] = *params.cropbox_rotation;
 
                 const auto now = std::chrono::system_clock::now();
                 const auto time_t_val = std::chrono::system_clock::to_time_t(now);
@@ -1568,6 +1771,19 @@ namespace lfs::core {
             } else if (j.contains("use_8bit_color")) {
                 params.use_16bit_color = !j["use_8bit_color"].get<bool>();
             }
+            if (j.contains("sharpen_kernel")) {
+                const auto name = j["sharpen_kernel"].get<std::string>();
+                if (const auto kernel = sharpen_kernel_from_string(name))
+                    params.sharpen.kernel = *kernel;
+                else
+                    LOG_WARN("Unknown sharpen kernel '{}' in loading parameters; using usm", name);
+            }
+            if (j.contains("sharpen_amount"))
+                params.sharpen.amount = j["sharpen_amount"].get<float>();
+            if (j.contains("sharpen_radius"))
+                params.sharpen.radius = j["sharpen_radius"].get<float>();
+            if (j.contains("sharpen_threshold"))
+                params.sharpen.threshold = j["sharpen_threshold"].get<float>();
 
             return params;
         }
@@ -1580,6 +1796,10 @@ namespace lfs::core {
             loading_json["print_cache_status"] = print_cache_status;
             loading_json["print_status_freq_num"] = print_status_freq_num;
             loading_json["use_16bit_color"] = use_16bit_color;
+            loading_json["sharpen_kernel"] = std::string(sharpen_kernel_name(sharpen.kernel));
+            loading_json["sharpen_amount"] = sharpen.amount;
+            loading_json["sharpen_radius"] = sharpen.radius;
+            loading_json["sharpen_threshold"] = sharpen.threshold;
 
             return loading_json;
         }
@@ -1635,14 +1855,14 @@ namespace lfs::core {
             DatasetConfig dataset;
 
             // Use utf8_to_path for proper Unicode handling since JSON is UTF-8 encoded
-            dataset.data_path = utf8_to_path(j["data_path"].get<std::string>());
-            dataset.images = j["images"].get<std::string>();
-            dataset.resize_factor = j["resize_factor"].get<int>();
-            dataset.max_width = j["max_width"].get<int>();
+            dataset.data_path = utf8_to_path(j.at("data_path").get<std::string>());
+            dataset.images = j.at("images").get<std::string>();
+            dataset.resize_factor = j.at("resize_factor").get<int>();
+            dataset.max_width = j.at("max_width").get<int>();
             if (j.contains("min_track_length")) {
                 dataset.min_track_length = j["min_track_length"].get<int>();
             }
-            dataset.test_every = j["test_every"].get<int>();
+            dataset.test_every = j.at("test_every").get<int>();
             if (j.contains("timelapse_images")) {
                 dataset.timelapse_images =
                     j["timelapse_images"]
@@ -1652,7 +1872,7 @@ namespace lfs::core {
                 dataset.timelapse_every =
                     j["timelapse_every"].get<int>();
             }
-            dataset.output_path = utf8_to_path(j["output_folder"].get<std::string>());
+            dataset.output_path = utf8_to_path(j.at("output_folder").get<std::string>());
 
             if (j.contains("output_name")) {
                 dataset.output_name = j["output_name"].get<std::string>();
@@ -1671,6 +1891,116 @@ namespace lfs::core {
             }
 
             return dataset;
+        }
+
+        std::expected<BatchTrainingParameters, lfs::Error> read_batch_training_parameters_from_json(
+            const std::filesystem::path& path,
+            const BatchTrainingParameters& defaults) {
+            auto json_result = read_json_file(path);
+            if (!json_result) {
+                return std::unexpected(config_import_error(std::move(json_result.error()), path));
+            }
+
+            const auto& j = *json_result;
+            BatchTrainingParameters params = defaults;
+            params.config_file = path;
+
+            const auto fail = [&](std::string detail) {
+                return std::unexpected(config_import_error(std::move(detail), path));
+            };
+            // Training options only come through "args", parsed like the command line.
+            const auto read_args = [](const nlohmann::json& value, std::vector<std::string>& out) {
+                if (!value.is_array())
+                    return false;
+                for (const auto& arg : value) {
+                    if (!arg.is_string())
+                        return false;
+                    out.push_back(arg.get<std::string>());
+                }
+                return true;
+            };
+            const auto near_manifest = [&](const nlohmann::json& value) {
+                auto resolved = utf8_to_path(value.get<std::string>());
+                if (resolved.is_relative())
+                    return (lfs::core::native_fs::current_path() / path.parent_path() / resolved).lexically_normal();
+                return resolved;
+            };
+
+            const auto parse_job_item = [&](const nlohmann::json& job_json) -> std::expected<BatchJobItem, lfs::Error> {
+                if (!job_json.is_object())
+                    return fail("Batch job entry must be a JSON object");
+                static constexpr std::string_view job_keys[] = {"dataset", "name", "output", "config", "args"};
+                BatchJobItem item;
+                for (const auto& [key, value] : job_json.items()) {
+                    if (std::ranges::find(job_keys, key) == std::end(job_keys))
+                        return fail(std::format("Unknown batch job key \"{}\". Pass training options in \"args\"", key));
+                    if (key == "args" ? !read_args(value, item.extra_args) : !value.is_string())
+                        return fail(std::format("Batch job \"{}\" has the wrong type", key));
+                }
+                if (!job_json.contains("dataset"))
+                    return fail("Batch job is missing \"dataset\"");
+                if (job_json["dataset"].get<std::string>().empty())
+                    return fail("Batch job dataset must not be empty");
+                item.dataset_path = near_manifest(job_json["dataset"]);
+                if (job_json.contains("name"))
+                    item.name = job_json["name"].get<std::string>();
+                if (job_json.contains("output"))
+                    item.output_path = near_manifest(job_json["output"]);
+                if (job_json.contains("config"))
+                    item.config_file = near_manifest(job_json["config"]);
+                return item;
+            };
+            const auto read_jobs = [&](const nlohmann::json& jobs) -> std::expected<void, lfs::Error> {
+                for (const auto& item_json : jobs) {
+                    auto job = parse_job_item(item_json);
+                    if (!job)
+                        return std::unexpected(job.error());
+                    params.jobs.push_back(std::move(*job));
+                }
+                return {};
+            };
+
+            if (j.is_array()) {
+                if (auto read = read_jobs(j); !read)
+                    return std::unexpected(read.error());
+                return params;
+            }
+            if (!j.is_object())
+                return fail("Batch configuration must be a JSON object or array");
+
+            static constexpr std::string_view keys[] = {"args", "jobs", "output_dir", "summary_file", "report_file",
+                                                        "continue_on_failure", "recursive", "dry_run", "timeout_minutes"};
+            for (const auto& [key, value] : j.items()) {
+                if (std::ranges::find(keys, key) == std::end(keys))
+                    return fail(std::format("Unknown batch configuration key \"{}\". Pass training options in \"args\"", key));
+                const bool valid = key == "args"              ? read_args(value, params.shared_args)
+                                   : key == "jobs"            ? value.is_array()
+                                   : key == "timeout_minutes" ? value.is_number_integer() && value.get<int64_t>() >= 0 &&
+                                                                    value.get<int64_t>() <= std::numeric_limits<int>::max()
+                                   : key.ends_with("_dir") || key.ends_with("_file") ? value.is_string()
+                                                                                     : value.is_boolean();
+                if (!valid)
+                    return fail(std::format("Batch configuration \"{}\" has the wrong type", key));
+            }
+            if (j.contains("output_dir"))
+                params.output_dir = near_manifest(j["output_dir"]);
+            if (j.contains("continue_on_failure"))
+                params.continue_on_failure = j["continue_on_failure"].get<bool>();
+            if (j.contains("recursive"))
+                params.recursive = j["recursive"].get<bool>();
+            if (j.contains("dry_run"))
+                params.dry_run = j["dry_run"].get<bool>();
+            if (j.contains("timeout_minutes"))
+                params.timeout_minutes = static_cast<int>(j["timeout_minutes"].get<int64_t>());
+            if (j.contains("summary_file"))
+                params.summary_file = near_manifest(j["summary_file"]);
+            if (j.contains("report_file"))
+                params.report_file = near_manifest(j["report_file"]);
+            if (j.contains("jobs")) {
+                if (auto read = read_jobs(j["jobs"]); !read)
+                    return std::unexpected(read.error());
+            }
+            return params;
         }
 
     } // namespace param

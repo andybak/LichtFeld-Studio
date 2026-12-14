@@ -18,6 +18,21 @@ from . import (
 import lichtfeld
 
 
+def model_cache_snapshot() -> dict:
+    """
+    UI thread: inspect managed model files and the current Preferences operation; no hashing or downloads.
+    """
+
+def model_cache_start(model: int, action: str) -> bool:
+    """
+    UI thread: queue download, verification or removal through the shared model cache.
+    """
+
+def model_cache_cancel(job: int) -> None:
+    """
+    UI thread: cancel only the matching Preferences model operation; on-demand callers keep their own cancellation.
+    """
+
 class AppContext:
     def __init__(self) -> None: ...
 
@@ -209,13 +224,13 @@ class Theme:
 def theme() -> Theme:
     """Get the current theme"""
 
-def set_theme_vignette_enabled(arg: bool, /) -> None:
+def set_theme_vignette_enabled(enabled: bool, persist: bool = True) -> None:
     """Set theme vignette enabled"""
 
-def set_theme_vignette_intensity(arg: float, /) -> None:
+def set_theme_vignette_intensity(intensity: float, persist: bool = True) -> None:
     """Set theme vignette intensity"""
 
-def set_theme_vignette_style(arg0: float, arg1: float, arg2: float, /) -> None:
+def set_theme_vignette_style(intensity: float, radius: float, softness: float, persist: bool = True) -> None:
     """Set vignette intensity, radius, and softness"""
 
 def remember_camera_navigation() -> bool:
@@ -230,6 +245,12 @@ def remember_camera_view_snap() -> bool:
 def set_remember_camera_view_snap(enabled: bool) -> None:
     """Enable or disable camera view snap persistence"""
 
+def take_splat_export_request() -> list[str]: ...
+
+def get_splat_drag_preferences() -> dict: ...
+
+def set_splat_drag_preferences(arg: dict, /) -> None: ...
+
 def scene_graph_selection_markers() -> bool:
     """Return whether Scene Graph selection markers are visible"""
 
@@ -237,10 +258,10 @@ def set_scene_graph_selection_markers(enabled: bool) -> None:
     """Show or hide Scene Graph selection markers"""
 
 def get_progress_bar_style() -> str:
-    """Return the status bar progress style (classic or miner)"""
+    """Return the status bar progress style (classic, miner, or tessle)"""
 
 def set_progress_bar_style(style: str) -> None:
-    """Set the status bar progress style (classic or miner)"""
+    """Set the status bar progress style (classic, miner, or tessle)"""
 
 def get_viewport_chrome_style() -> str:
     """Return the viewport controls style (solid, translucent, or frosted)"""
@@ -332,6 +353,11 @@ class Panel:
 
     def on_unmount(self, doc): ...
 
+    def on_visibility_changed(self, visible):
+        """
+        Release transient resources on hide, even when the document stays mounted.
+        """
+
     def on_update(self, doc): ...
 
     def on_scene_changed(self, doc): ...
@@ -400,6 +426,21 @@ def get_panel_names(space: PanelSpace = PanelSpace.FLOATING) -> list[str]:
 
 def set_panel_enabled(panel_id: str, enabled: bool) -> None:
     """Enable or disable a panel by id"""
+
+def get_panel_always_on_top(panel_id: str) -> bool | None:
+    """
+    Get the session pin choice, or None if the panel has no desktop window or pinning is unavailable.
+    """
+
+def set_panel_always_on_top(panel_id: str, enabled: bool) -> bool:
+    """
+    Pin a desktop panel above other windows for this session. Return whether the change succeeded.
+    """
+
+def clear_startup_sidebar() -> None:
+    """
+    Clear startup sidebar defaults without changing the current project workspace.
+    """
 
 def reset_layout() -> str:
     """
@@ -1932,6 +1973,11 @@ def open_mesh_file_dialog(start_dir: str = '') -> str:
     Open a file dialog to select a mesh file. Returns empty string if cancelled.
     """
 
+def open_init_file_dialog(start_dir: str = '') -> str:
+    """
+    Open a file dialog to select a training initialization file: a splat, point cloud or mesh. Returns empty string if cancelled.
+    """
+
 def open_checkpoint_file_dialog() -> str:
     """
     Open a file dialog to select a checkpoint file. Returns empty string if cancelled.
@@ -1972,10 +2018,14 @@ def save_laz_file_dialog(default_name: str = 'export') -> str:
     Open a save file dialog for LAZ compressed files. Returns empty string if cancelled.
     """
 
+def save_text_file_dialog(default_name: str = 'lichtfeld_logs') -> str:
+    """Choose a text log export path. Returns empty string if cancelled."""
+
 def save_json_file_dialog(default_name: str = 'config.json') -> str:
-    """
-    Open a save file dialog for JSON files. Returns empty string if cancelled.
-    """
+    """Choose a JSON path. Returns empty string if cancelled."""
+
+def save_json_file_dialog_with_confirmation(default_name: str = 'config.json') -> tuple[str, bool]:
+    """Return (JSON path, overwrite_confirmed); empty path on cancellation."""
 
 def save_png_file_dialog(default_name: str = 'export.png') -> str:
     """
@@ -2112,6 +2162,34 @@ def is_ctrl_down() -> bool:
 def is_shift_down() -> bool:
     """Check if Shift is currently held"""
 
+def is_mouse_button_down(button: int = 0) -> bool:
+    """Check if a mouse button is held: 0 left, 1 right, 2 middle"""
+
+def begin_value_drag() -> bool:
+    """
+    Hide and lock the pointer for a value drag from a UI event handler. Motion keeps accumulating past the window edge; returns False when the pointer cannot be locked.
+    """
+
+def take_value_drag_delta() -> float:
+    """
+    Horizontal pointer motion in window points since the previous call during a value drag.
+    """
+
+def value_drag_state() -> str:
+    """
+    'active' while the value drag holds the pointer, 'cancelled' after Escape, the right button or focus loss ended it, otherwise 'idle'.
+    """
+
+def request_viewport_overlay_sync() -> None:
+    """
+    Run the viewport overlay's document sync on the next frame. It does not wake the frame loop; pair it with request_redraw when no input will arrive.
+    """
+
+def end_value_drag() -> None:
+    """
+    Release the value drag pointer lock and return the pointer to where the drag started.
+    """
+
 @overload
 def tr(key: str) -> str:
     """Get localized string by key"""
@@ -2239,7 +2317,7 @@ def clear_gizmo() -> None:
 def get_active_submode() -> str:
     """Get active selection submode"""
 
-def set_selection_mode(mode: str) -> None:
+def set_selection_mode(mode: str, mark_session_dirty: bool = True) -> None:
     """Set selection mode"""
 
 def execute_mirror(axis: str) -> None:
@@ -2305,7 +2383,7 @@ def apply_cropbox() -> None:
     """Apply the selected cropbox"""
 
 def set_crop_tool_shape(shape: str) -> None:
-    """Set the active crop tool shape: box or ellipsoid"""
+    """Set the active crop tool shape: box, ellipsoid, or polygon"""
 
 def get_crop_tool_shape() -> str:
     """Get the active crop tool shape"""
@@ -2321,6 +2399,11 @@ def get_crop_tool_operation() -> str:
 def apply_crop_tool() -> None:
     """
     Apply the active crop tool primitive through the node-backed crop command path
+    """
+
+def start_crop_polygon() -> None:
+    """
+    Edit the selected splat's or point cloud's crop polygon, or start drawing one on a camera-facing plane
     """
 
 def can_apply_align() -> bool:
@@ -2350,6 +2433,21 @@ def get_align_edge_to_axis() -> bool:
 def set_align_edge_to_axis(enabled: bool) -> None:
     """Enable or disable align edge-to-+X in-plane yaw (session lifetime)"""
 
+def can_apply_scale_distance() -> bool:
+    """True when 2 valid points are picked for scale distance"""
+
+def get_scale_distance_measured() -> float:
+    """Get measured distance between 2 picked points"""
+
+def apply_scale_distance(target_distance: float) -> bool:
+    """Request scale distance modal to rescale scene"""
+
+def clear_scale_distance() -> None:
+    """Request scale distance modal to clear picked points"""
+
+def get_scale_distance_points() -> list[list[float]]:
+    """Get picked points for scale distance tool"""
+
 def fit_crop_tool(use_percentile: bool = False) -> None:
     """
     Fit the active crop tool primitive through the node-backed crop command path
@@ -2362,6 +2460,16 @@ def reset_crop_tool() -> None:
 
 def delete_crop_tool_volume() -> None:
     """Delete the active crop tool primitive and leave the crop tool"""
+
+def toggle_crop_tool_inverse() -> None:
+    """
+    Invert the selected crop polygon, crop box or ellipsoid, as the pie menu's Invert does
+    """
+
+def get_crop_tool_inverse() -> bool | None:
+    """
+    Whether the crop volume Invert acts on is inverted, or None without one
+    """
 
 def fit_cropbox_to_scene(use_percentile: bool = False) -> None:
     """Fit cropbox to scene bounds"""
@@ -2388,7 +2496,7 @@ def duplicate_node(name: str) -> None:
     """Duplicate a node and its children"""
 
 def merge_group(name: str) -> None:
-    """Merge group children into a single PLY"""
+    """Merge group children into a single model"""
 
 def save_node_to_disk(node_name: str) -> None:
     """
@@ -2409,6 +2517,54 @@ def release_texture(texture_id: int) -> None:
 def release_rml_texture(source: str) -> bool:
     """Release a cached RmlUi texture by source URL"""
 
+def on_open_image_preview(callback: object, include_sequence: bool = False) -> None:
+    """
+    Register the preview callback for extracted images; optionally receive extraction-run metadata as a third argument.
+    """
+
+def sam_preview_submit(path: str, revision: str, mtime_ns: int, size_bytes: int, points: Sequence[Sequence[float]], box: Sequence[float] | None = None, refine_request: int = 0, refine_candidate: int = -1, weights: str = '', export_candidate: int = -1, exclude: bool = False, sequence: object | None = None, semantic: object | None = None) -> int:
+    """
+    UI thread: queue native SAM inference, bounded text/category detection, sequence tracking/inspection, or render a selected original-resolution mask. Semantic descriptions are BERT token ID lists; the shared cache downloads the verified native LLMDet Tiny archive. Apply is a separate explicit action.
+    """
+
+def sam_preview_sequence_frames(run: str, first: int = 0, count: int = 64) -> list:
+    """
+    UI thread: read at most 256 current frame summaries from an extraction run.
+    """
+
+def sam_preview_approve_frames(run: str, updates: Sequence[tuple[int, int, bool]]) -> bool:
+    """
+    UI thread: atomically approve/revoke a group of (index, revision, approved) updates. Missing, duplicate or stale frames reject the whole group.
+    """
+
+def sam_preview_end_sequence(run: str) -> None:
+    """
+    UI thread: release an extraction review document; old run IDs cannot close a new document.
+    """
+
+def sam_preview_invalidate_frame(run: str, index: int) -> None:
+    """
+    UI thread: revoke a changed frame's proposal/approval while idle. Reject active work and preserve saved masks.
+    """
+
+def sam_preview_poll() -> dict:
+    """UI thread: inspect the current disposable SAM proposal."""
+
+def sam_preview_close() -> None:
+    """
+    UI thread: cancel the SAM session and retire GPU resources asynchronously.
+    """
+
+def sam_preview_apply(camera_uuid: str, request: int) -> None:
+    """
+    UI thread: apply the rendered full-resolution proposal to its unchanged source camera, with shared undo and project persistence.
+    """
+
+def preview_texture_status(source: str, document: rml.RmlDocument | None = None) -> str:
+    """
+    UI thread: return unknown, pending, ready or error for a revisioned preview URL in the given document, or the main context when omitted.
+    """
+
 def get_image_info(path: str) -> tuple:
     """
     Get image dimensions without loading pixel data, returns (width, height, channels)
@@ -2416,7 +2572,9 @@ def get_image_info(path: str) -> tuple:
 
 def sample_image_color(path: str, x: int, y: int, radius: int = 10) -> tuple:
     """
-    Sample average color around pixel (x, y) within given radius, returns (r, g, b) in 0..1
+    Sample source pixels as (r, g, b) in 0..1. Releases the GIL during image IO.
+    Raises RuntimeError on decode failure and ValueError on invalid coordinates or radius.
+    Unlike earlier versions, failures raise instead of returning (0, 0, 0); plugins must handle errors.
     """
 
 def preload_image_async(path: str) -> None:
@@ -2538,10 +2696,49 @@ class SequencerUIState:
     def sequence_fps(self, arg: float, /) -> None: ...
 
     @property
+    def camera_width(self) -> int:
+        """Sequence camera aspect width (1-8192)"""
+
+    @camera_width.setter
+    def camera_width(self, arg: int, /) -> None: ...
+
+    @property
+    def camera_height(self) -> int:
+        """Sequence camera aspect height (1-8192)"""
+
+    @camera_height.setter
+    def camera_height(self, arg: int, /) -> None: ...
+
+    @property
+    def framerate(self) -> int:
+        """Video export FPS numerator"""
+
+    @property
+    def framerate_denominator(self) -> int:
+        """Video export FPS denominator"""
+
+    @property
+    def export_fit(self) -> int:
+        """Video fitting: 0 fit, 1 crop, 2 stretch"""
+
+    @property
     def selected_keyframe(self) -> int: ...
 
 def get_sequencer_state() -> SequencerUIState:
     """Get sequencer UI state for modification"""
+
+def get_reveal_clip() -> object:
+    """
+    Read the live sequencer reveal clip, including shader_id for Custom, or None if absent
+    """
+
+def set_reveal_clip(value: dict) -> bool:
+    """
+    Set the live sequencer reveal clip; Custom (effect 12) requires shader_id; returns false for invalid input
+    """
+
+def remove_reveal_clip() -> bool:
+    """Remove the live sequencer reveal clip"""
 
 def has_keyframes() -> bool:
     """Check if sequencer has any keyframes"""
@@ -2581,9 +2778,14 @@ def reset_video_reconstruction_selection() -> None:
     Reset the saved video reconstruction selection to native/native with abort policy.
     """
 
-def export_video(width: int, height: int, framerate: int, crf: int, path: str = '', include_provenance: bool = True) -> None:
+def export_video(width: int, height: int, framerate: int, crf: int, path: str = '', include_provenance: bool = True, codec: str = 'h264', framerate_denominator: int = 1, camera_width: int = 0, camera_height: int = 0, framing: str = 'fit') -> None:
     """
-    Export video with specified settings. Without a path a save dialog opens, which a script cannot answer; pass one to export directly. Uses the saved video reconstruction selection, as does the Sequencer button. include_provenance (default true) writes a full provenance stamp into the video comment; when false, a minimal build stamp is still embedded.
+    Export video with specified settings. Without a path a save dialog opens, which a script cannot answer; pass one to export directly. Uses the saved video reconstruction selection, as does the Sequencer button. codec selects 'h264' (default), 'hevc' or 'av1'; AV1 uses NVENC where available or the built-in libaom CPU fallback, without changing codec. include_provenance (default true) writes a full provenance stamp into the video comment; when false, a minimal build stamp is still embedded. FPS is framerate/framerate_denominator. Camera aspect defaults to the output size (0, 0); framing is 'fit', 'crop' (alias 'fill'), or 'stretch'.
+    """
+
+def export_image_sequence(width: int, height: int, framerate: int, path: str, format: str = 'png', filename_pattern: str = 'frame_%06d', first_frame_number: int = 0, overwrite: bool = False, transparent: bool = False, include_provenance: bool = True, metadata_sidecars: bool = False) -> None:
+    """
+    Export timeline frames through the shared image sinks. PNG/JPEG use the existing SDR video render; EXR/TIFF16/JXL/AVIF use the Gaussian linear float capture before PPISP/environment post-processing. Linear capture rejects mesh/environment compositing and non-native reconstruction. Uses the saved reconstruction selection and existing export progress/cancellation job. Embedded full provenance selection applies to EXR/TIFF16; other formats retain their existing writer metadata. metadata_sidecars writes image-filename+.xmp with render geometry, exact output time and the selected provenance stamp. Completed images survive interruption; automatic resume and a new GUI selector are not provided.
     """
 
 def add_keyframe() -> None:
@@ -2603,7 +2805,7 @@ def select_keyframe(index: int) -> None:
 
 def delete_keyframe(index: int) -> None:
     """
-    Delete keyframe by index; raises ValueError for the protected first keyframe
+    Delete a real keyframe by index, including the first; synthetic loop points cannot be deleted
     """
 
 def set_keyframe_easing(index: int, easing: int) -> None:
@@ -2709,6 +2911,11 @@ class DynamicTexture:
 
     def destroy(self) -> None: ...
 
+    def rml_src(self, width: int = 0, height: int = 0) -> str:
+        """
+        RmlUI image source owned by this texture; release it before destroying the texture
+        """
+
     @property
     def id(self) -> int: ...
 
@@ -2755,6 +2962,14 @@ def supports_system_theme() -> bool:
 def themes() -> list:
     """Get available theme presets with stable ids and UI metadata"""
 
+def get_native_floating_windows() -> bool:
+    """
+    Whether floating panels use native windows on the next application start.
+    """
+
+def set_native_floating_windows(enabled: bool) -> None:
+    """Save the experimental window mode. Requires an application restart."""
+
 def set_ui_scale(scale: float) -> None:
     """Set UI scale (0.0 = auto from OS, or 1.0-4.0)"""
 
@@ -2764,25 +2979,129 @@ def get_ui_scale() -> float:
 def get_ui_scale_preference() -> float:
     """Get saved UI scale preference (0.0 = auto)"""
 
-def set_zoom_speed_preference(speed: float) -> None:
+def set_zoom_speed_preference(speed: float, persist: bool = True) -> None:
     """Set the default camera zoom speed (1-100)"""
 
 def get_zoom_speed_preference() -> float:
     """Get the default camera zoom speed"""
 
-def set_navigation_speed_preference(speed: float) -> None:
+def set_navigation_speed_preference(speed: float, persist: bool = True) -> None:
     """Set the default WASD navigation speed (1-100)"""
+
+def get_camera_browse_repeat() -> bool:
+    """Get whether held camera shortcuts repeat through dataset images"""
+
+def set_camera_browse_repeat(enabled: bool) -> None:
+    """Enable held camera shortcuts through dataset images"""
+
+def get_camera_selection_operation() -> str:
+    """Get the Scene Graph camera-selection dialog operation"""
+
+def get_camera_selection_group_id() -> int:
+    """Get the Scene Graph camera-selection dialog target group id"""
+
+def get_camera_browse_repeat_rate() -> float:
+    """Get camera image repeat rate in images per second"""
+
+def set_camera_browse_repeat_rate(rate: float, persist: bool = True) -> None:
+    """Set camera image repeat rate (1-20 images per second)"""
 
 def get_navigation_speed_preference() -> float:
     """Get the default WASD navigation speed"""
 
+def get_gamepad_test_state() -> dict:
+    """
+    Read connected controllers and the selected diagnostic sample; never consumes input or moves the camera.
+    """
+
+def take_gamepad_test_state() -> dict:
+    """
+    Read and consume diagnostic presses, independently of navigation commands.
+    """
+
+def set_gamepad_test_active(active: bool) -> None:
+    """
+    Acquire controller discovery while the gamepad preferences page is visible; release it on exit.
+    """
+
+def set_gamepad_test_device(device_id: int) -> bool:
+    """Select a connected controller for input testing, or zero for none."""
+
+def get_gamepad_navigation_state() -> dict:
+    """
+    Read saved gamepad preferences, current connection and navigation routing status.
+    """
+
+def set_gamepad_navigation(enabled: bool, device_id: int, dead_zone: float = 0.15000000596046448, look_speed: float = 1.5, move_speed: float = 1.0) -> bool:
+    """
+    Persist navigation enablement, tuning and assignments; connection IDs and viewport arming remain session-local.
+    """
+
+def get_gamepad_profiles_json() -> str:
+    """
+    Get the named controller layouts and optional model associations; independent of keymaps.
+    """
+
+def set_gamepad_profiles_json(serialized: str, expected: str = '') -> bool:
+    """
+    Validate and atomically apply named profiles, preserving global enablement and connected-device selection.
+    """
+
+def reset_gamepad_profiles() -> bool:
+    """
+    Reset all controller profiles and model associations and disable navigation. Does not affect keyboard profiles.
+    """
+
+def get_gamepad_profile_json() -> str: ...
+
+def get_gamepad_default_profile_json() -> str: ...
+
+def set_gamepad_bindings_json(serialized: str, expected_revision: int) -> bool:
+    """Atomically edit bindings without replacing enablement or tuning."""
+
+def set_gamepad_profile_json(serialized: str) -> bool: ...
+
+def get_gamepad_binding_catalog_json() -> str: ...
+
+def get_rendering_defaults_json() -> str:
+    """
+    Get user defaults for new projects; project VIEW values are independent overrides.
+    """
+
+def set_rendering_defaults_json(serialized: str) -> None:
+    """
+    Validate and persist rendering defaults without changing the current project.
+    """
+
+def capture_rendering_defaults() -> None:
+    """
+    Save current project overlay style and LOD cache limits as defaults for new projects.
+    """
+
+def apply_rendering_defaults() -> None:
+    """
+    Explicitly apply user defaults to the current project; other rendering fields are preserved.
+    """
+
 def get_trackpad_preferences() -> dict:
     """Get trackpad navigation preferences"""
 
-def set_trackpad_preferences(device: str, swipe_pans: bool, swipe_speed: float, zoom_speed: float) -> None:
+def set_trackpad_preferences(device: str, swipe_pans: bool, swipe_speed: float, zoom_speed: float, persist: bool = True) -> None:
     """
-    Persist and apply trackpad navigation preferences (device 'mouse', 'trackpad' or 'automatic'; speeds 1-100, 50 is the default)
+    Apply trackpad navigation preferences with optional persistence (device 'mouse', 'trackpad' or 'automatic'; speeds 1-100, 50 is the default)
     """
+
+def get_marketplace_preferences() -> dict:
+    """Get Marketplace preferences from the canonical user preferences store"""
+
+def set_marketplace_view(view: str) -> None:
+    """Set the Marketplace layout (card or list)"""
+
+def set_marketplace_git_checkout(enabled: bool) -> None:
+    """Set whether Marketplace installs use Git checkouts"""
+
+def reset_marketplace_preferences() -> None:
+    """Reset Marketplace layout and installation preferences"""
 
 def get_project_manager_preferences() -> dict:
     """
@@ -2819,11 +3138,29 @@ def set_scene_reconstruction(backend_id: str, preset_id: str) -> bool:
 def reset_scene_reconstruction_preferences() -> None:
     """Clear all saved scene reconstruction backend and preset preferences"""
 
+def get_graphics_backend() -> str:
+    """Get the graphics backend compiled into this application"""
+
+def get_vulkan_hardware() -> list:
+    """
+    Enumerate Vulkan GPU names and identities without initializing tensor contexts
+    """
+
+def get_cuda_hardware() -> list:
+    """Discover CUDA adapters without selecting a tensor backend"""
+
+def get_gpu_runtime_status() -> dict:
+    """
+    Get running GPU identities and whether saved GPU changes require a restart
+    """
+
 def get_tensor_backend_preferences() -> dict:
     """Get saved tensor backend preferences; changes apply after restart"""
 
-def set_tensor_backend_preferences(backend: str = 'auto', vulkan_device: str = '', vulkan_validation: int = 0, force_fp32_half: bool = False, force_no_atomic_float: bool = False) -> None:
-    """Save tensor backend preferences for the next application start"""
+def set_tensor_backend_preferences(backend: str = 'auto', vulkan_device: str = '', vulkan_validation: int = 0, force_fp32_half: bool = False, force_no_atomic_float: bool = False, rendering_vulkan_device: str = '', cuda_device: str = '') -> None:
+    """
+    Save tensor and rendering GPU preferences for the next application start
+    """
 
 def get_mcp_preferences() -> dict:
     """Get effective MCP HTTP server preferences"""
@@ -2833,6 +3170,27 @@ def get_mcp_access_token() -> str:
 
 def set_mcp_preferences(enabled: bool, expose_network: bool, port: int, request_logging: bool = False) -> bool:
     """Persist and immediately apply MCP HTTP server preferences"""
+
+def get_vr_state() -> dict:
+    """
+    Get whether VR can be entered, whether it is active, and the runtime status
+    """
+
+def get_vr_preferences() -> dict:
+    """Get the VR preferences"""
+
+def set_vr_preferences(enabled: bool, resolution_scale: float, scene_units_per_meter: float, move_speed: float, show_hands: bool = True, persist: bool = True) -> None:
+    """Set the VR preferences; VR support takes effect after restart"""
+
+def get_vr_runtimes() -> dict:
+    """
+    Get the OpenXR runtimes installed on this computer, the name of the system's active one, and the manifest of the one chosen for VR (empty: the active one)
+    """
+
+def set_vr_runtime(manifest: str) -> None:
+    """
+    Choose the OpenXR runtime VR uses by its manifest path; empty follows the system's active runtime. Takes effect after restart
+    """
 
 def get_mcp_port_override() -> int | None:
     """Get the MCP port set on the command line for this session, or None"""
@@ -2856,6 +3214,9 @@ def clear_project_location() -> None:
 
 def get_embed_dataset_by_default() -> bool:
     """Get whether new projects copy datasets into the project by default."""
+
+def mark_project_session_chapter_committed(chapter: str) -> None:
+    """Mark a committed project session setting change for autosave."""
 
 def set_embed_dataset_by_default(enabled: bool) -> bool:
     """Set whether new projects copy datasets into the project by default."""

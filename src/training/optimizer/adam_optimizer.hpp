@@ -43,6 +43,10 @@ namespace lfs::training {
 
         float growth_factor = 1.5f;  // Capacity growth factor
         size_t initial_capacity = 0; // Pre-allocation size (0 = auto)
+
+        // The higher SH coefficients take no step during the first 1,000 iterations. MRNF trains them from
+        // the first step. A property of the strategy, not stored in checkpoints.
+        bool sh_warmup = true;
     };
 
     struct AdamParamState {
@@ -53,8 +57,8 @@ namespace lfs::training {
         lfs::core::Tensor joint_bounds; // [n_bounds, 4] fp32; joint codec only
         int joint_bits = 0;             // 0=legacy, 8=SH, 16=non-SH
         int64_t step_count = 0;
-        size_t capacity = 0; // Allocated capacity (moment rows / float cells)
-        size_t size = 0;     // Used size
+        size_t capacity = 0; // Primitive rows, or float-layout cells for SH-rest (never packed bytes)
+        size_t size = 0;     // Used size in the same units as capacity
         [[nodiscard]] bool is_joint() const noexcept { return joint_bits != 0; }
     };
 
@@ -89,19 +93,36 @@ namespace lfs::training {
     public:
         explicit AdamOptimizer(lfs::core::SplatData& splat_data, const AdamConfig& config);
 
-        void step(int iteration);
-        // Groups and optimizer scalars. Loss and sparsity tensors stay unbound (absent_);
+        // Post-training refinement can update resident SH coefficients immediately.
+        void step(int iteration, bool apply_sh_warmup = true);
+        // Groups and optimizer scalars. Loss tensors stay unbound (absent_);
         // the caller overlays those when it builds the backward hand-off.
         lfs::gpu_ops::BackwardAdam prepare_fastgs_fused_adam(int iteration, lfs::core::TensorExecutionTarget execution_stream = lfs::core::TensorExecutionTarget::default_queue(lfs::core::default_gpu_backend()));
+        // Backward adds raw gradients into get_grad() instead of updating, so manual
+        // gradients can join them before step(). Resident SH rest is captured from its first step.
+        lfs::gpu_ops::BackwardAdam prepare_fastgs_gradient_capture(lfs::core::TensorExecutionTarget execution_stream);
         void commit_fastgs_fused_adam(int iteration);
         void set_frozen_mask(lfs::core::Tensor mask);
         [[nodiscard]] const lfs::core::Tensor& frozen_mask() const { return frozen_mask_; }
         void set_frozen_lr_scale(float scale);
         void set_crop_damping_mask(lfs::core::Tensor mask);
+        // Rows whose refine, sampling and keep scores are scaled by cropbox_lr_scale.
+        void set_crop_score_mask(lfs::core::Tensor mask);
+        // Rows inside the crop box ROI and the share of new splats they receive.
+        void set_crop_roi_rows(lfs::core::Tensor rows, float growth_inside);
         void set_cropbox_lr_scale(float scale);
         void set_per_splat_mean_step(bool enabled, float median_extent);
         // Retain the allocation for both explicit and fused Adam; CPU inputs are uploaded.
         void set_mean_step_far_mask(lfs::core::Tensor mask);
+        // Ray-depth coordinate (lfs/training/ray_depth_step.cuh): CUDA float32 [N, kStateStride] rows that
+        // follow the splats, and the coordinate's step bound; an empty tensor or a zero bound turns it off.
+        void set_ray_depth(lfs::core::Tensor state, float lr);
+        // Camera centre (CUDA float[3]) and far plane of the view whose gradients the next unfused step applies.
+        void set_ray_depth_view(const lfs::core::Tensor& camera_position, float far_limit) noexcept;
+        // The next step's loss compares rendered depth with an external depth target, which a move along the
+        // coordinate changes: that step leaves the coordinate and its statistics alone.
+        void skip_ray_depth_step() noexcept { ray_depth_skip_ = true; }
+        [[nodiscard]] const lfs::core::Tensor& ray_depth_state() const noexcept { return ray_depth_state_; }
         void set_screen_share_cap(const float* max_share, int n, float limit, float penalty);
         void refresh_screen_share_buffer();
         // Collection is independent of the hinge: refinement can still consume
@@ -112,10 +133,18 @@ namespace lfs::training {
         [[nodiscard]] const bool* mean_step_far_mask() const noexcept {
             return mean_step_far_mask_;
         }
+        [[nodiscard]] const lfs::core::Tensor& mean_step_far_mask_tensor() const noexcept { return mean_step_far_mask_storage_; }
         [[nodiscard]] int mean_step_far_mask_n() const noexcept { return mean_step_far_mask_n_; }
         [[nodiscard]] const lfs::core::Tensor& crop_damping_mask() const noexcept {
             return crop_damping_mask_;
         }
+        [[nodiscard]] const lfs::core::Tensor& crop_score_mask() const noexcept {
+            return crop_score_mask_;
+        }
+        [[nodiscard]] const lfs::core::Tensor& crop_roi_rows() const noexcept {
+            return crop_roi_rows_;
+        }
+        [[nodiscard]] float cropbox_growth_inside() const noexcept { return cropbox_growth_inside_; }
         [[nodiscard]] float cropbox_lr_scale() const noexcept { return cropbox_lr_scale_; }
 
         // Gradient management
@@ -193,12 +222,22 @@ namespace lfs::training {
         lfs::core::Tensor frozen_mask_;
         float frozen_lr_scale_ = 0.0f;
         lfs::core::Tensor crop_damping_mask_;
+        lfs::core::Tensor crop_score_mask_;
+        lfs::core::Tensor crop_roi_rows_;
+        float cropbox_growth_inside_ = 1.0f;
         float cropbox_lr_scale_ = 1.0f;
         bool per_splat_mean_step_ = false;
         float mean_step_median_extent_ = 0.0f;
         lfs::core::Tensor mean_step_far_mask_storage_;
         const bool* mean_step_far_mask_ = nullptr;
         int mean_step_far_mask_n_ = 0;
+        lfs::core::Tensor ray_depth_state_;
+        float ray_depth_lr_ = 0.0f;
+        lfs::core::Tensor ray_depth_camera_;
+        float ray_depth_far_limit_ = 0.0f;
+        bool ray_depth_skip_ = false;
+        // [N] between the halves of an unfused step: the proposed dt.
+        lfs::core::Tensor ray_depth_scratch_;
         const float* screen_share_max_ = nullptr;
         int screen_share_n_ = 0;
         float screen_share_limit_ = 0.0f;
@@ -211,11 +250,12 @@ namespace lfs::training {
         std::string param_name(ParamType type) const;
         void init_state(ParamType type, bool allocate_grad = false);
         void ensure_grad(ParamType type);
-        void step_shN(int iteration);
+        void step_shN(int iteration, bool apply_sh_warmup);
         [[nodiscard]] const lfs::gpu_ops::AdamOps& adam_ops() const;
         [[nodiscard]] lfs::gpu_ops::AdamHyper adam_hyper() const;
         [[nodiscard]] lfs::gpu_ops::AdamModifiers adam_modifiers() const;
         void validate_mean_step_far_mask();
+        [[nodiscard]] bool ray_depth_bound();
         size_t compute_new_capacity(size_t current_capacity, size_t required_size) const;
 
         // Quantized-moment helpers. Moments are uint8 (m signed @ zero-point 128, v as

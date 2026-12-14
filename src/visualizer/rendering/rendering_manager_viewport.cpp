@@ -4,9 +4,11 @@
 
 #include "core/camera.hpp"
 #include "core/logger.hpp"
+#include "core/services.hpp"
 #include "core/splat_data_transform.hpp"
 #include "mesh_offscreen_renderer.hpp"
 #include "model_renderability.hpp"
+#include "python/python_runtime.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/viewport_request_builder.hpp"
 #include "rendering_manager.hpp"
@@ -18,11 +20,14 @@
 #include "training/trainer.hpp"
 #endif
 #include "core/training_manager.hpp"
+#include "scene_custom_effects.hpp"
 #include "scene_renderer.hpp"
+#include "scene_training_interop.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "window/graphics_context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -181,6 +186,55 @@ namespace lfs::vis {
             return {begin, end - begin};
         }
 
+        // The meshes a viewport export composites, and the pixels they cover; none when off screen.
+        struct ExportMeshPass {
+            ViewportMeshPassDesc params;
+            glm::mat4 projection{1.0f};
+            glm::mat4 view_matrix{1.0f};
+            PixelRect rect;
+        };
+        [[nodiscard]] std::optional<ExportMeshPass> exportMeshPass(const SceneRenderState& state,
+                                                                   const RenderSettings& settings,
+                                                                   const RenderingManager::ExportImageRequest& request,
+                                                                   const float rasterization_scale,
+                                                                   const std::optional<float> ortho_scale) {
+            const lfs::rendering::ViewportData view{
+                .rotation = request.rotation,
+                .translation = request.translation,
+                .size = {request.width, request.height},
+                .focal_length_mm = std::clamp(request.focal_length_mm,
+                                              lfs::rendering::MIN_FOCAL_LENGTH_MM,
+                                              lfs::rendering::MAX_FOCAL_LENGTH_MM),
+                .orthographic = request.orthographic_override.value_or(settings.orthographic),
+                .ortho_scale = ortho_scale && std::isfinite(*ortho_scale) && *ortho_scale > 0.0f ? *ortho_scale
+                                                                                                 : settings.ortho_scale,
+            };
+            ExportMeshPass pass{
+                .params = {
+                    .view_projection = {},
+                    .camera_position = view.translation,
+                    .camera_backward = view.rotation[2],
+                    .items = buildViewportMeshDrawItems(state, settings, view.rotation[2]),
+                    .panels = {},
+                },
+            };
+            if (pass.params.items.empty()) {
+                return std::nullopt;
+            }
+            for (auto& item : pass.params.items) {
+                item.wireframe_width *= rasterization_scale;
+            }
+            pass.projection = view.getProjectionMatrix();
+            pass.view_matrix = view.getViewMatrix();
+            const int line_margin = static_cast<int>(std::ceil(settings.mesh_wireframe_width * rasterization_scale)) + 1;
+            pass.rect = meshScreenRect(pass.params.items, pass.projection * pass.view_matrix,
+                                       {request.width, request.height}, line_margin);
+            if (pass.rect.size.x <= 0 || pass.rect.size.y <= 0) {
+                return std::nullopt;
+            }
+            return pass;
+        }
+
         [[nodiscard]] lfs::Error meshExportError(std::string detail) {
             return lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::Internal,
@@ -231,6 +285,16 @@ namespace lfs::vis {
             static_cast<float>(viewport_width),
             static_cast<float>(viewport_height)};
 
+        const auto& presentation = viewState(view);
+        const auto extent = presentation.gt_composite_extent;
+        if (extent.x > 0 && extent.y > 0 && viewport_width > 0 && viewport_height > 0 &&
+            presentation.split_view_service_.isGTComparisonActive(settingsForView(view))) {
+            const auto rect = presentation.gt_composite_rect;
+            const glm::vec2 scale = glm::vec2(viewport_size) / glm::vec2(extent);
+            const glm::vec2 first = glm::round(glm::vec2(rect.x, rect.y) * scale);
+            const glm::vec2 last = glm::round(glm::vec2(rect.x + rect.z, rect.y + rect.w) * scale);
+            return {first.x, first.y, std::max(1.f, last.x - first.x), std::max(1.f, last.y - first.y)};
+        }
         if (viewState(view).gt_comparison_published_actual_frame_) {
             const auto& published = *viewState(view).gt_comparison_published_actual_frame_;
             const glm::ivec4 physical_rect =
@@ -466,7 +530,10 @@ namespace lfs::vis {
                                                                             const int height,
                                                                             std::optional<glm::vec3> background_color_override,
                                                                             std::optional<bool> orthographic_override,
-                                                                            std::optional<float> ortho_scale_override) {
+                                                                            std::optional<float> ortho_scale_override,
+                                                                            const bool equirectangular,
+                                                                            const bool deterministic_export,
+                                                                            const std::optional<float> scene_time) {
         if (width <= 0 || height <= 0) {
             return {};
         }
@@ -476,6 +543,7 @@ namespace lfs::vis {
         if (!hasRenderableGaussians(model)) {
             return {};
         }
+        attachCustomEffect(render_state, *scene_manager, scene_time.value_or(scene_time_));
 
         if (previewRenderNeedsTiling(width, height)) {
             return legacyPreviewImage(renderPreviewImageTiledWithState(
@@ -491,7 +559,7 @@ namespace lfs::vis {
                 background_color_override,
                 orthographic_override,
                 ortho_scale_override,
-                PreviewImageReadback::FloatRgb));
+                PreviewImageReadback::FloatRgb, 1.0f, equirectangular, deterministic_export));
         }
 
         return legacyPreviewImage(renderPreviewImageWithState(
@@ -508,7 +576,7 @@ namespace lfs::vis {
             orthographic_override,
             ortho_scale_override,
             background_color_override,
-            PreviewImageReadback::FloatRgb));
+            PreviewImageReadback::FloatRgb, 1.0f, equirectangular, nullptr, true, deterministic_export));
     }
 
     std::shared_ptr<lfs::core::Tensor> RenderingManager::renderDatasetCameraImage(SceneManager* const scene_manager,
@@ -636,6 +704,7 @@ namespace lfs::vis {
         if (!hasRenderableGaussians(model)) {
             return result;
         }
+        attachCustomEffect(render_state, *scene_manager, scene_time_);
 
         auto rendered = renderDepthCaptureToPreviewSlotWithState(
             getSettings(),
@@ -710,7 +779,8 @@ namespace lfs::vis {
                                                                                 std::optional<glm::vec3> background_color_override,
                                                                                 std::optional<bool> orthographic_override,
                                                                                 std::optional<float> ortho_scale_override,
-                                                                                const int reference_height) {
+                                                                                const int reference_height,
+                                                                                const bool equirectangular) {
         if (width <= 0 || height <= 0) {
             return {};
         }
@@ -722,6 +792,7 @@ namespace lfs::vis {
         if (!hasRenderableGaussians(model)) {
             return {};
         }
+        attachCustomEffect(render_state, *scene_manager, scene_time_);
 
         if (previewRenderNeedsTiling(width, height)) {
             return legacyPreviewImage(renderPreviewImageTiledWithState(
@@ -738,7 +809,7 @@ namespace lfs::vis {
                 orthographic_override,
                 ortho_scale_override,
                 PreviewImageReadback::UInt8Rgb,
-                rasterization_scale));
+                rasterization_scale, equirectangular));
         }
 
         return legacyPreviewImage(renderPreviewImageWithState(
@@ -756,7 +827,55 @@ namespace lfs::vis {
             ortho_scale_override,
             background_color_override,
             PreviewImageReadback::UInt8Rgb,
-            rasterization_scale));
+            rasterization_scale, equirectangular));
+    }
+
+    std::shared_ptr<lfs::core::Tensor> RenderingManager::renderLightFieldViewRgb8(
+        SceneManager* scene_manager, const glm::mat3& rotation, const glm::vec3& position,
+        const int width, const int height, const float fov_degrees, const float principal_shift_x,
+        const float near_distance, const float far_distance) {
+        if (width <= 0 || height <= 0 || width > 2048 || height > 2048 ||
+            !std::isfinite(fov_degrees) || fov_degrees < 1.0f || fov_degrees > 120.0f ||
+            !std::isfinite(principal_shift_x) || !std::isfinite(near_distance) ||
+            !std::isfinite(far_distance) || near_distance < 0.0f || far_distance <= near_distance) {
+            return {};
+        }
+        auto render_lock = acquireLiveModelRenderLock(scene_manager);
+        auto state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
+        const auto* model = state.combined_model;
+        if (!hasRenderableGaussians(model))
+            return {};
+        attachCustomEffect(state, *scene_manager, scene_time_);
+
+        auto settings = getSettings();
+        settings.scaling_modifier = 1.0f;
+        settings.depth_clip_enabled = false;
+        settings.orthographic = false;
+        settings.depth_view = false;
+        settings.normal_view = false;
+        settings.point_cloud_mode = false;
+        settings.show_rings = false;
+        settings.show_center_markers = false;
+        settings.selection_outline = false;
+        settings.desaturate_unselected = false;
+        settings.depth_filter_enabled = true;
+        settings.depth_filter_viz_mode = 2; // Hide splats outside the near/far slab.
+        settings.depth_filter_transform = lfs::geometry::EuclideanTransform(glm::quat_cast(rotation), position);
+        settings.depth_filter_min = glm::vec3(-1.0e9f, -1.0e9f, -far_distance);
+        settings.depth_filter_max = glm::vec3(1.0e9f, 1.0e9f, -near_distance);
+        const float focal = height / (2.0f * std::tan(glm::radians(fov_degrees) * 0.5f));
+        const lfs::rendering::CameraIntrinsics intrinsics{
+            .focal_x = focal,
+            .focal_y = focal,
+            .center_x = width * 0.5f + principal_shift_x,
+            .center_y = height * 0.5f};
+        auto image = renderPreviewImageWithState(
+            scene_manager, *model, std::move(state), rotation, position,
+            lfs::rendering::vFovToFocalLength(fov_degrees), width, height,
+            render_lock.has_value(), intrinsics, false, std::nullopt, std::nullopt,
+            PreviewImageReadback::UInt8Rgb, 1.0f, false, &settings, false);
+        releasePreviewImageResources();
+        return legacyPreviewImage(std::move(image));
     }
 
     std::shared_ptr<lfs::core::Tensor> RenderingManager::renderPreviewImageRgba8(SceneManager* const scene_manager,
@@ -767,7 +886,8 @@ namespace lfs::vis {
                                                                                  const int height,
                                                                                  std::optional<bool> orthographic_override,
                                                                                  std::optional<float> ortho_scale_override,
-                                                                                 const int reference_height) {
+                                                                                 const int reference_height,
+                                                                                 const bool equirectangular) {
         if (width <= 0 || height <= 0) {
             return {};
         }
@@ -779,6 +899,7 @@ namespace lfs::vis {
         if (!hasRenderableGaussians(model)) {
             return {};
         }
+        attachCustomEffect(render_state, *scene_manager, scene_time_);
 
         if (previewRenderNeedsTiling(width, height)) {
             return legacyPreviewImage(renderPreviewImageTiledWithState(
@@ -795,7 +916,7 @@ namespace lfs::vis {
                 orthographic_override,
                 ortho_scale_override,
                 PreviewImageReadback::UInt8Rgba,
-                rasterization_scale));
+                rasterization_scale, equirectangular));
         }
 
         return legacyPreviewImage(renderPreviewImageWithState(
@@ -813,7 +934,7 @@ namespace lfs::vis {
             ortho_scale_override,
             std::nullopt,
             PreviewImageReadback::UInt8Rgba,
-            rasterization_scale));
+            rasterization_scale, equirectangular));
     }
 
     std::shared_ptr<lfs::core::Tensor> RenderingManager::renderPreviewImage(const lfs::core::SplatData& model,
@@ -825,7 +946,9 @@ namespace lfs::vis {
                                                                             const int height,
                                                                             std::optional<glm::vec3> background_color_override,
                                                                             std::optional<bool> orthographic_override,
-                                                                            std::optional<float> ortho_scale_override) {
+                                                                            std::optional<float> ortho_scale_override,
+                                                                            const bool equirectangular,
+                                                                            const bool deterministic_export) {
         if (width <= 0 || height <= 0) {
             return {};
         }
@@ -843,7 +966,7 @@ namespace lfs::vis {
                 background_color_override,
                 orthographic_override,
                 ortho_scale_override,
-                PreviewImageReadback::FloatRgb));
+                PreviewImageReadback::FloatRgb, 1.0f, equirectangular, deterministic_export));
         }
 
         return legacyPreviewImage(renderPreviewImageWithState(
@@ -860,7 +983,7 @@ namespace lfs::vis {
             orthographic_override,
             ortho_scale_override,
             background_color_override,
-            PreviewImageReadback::FloatRgb));
+            PreviewImageReadback::FloatRgb, 1.0f, equirectangular, nullptr, true, deterministic_export));
     }
 
     std::shared_ptr<lfs::core::Tensor> RenderingManager::renderPreviewImageRgb8(const lfs::core::SplatData& model,
@@ -872,7 +995,8 @@ namespace lfs::vis {
                                                                                 const int height,
                                                                                 std::optional<glm::vec3> background_color_override,
                                                                                 std::optional<bool> orthographic_override,
-                                                                                std::optional<float> ortho_scale_override) {
+                                                                                std::optional<float> ortho_scale_override,
+                                                                                const bool equirectangular) {
         if (width <= 0 || height <= 0) {
             return {};
         }
@@ -890,7 +1014,7 @@ namespace lfs::vis {
                 background_color_override,
                 orthographic_override,
                 ortho_scale_override,
-                PreviewImageReadback::UInt8Rgb));
+                PreviewImageReadback::UInt8Rgb, 1.0f, equirectangular));
         }
 
         return legacyPreviewImage(renderPreviewImageWithState(
@@ -907,7 +1031,7 @@ namespace lfs::vis {
             orthographic_override,
             ortho_scale_override,
             background_color_override,
-            PreviewImageReadback::UInt8Rgb));
+            PreviewImageReadback::UInt8Rgb, 1.0f, equirectangular));
     }
 
     std::shared_ptr<lfs::core::Tensor> RenderingManager::renderPreviewImageRgba8(const lfs::core::SplatData& model,
@@ -918,7 +1042,8 @@ namespace lfs::vis {
                                                                                  const int width,
                                                                                  const int height,
                                                                                  std::optional<bool> orthographic_override,
-                                                                                 std::optional<float> ortho_scale_override) {
+                                                                                 std::optional<float> ortho_scale_override,
+                                                                                 const bool equirectangular) {
         if (width <= 0 || height <= 0) {
             return {};
         }
@@ -936,7 +1061,7 @@ namespace lfs::vis {
                 std::nullopt,
                 orthographic_override,
                 ortho_scale_override,
-                PreviewImageReadback::UInt8Rgba));
+                PreviewImageReadback::UInt8Rgba, 1.0f, equirectangular));
         }
 
         return legacyPreviewImage(renderPreviewImageWithState(
@@ -953,7 +1078,7 @@ namespace lfs::vis {
             orthographic_override,
             ortho_scale_override,
             std::nullopt,
-            PreviewImageReadback::UInt8Rgba));
+            PreviewImageReadback::UInt8Rgba, 1.0f, equirectangular));
     }
 
     void RenderingManager::releasePreviewImageResources() {
@@ -977,6 +1102,79 @@ namespace lfs::vis {
             lod_leaf_view_source_ = nullptr;
             lod_leaf_view_tree_ = nullptr;
         }
+    }
+
+    Result<bool> RenderingManager::prepareShaderExport(const ExportLease& lease, const core::SplatData* model, const RenderSettings* settings) {
+        if (lease.error)
+            return *lease.error;
+        if (lease.ended())
+            return make_error(ErrorInit{.code = ErrorCode::Cancelled, .domain = ErrorDomain::Rendering, .user_message = "The export was cancelled.", .detection = LFS_SOURCE_SITE_CURRENT()});
+        if (!lease.request)
+            return true;
+        if (lease.per_frame && !settings) {
+            auto* scene = services().sceneOrNull();
+            if (!scene)
+                return shadersNotReady();
+            auto lock = acquireLiveModelRenderLock(scene);
+            const auto state = scene->buildRenderState({.current_geometry = true});
+            const auto current = getSettings();
+            return prepareShaderExport(lease, state.combined_model, &current);
+        }
+        const auto failure = [](std::string message) { return make_error(ErrorInit{.code = ErrorCode::Unavailable, .domain = ErrorDomain::Rendering, .user_message = std::move(message), .detection = LFS_SOURCE_SITE_CURRENT()}); };
+        if (!last_graphics_context_)
+            return failure("No graphics context is available for shader export.");
+        if (!scene_renderer_)
+            scene_renderer_ = createSceneRenderer(*last_graphics_context_);
+        auto* const effects = customEffects();
+        if (!effects)
+            return failure("User shaders need the Vulkan viewport renderer.");
+        if (auto initialized = effects->initializePrograms(); !initialized)
+            return std::move(initialized).error();
+        std::vector<std::string> hosts;
+        if (settings && (settings->point_cloud_mode || !model || model->size() == 0))
+            return true;
+        const auto& frame = lease.frame;
+        const bool framed = frame.width > 0 && frame.height > 0;
+        if (model && settings && framed) {
+            const auto leaf_view = lodLeafRenderView(*model);
+            if (leaf_view)
+                model = leaf_view.get();
+            rendering::ViewportRenderRequest request;
+            request.gut = rendering::isGutBackend(rendering::normalizeViewerRasterBackend(settings->raster_backend, settings->gut));
+            request.sh_degree = settings->sh_degree;
+            request.frame_view.size = {1, 1};
+            request.deterministic_export = true; // exports and scripted previews keep stable ties
+            if (auto prepared = effects->plan(*model, request, preview_render_target_); !prepared)
+                return std::move(prepared).error();
+            const auto plan = [&](const bool banded, const bool capture) {
+                request.frame_view.subregion_full_size = banded ? glm::ivec2(1) : glm::ivec2(0);
+                const auto host = effects->planHost(request, preview_render_target_, false, capture, false);
+                if (!host.empty() && !std::ranges::contains(hosts, host))
+                    hosts.emplace_back(host);
+            };
+            // The size alone decides banding; a depth capture is never tiled.
+            plan(!frame.depth && previewRenderNeedsTiling(frame.width, frame.height), frame.depth);
+            if (frame.bands)
+                plan(true, false);
+        }
+        if (!lease.missing.empty()) {
+            for (auto& host : std::exchange(lease.missing, {}))
+                if (!std::ranges::contains(hosts, host))
+                    hosts.push_back(std::move(host));
+            lease.snapshot.reset(); // the draw found it incomplete
+            lease.discovered = true;
+        }
+        if (!framed && !lease.discovered)
+            return true; // nothing planned: the draw links what it finds missing
+        if (!lease.snapshot || !hosts.empty()) {
+            auto snapshot = shader_service_->exportSnapshot(lease, hosts);
+            if (!snapshot)
+                return snapshot.error();
+            if (!*snapshot)
+                return false;
+            lease.snapshot = *snapshot;
+        }
+        return effects->preparePrograms(lease.snapshot->programs, lease.programs, [changes = lease.changes] { changes->notify(); });
     }
 
     std::shared_ptr<const lfs::core::SplatData> RenderingManager::lodLeafRenderView(
@@ -1009,6 +1207,15 @@ namespace lfs::vis {
     }
 
     Result<core::Tensor> RenderingManager::renderLinearImage(SceneManager* scene_manager, const ExportImageRequest& request) {
+        return renderLinearImageImpl(scene_manager, nullptr, {}, request);
+    }
+
+    Result<core::Tensor> RenderingManager::renderLinearImage(const core::SplatData& model, SceneRenderState state, const ExportImageRequest& request) {
+        return renderLinearImageImpl(nullptr, &model, std::move(state), request);
+    }
+
+    Result<core::Tensor> RenderingManager::renderLinearImageImpl(SceneManager* scene_manager, const core::SplatData* snapshot,
+                                                                 SceneRenderState snapshot_state, const ExportImageRequest& request) {
         if (request.width <= 0 || request.height <= 0)
             return previewImageFailure(ErrorCode::InvalidArgument, "Invalid float render dimensions");
         if (request.mode != ExportPostProcessMode::Transparent && request.mode != ExportPostProcessMode::Opaque)
@@ -1019,8 +1226,9 @@ namespace lfs::vis {
         } guard{*this};
         try {
             auto render_lock = acquireLiveModelRenderLock(scene_manager);
-            auto state = scene_manager ? scene_manager->buildRenderState({.current_geometry = true}) : SceneRenderState{};
-            const auto* model = state.combined_model;
+            auto state = snapshot ? std::move(snapshot_state) : scene_manager ? scene_manager->buildRenderState({.current_geometry = true})
+                                                                              : SceneRenderState{};
+            const auto* model = snapshot ? snapshot : state.combined_model;
             if (!hasRenderableGaussians(model))
                 return previewImageFailure(ErrorCode::FailedPrecondition, "No renderable Gaussian model is available");
             const auto readback = request.mode == ExportPostProcessMode::Transparent ? PreviewImageReadback::LinearRgba : PreviewImageReadback::LinearOpaqueRgba;
@@ -1029,10 +1237,10 @@ namespace lfs::vis {
             auto image = previewRenderNeedsTiling(request.width, request.height)
                              ? renderPreviewImageTiledWithState(scene_manager, *model, std::move(state), request.rotation, request.translation,
                                                                 request.focal_length_mm, request.width, request.height, render_lock.has_value(), std::nullopt,
-                                                                request.orthographic_override, ortho_scale, readback, scale)
+                                                                request.orthographic_override, ortho_scale, readback, scale, request.equirectangular)
                              : renderPreviewImageWithState(scene_manager, *model, std::move(state), request.rotation, request.translation,
                                                            request.focal_length_mm, request.width, request.height, render_lock.has_value(), std::nullopt,
-                                                           request.orthographic_override, ortho_scale, std::nullopt, readback, scale);
+                                                           request.orthographic_override, ortho_scale, std::nullopt, readback, scale, request.equirectangular);
             // The captured CPU tensor owns its samples; renderer resources can retire.
             if (!image)
                 return std::move(image).error();
@@ -1085,17 +1293,120 @@ namespace lfs::vis {
         lfs::core::Tensor image;
         if (rendered && rendered->is_valid()) {
             image = std::move(*rendered);
-        } else if (request.mode == ExportPostProcessMode::EnvironmentComposite ||
-                   (scene_manager && !scene_manager->getScene().getVisibleMeshes().empty())) {
-            // No renderable Gaussians: the environment alone (zero alpha composites
-            // to pure environment, as in the video export) or the background, with
-            // the meshes composited on top below.
-            image = emptyExportImage(request.width, request.height, request.mode, settings.background_color);
-            if (!image.is_valid()) {
-                return std::unexpected("export failed to allocate the background image");
-            }
         } else {
-            return std::unexpected("export render produced no image");
+            // Scene content only. Grid and camera frustums stay viewport overlays.
+            // An empty result means no point cloud; error is a render failure.
+            struct PointCloudExport {
+                lfs::core::Tensor image;
+                bool present = false;
+                std::string error;
+            };
+            auto point_cloud = [&]() -> PointCloudExport {
+                if (!scene_manager) {
+                    return {};
+                }
+                auto render_lock = acquireLiveModelRenderLock(scene_manager);
+                auto render_state = scene_manager->buildRenderState({.current_geometry = true});
+                const auto* const cloud = render_state.point_cloud;
+                if (!cloud || cloud->size() <= 0 || !cloud->means.is_valid() || !cloud->colors.is_valid()) {
+                    return {};
+                }
+                if (!last_graphics_context_) {
+                    return {.image = {}, .present = false, .error = "no Vulkan context is available"};
+                }
+                if (last_graphics_context_->terminalState() != RendererTerminalState::Running) {
+                    return {.image = {},
+                            .present = false,
+                            .error = "renderer is unavailable after a GPU failure; restart LichtFeld Studio"};
+                }
+
+                const int width = request.width;
+                const int height = request.height;
+                const bool transparent = request.mode != ExportPostProcessMode::Opaque;
+                RenderSettings preview_settings = settings;
+                preview_settings.focal_length_mm = std::clamp(
+                    request.focal_length_mm, lfs::rendering::MIN_FOCAL_LENGTH_MM, lfs::rendering::MAX_FOCAL_LENGTH_MM);
+                preview_settings.split_view_mode = SplitViewMode::Disabled;
+                preview_settings.equirectangular = false;
+                if (request.orthographic_override) {
+                    preview_settings.orthographic = *request.orthographic_override;
+                }
+                if (const auto ortho_scale =
+                        exportOrthoScale(request.ortho_scale_override, height, request.reference_height);
+                    ortho_scale && std::isfinite(*ortho_scale) && *ortho_scale > 0.0f) {
+                    preview_settings.ortho_scale = *ortho_scale;
+                }
+
+                Viewport viewport(static_cast<std::size_t>(width), static_cast<std::size_t>(height));
+                viewport.setViewMatrix(request.rotation, request.translation);
+                std::vector<glm::mat4> transforms{render_state.point_cloud_transform};
+                FrameContext frame_ctx{
+                    .viewport = viewport,
+                    .scene_manager = scene_manager,
+                    .scene_state = std::move(render_state),
+                    .settings = preview_settings,
+                    .render_size = {width, height},
+                    .viewport_pos = {0, 0},
+                    .gaussian_selection_visible = gaussian_selection_visible_,
+                    .cursor_preview = {},
+                    .gizmo = {},
+                    .view_panels = {},
+                };
+                auto pc_request = buildPointCloudRenderRequest(frame_ctx, {width, height}, transforms);
+                auto point_request = buildPointSceneRequest(pc_request, preview_settings);
+                point_request.positions = &cloud->means;
+                point_request.colors = &cloud->colors;
+                point_request.transparent_background = transparent;
+                point_request.equirectangular = false;
+                // Export reads the image immediately. The live viewport leaves this wait on the GPU.
+                point_request.synchronize_output = true;
+                if (transparent) {
+                    point_request.background_color = glm::vec3(0.0f);
+                }
+
+                // One-shot renderer and target, so export does not resize the live viewport's images.
+                // A missing graphics backend throws; the caller already rejected a terminal context.
+                std::unique_ptr<PointSceneRenderer> renderer = createPointSceneRenderer(*last_graphics_context_);
+                const RenderTargetId export_target = render_targets_.allocate();
+                struct ExportTargetGuard {
+                    PointSceneRenderer& renderer;
+                    RenderTargetRegistry& targets;
+                    RenderTargetId id;
+                    ~ExportTargetGuard() {
+                        renderer.releaseRenderTarget(id);
+                        targets.release(id);
+                    }
+                } export_target_guard{*renderer, render_targets_, export_target};
+                if (auto rendered_points = renderer->render(point_request, export_target); !rendered_points) {
+                    return {.image = {}, .present = false, .error = rendered_points.error()};
+                }
+                auto readback = renderer->readOutputImage(export_target, true);
+                if (!readback || !*readback || !(*readback)->is_valid()) {
+                    return {.image = {},
+                            .present = false,
+                            .error = readback ? "export render produced no image" : readback.error()};
+                }
+                auto exported = transparent ? std::move(**readback) : (*readback)->slice(2, 0, 3).contiguous();
+                if (!exported.is_valid() || !exported.is_contiguous()) {
+                    return {.image = {}, .present = false, .error = "export render produced no image"};
+                }
+                return {.image = std::move(exported), .present = true, .error = {}};
+            }();
+            if (!point_cloud.error.empty()) {
+                return std::unexpected(std::move(point_cloud.error));
+            }
+            if (point_cloud.present) {
+                image = std::move(point_cloud.image);
+            } else if (request.mode == ExportPostProcessMode::EnvironmentComposite ||
+                       (scene_manager && !scene_manager->getScene().getVisibleMeshes().empty())) {
+                // No Gaussians or point cloud: environment (zero alpha) or background, then meshes.
+                image = emptyExportImage(request.width, request.height, request.mode, settings.background_color);
+                if (!image.is_valid()) {
+                    return std::unexpected("export failed to allocate the background image");
+                }
+            } else {
+                return std::unexpected("export render produced no image");
+            }
         }
 
         const ExportPostProcessView view{
@@ -1118,6 +1429,78 @@ namespace lfs::vis {
         return processed;
     }
 
+    Result<core::Tensor> RenderingManager::renderTransparentExportFallback(
+        SceneManager* const scene_manager, const ExportImageRequest& request) {
+        const auto pass = [&](const float background) {
+            return renderPreviewImageRgb8(scene_manager, request.rotation, request.translation,
+                                          request.focal_length_mm, request.width, request.height,
+                                          glm::vec3{background}, request.orthographic_override,
+                                          request.ortho_scale_override, request.reference_height);
+        };
+        const auto black_rgb = pass(0.0f);
+        const auto white_rgb = pass(1.0f);
+        if (!black_rgb || !white_rgb || !black_rgb->is_valid() || !white_rgb->is_valid() ||
+            black_rgb->shape() != white_rgb->shape() || black_rgb->ndim() != 3 || black_rgb->shape()[2] != 3) {
+            return make_error(ErrorInit{
+                .code = ErrorCode::FailedPrecondition,
+                .domain = ErrorDomain::Rendering,
+                .user_message = "transparent viewport export expected matching RGB images",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+        auto rgba = core::Tensor::empty({black_rgb->shape()[0], black_rgb->shape()[1], std::size_t{4}},
+                                        core::Device::CPU, core::DataType::UInt8);
+        const auto* const black = black_rgb->ptr<uint8_t>();
+        const auto* const white = white_rgb->ptr<uint8_t>();
+        auto* const out = rgba.ptr<uint8_t>();
+        for (std::size_t i = 0; i < black_rgb->numel() / 3; ++i) {
+            const auto src = i * 3;
+            const auto dst = i * 4;
+            const float delta = (static_cast<float>(white[src]) - static_cast<float>(black[src]) +
+                                 static_cast<float>(white[src + 1]) - static_cast<float>(black[src + 1]) +
+                                 static_cast<float>(white[src + 2]) - static_cast<float>(black[src + 2])) /
+                                (3.0f * 255.0f);
+            const float alpha = std::clamp(1.0f - delta, 0.0f, 1.0f);
+            for (std::size_t channel = 0; channel < 3; ++channel) {
+                const float recovered = alpha > 1.0e-6f ? static_cast<float>(black[src + channel]) / alpha : 0.0f;
+                out[dst + channel] = static_cast<uint8_t>(std::lround(std::clamp(recovered, 0.0f, 255.0f)));
+            }
+            out[dst + 3] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
+        }
+        const auto settings = getSettings();
+        const ExportPostProcessView view{
+            .rotation = request.rotation,
+            .focal_length_mm = request.focal_length_mm,
+            .equirectangular_view = settings.equirectangular,
+            .controller_predict_size = this->state().frame_lifecycle_service_.lastViewportSize(),
+        };
+        return from_legacy_expected(
+            applyExportPostProcess(std::move(rgba), scene_manager, settings, getCurrentCameraId(),
+                                   ExportPostProcessMode::Transparent, view),
+            LegacyErrorContext{
+                .code = ErrorCode::FailedPrecondition,
+                .domain = ErrorDomain::Rendering,
+                .operation = "Post-process transparent export",
+                .source = LFS_SOURCE_SITE_CURRENT(),
+            });
+    }
+
+    RenderingManager::ExportFrame RenderingManager::exportImageFrame(SceneManager* const scene_manager,
+                                                                     const ExportImageRequest& request) {
+        ExportFrame frame{.width = request.width, .height = request.height};
+        if (!scene_manager) {
+            return frame;
+        }
+        auto render_lock = acquireLiveModelRenderLock(scene_manager);
+        const auto render_state = scene_manager->buildRenderState({.current_geometry = true});
+        const int height = request.height;
+        frame.bands = hasRenderableGaussians(render_state.combined_model) &&
+                      exportMeshPass(render_state, getSettings(), request,
+                                     exportRasterizationScale(height, request.reference_height),
+                                     exportOrthoScale(request.ortho_scale_override, height, request.reference_height));
+        return frame;
+    }
+
     lfs::Status RenderingManager::compositeExportMeshes(
         SceneManager* const scene_manager,
         const ExportImageRequest& request,
@@ -1137,35 +1520,14 @@ namespace lfs::vis {
         const auto settings = getSettings();
         const float rasterization_scale = exportRasterizationScale(height, request.reference_height);
         const auto ortho_scale = exportOrthoScale(request.ortho_scale_override, height, request.reference_height);
-        const lfs::rendering::ViewportData view{
-            .rotation = request.rotation,
-            .translation = request.translation,
-            .size = {width, height},
-            .focal_length_mm = std::clamp(request.focal_length_mm,
-                                          lfs::rendering::MIN_FOCAL_LENGTH_MM,
-                                          lfs::rendering::MAX_FOCAL_LENGTH_MM),
-            .orthographic = request.orthographic_override.value_or(settings.orthographic),
-            .ortho_scale = ortho_scale && std::isfinite(*ortho_scale) && *ortho_scale > 0.0f ? *ortho_scale
-                                                                                             : settings.ortho_scale,
-        };
-        ViewportMeshPassDesc mesh_params{
-            .view_projection = {},
-            .camera_position = view.translation,
-            .items = buildViewportMeshDrawItems(render_state, settings, view.translation),
-        };
-        if (mesh_params.items.empty()) {
+        auto pass = exportMeshPass(render_state, settings, request, rasterization_scale, ortho_scale);
+        if (!pass) {
             return {};
         }
-        for (auto& item : mesh_params.items) {
-            item.wireframe_width *= rasterization_scale;
-        }
-        const glm::mat4 projection = view.getProjectionMatrix();
-        const glm::mat4 view_matrix = view.getViewMatrix();
-        const int line_margin = static_cast<int>(std::ceil(settings.mesh_wireframe_width * rasterization_scale)) + 1;
-        const auto mesh_rect = meshScreenRect(mesh_params.items, projection * view_matrix, {width, height}, line_margin);
-        if (mesh_rect.size.x <= 0 || mesh_rect.size.y <= 0) {
-            return {};
-        }
+        auto& mesh_params = pass->params;
+        const glm::mat4& projection = pass->projection;
+        const glm::mat4& view_matrix = pass->view_matrix;
+        const auto mesh_rect = pass->rect;
         const int rows_begin = mesh_rect.origin.y;
         const int rows_end = mesh_rect.origin.y + mesh_rect.size.y;
 
@@ -1252,6 +1614,99 @@ namespace lfs::vis {
         return {};
     }
 
+    void RenderingManager::releaseVrResources() {
+        for (auto& target : vr_render_targets_) {
+            if (!target.valid())
+                continue;
+            if (scene_renderer_ && scene_renderer_->hasRenderTarget(target) && !scene_renderer_->releaseRenderTarget(target))
+                continue;
+            render_targets_.release(target);
+            target = {};
+        }
+    }
+
+    RenderSettings RenderingManager::vrRenderSettings(RenderSettings settings) {
+        settings.split_view_mode = SplitViewMode::Disabled;
+        settings.orthographic = settings.equirectangular = settings.depth_view = settings.normal_view = false;
+        settings.point_cloud_mode = false;
+        settings.show_grid = settings.show_coord_axes = settings.show_pivot = false;
+        settings.show_camera_frustums = settings.show_rings = settings.show_center_markers = false;
+        settings.desaturate_unselected = false;
+        return settings;
+    }
+
+    lfs::Result<std::array<vr::EyeFrame, 2>> RenderingManager::renderVrEyes(
+        GraphicsContext& context, SceneManager& scene,
+        const std::array<lfs::rendering::FrameView, 2>& views) {
+        const auto unavailable = [](std::string message) {
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Unavailable,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        };
+        last_graphics_context_ = &context;
+        // The desktop mirror of the previous frame still samples the eye images.
+        if (!context.waitForSubmittedFrames())
+            return unavailable("Could not retire the desktop VR mirror.");
+        auto snapshot = scene.buildRenderState({.current_geometry = true});
+        if (!hasRenderableGaussians(snapshot.combined_model))
+            return unavailable("VR requires a visible Gaussian model in edit mode.");
+        // LoD files hold hierarchy nodes besides the renderable leaves.
+        const auto leaves = lodLeafRenderView(*snapshot.combined_model);
+        const auto& model = leaves ? *leaves : *snapshot.combined_model;
+        if (!scene_renderer_)
+            scene_renderer_ = createSceneRenderer(context);
+        if (!scene_renderer_)
+            return unavailable("VR needs the Vulkan viewport renderer.");
+        rendererTrainingInterop(*scene_renderer_).setLiveSubmitCallback({});
+        const auto settings = vrRenderSettings(getSettings());
+        std::array<vr::EyeFrame, 2> eyes{};
+        for (std::size_t i = 0; i < eyes.size(); ++i) {
+            if (!vr_render_targets_[i].valid())
+                vr_render_targets_[i] = render_targets_.allocate();
+            Viewport viewport(static_cast<std::size_t>(views[i].size.x), static_cast<std::size_t>(views[i].size.y));
+            viewport.setViewMatrix(views[i].rotation, views[i].translation);
+            const FrameContext frame{
+                .viewport = viewport,
+                .scene_manager = &scene,
+                .model = &model,
+                .scene_state = snapshot,
+                .settings = settings,
+                .render_size = views[i].size,
+                .viewport_pos = {0, 0},
+                .gaussian_selection_visible = false,
+                .cursor_preview = {},
+                .gizmo = {},
+                .view_panels = {},
+            };
+            auto request = buildViewportRenderRequest(frame, views[i].size);
+            request.frame_view = views[i];
+            request.frame_view.background_color = settings.background_color;
+            request.overlay = {};
+            request.transparent_background = false;
+            request.require_exact_depth = false;
+            request.raster_backend = lfs::rendering::normalizeViewerRasterBackend(request.raster_backend, request.gut);
+            request.gut = lfs::rendering::isGutBackend(request.raster_backend);
+            const auto result = scene_renderer_->render(model, request, false, vr_render_targets_[i]);
+            if (!result)
+                return unavailable(result.error());
+            eyes[i] = {.image = result->image,
+                       .image_view = result->image_view,
+                       .image_layout = result->image_layout,
+                       .image_generation = result->generation,
+                       .completion_timeline = result->completion_semaphore,
+                       .completion_value = result->completion_value,
+                       .size = result->size,
+                       .alloc_size = result->alloc_size,
+                       .flip_y = result->flip_y,
+                       .rendered = true};
+        }
+        retainVksplatScratch();
+        return eyes;
+    }
+
     Result<std::shared_ptr<core::Tensor>> RenderingManager::renderPreviewImageWithState(
         SceneManager* const scene_manager,
         const lfs::core::SplatData& model,
@@ -1267,14 +1722,18 @@ namespace lfs::vis {
         std::optional<float> ortho_scale_override,
         std::optional<glm::vec3> background_color_override,
         const PreviewImageReadback readback,
-        const float rasterization_scale) {
+        const float rasterization_scale,
+        const bool equirectangular,
+        const RenderSettings* settings_override,
+        const bool gaussian_selection_visible,
+        const bool deterministic_export) {
         const auto readback_config =
             previewImageReadbackConfig(readback, background_color_override.has_value());
 
-        // Image exports need stable ties. Float previews (including sequencer
-        // thumbnails) keep the interactive sort and cold-frame warmup.
+        // Output purpose, not pixel format, selects stable ties. Interactive
+        // thumbnails explicitly retain the fast sort and cold-frame warmup.
         auto rendered = renderPreviewImageToPreviewSlotWithState(
-            getSettings(),
+            settings_override ? *settings_override : getSettings(),
             scene_manager,
             model,
             scene_state,
@@ -1292,7 +1751,8 @@ namespace lfs::vis {
             background_color_override,
             readback_config.transparent_background_override,
             rasterization_scale,
-            readback != PreviewImageReadback::FloatRgb, readback_config.capture_float_color);
+            deterministic_export, readback_config.capture_float_color, equirectangular,
+            gaussian_selection_visible);
         if (!rendered) {
             if (!intrinsics_override && isTileInstanceOverflow(rendered.error()) &&
                 height > kMinPreviewSubdivisionHeight) {
@@ -1310,7 +1770,7 @@ namespace lfs::vis {
                     orthographic_override,
                     ortho_scale_override,
                     readback,
-                    rasterization_scale);
+                    rasterization_scale, equirectangular, deterministic_export);
             }
             LOG_ERROR("Gaussian preview image render failed: {}", rendered.error());
             return previewImageFailure(ErrorCode::InvalidArgument, "Invalid preview dimensions");
@@ -1357,7 +1817,8 @@ namespace lfs::vis {
         std::optional<glm::vec3> background_color_override,
         std::optional<bool> transparent_background_override,
         const float rasterization_scale,
-        const bool deterministic_export, const bool capture_float_color) {
+        const bool deterministic_export, const bool capture_float_color, const bool equirectangular,
+        const bool gaussian_selection_visible) {
         if (width <= 0 || height <= 0) {
             return std::unexpected("invalid preview render dimensions");
         }
@@ -1382,7 +1843,7 @@ namespace lfs::vis {
             lfs::rendering::MIN_FOCAL_LENGTH_MM,
             lfs::rendering::MAX_FOCAL_LENGTH_MM);
         preview_settings.split_view_mode = SplitViewMode::Disabled;
-        preview_settings.equirectangular = false;
+        preview_settings.equirectangular = equirectangular;
         if (background_color_override) {
             preview_settings.background_color = *background_color_override;
         }
@@ -1407,6 +1868,7 @@ namespace lfs::vis {
             .settings = preview_settings,
             .render_size = {width, height},
             .viewport_pos = {0, 0},
+            .gaussian_selection_visible = gaussian_selection_visible,
             .cursor_preview = {},
             .gizmo = {},
             .view_panels = {},
@@ -1414,12 +1876,14 @@ namespace lfs::vis {
 
         auto request = buildViewportRenderRequest(frame_ctx, frame_ctx.render_size);
         request.capture_float_color = capture_float_color;
+        request.require_complete_output = true;
         if (capture_float_color)
             request.depth_view = false;
         if (transparent_background_override) {
             request.transparent_background = *transparent_background_override;
         }
         const auto supplied_intrinsics_override = intrinsics_override;
+        request.deterministic_export = deterministic_export;
         request.frame_view.intrinsics_override = std::move(intrinsics_override);
         if (supplied_intrinsics_override) {
             request.frame_view.containment_intrinsics = *supplied_intrinsics_override;
@@ -1440,8 +1904,19 @@ namespace lfs::vis {
             scene_renderer_ = createSceneRenderer(*last_graphics_context_);
         }
 
-        // Preview/export uses the renderer's exact two-batch count gate; one
-        // render is complete for this view and can be read back immediately.
+        if (auto* const effects = customEffects()) {
+            effects->select_programs = [this, effects](const std::string_view host,
+                                                       const lfs::rendering::ViewportRenderRequest&) -> Status {
+                if (export_draw_)
+                    return selectExportPrograms(host);
+                if (shader_service_ && shader_service_->hasBindings() && shader_service_->hasApplicableBindings(sequencer_custom_reveal_))
+                    shader_service_->demandLive(std::array{std::string(host)}, last_complete_);
+                effects->usePrograms(live_programs_);
+                return {};
+            };
+        }
+        // Preview/export output is read back right after this call, so the
+        // renderer returns only a complete frame for this view.
         auto render_result = scene_renderer_->render(
             model,
             request,
@@ -1469,7 +1944,9 @@ namespace lfs::vis {
         std::optional<bool> orthographic_override,
         std::optional<float> ortho_scale_override,
         const PreviewImageReadback readback,
-        const float rasterization_scale) {
+        const float rasterization_scale,
+        const bool equirectangular,
+        const bool deterministic_export) {
         if (width <= 0 || height <= 0) {
             return previewImageFailure(ErrorCode::InvalidArgument, "Invalid tiled preview dimensions");
         }
@@ -1499,7 +1976,11 @@ namespace lfs::vis {
             return previewImageFailure(ErrorCode::ResourceExhausted, "Tiled preview output allocation failed");
         }
 
-        int band_height_limit = tile_height_limit;
+        // Normals sample adjacent pixels. Keep the halo tile-aligned so raster
+        // grouping stays stable, then read back only each band's interior rows.
+        const auto settings = getSettings();
+        const int halo = viewportDisplayMode(settings) == ViewportDisplayMode::Normal ? kPreviewTileHeightAlignment : 0;
+        int band_height_limit = std::max(kPreviewTileHeightAlignment, tile_height_limit - 2 * halo);
         // #1574 1-deep export pipelining: submit ticket for band N, render band N+1,
         // then wait ticket N (memcpy on deliver), submit N+1, ... At most one outstanding
         // export ticket. With the 3-deep OutputSlotRing + cell pin, Preview reuse of the
@@ -1508,11 +1989,10 @@ namespace lfs::vis {
         std::optional<std::uint64_t> outstanding_export_ticket;
         for (int tile_y = 0; tile_y < height;) {
             int tile_height = std::min(band_height_limit, height - tile_y);
-            const auto intrinsics = previewTileIntrinsics(
-                width,
-                height,
-                focal_length_mm);
+            const int render_y = std::max(tile_y - halo, 0);
+            const auto intrinsics = equirectangular ? std::nullopt : std::optional{previewTileIntrinsics(width, height, focal_length_mm)};
             while (true) {
+                const int render_height = std::min(tile_y + tile_height + halo, height) - render_y;
                 auto rendered = renderPreviewImageToPreviewSlotWithState(
                     getSettings(),
                     scene_manager,
@@ -1522,17 +2002,17 @@ namespace lfs::vis {
                     position,
                     focal_length_mm,
                     tile_width,
-                    tile_height,
+                    render_height,
                     render_lock_held,
                     intrinsics,
-                    {0, tile_y},
+                    {0, render_y},
                     {width, height},
                     orthographic_override,
                     ortho_scale_override,
                     background_color_override,
                     readback_config.transparent_background_override,
                     rasterization_scale,
-                    true, readback_config.capture_float_color);
+                    deterministic_export, readback_config.capture_float_color, equirectangular);
                 if (rendered) {
                     break;
                 }
@@ -1557,10 +2037,13 @@ namespace lfs::vis {
             if (readback_config.capture_float_color) {
                 // Consume the owned, synchronized float band before raster scratch
                 // is reused. The existing byte pipeline remains asynchronous.
+                // Like it, keep only the band's interior rows, without the halo.
                 auto image = scene_renderer_->readLinearColorImage(preview_render_target_);
                 if (!image)
                     return std::move(image).error();
-                output.slice(0, size_t(tile_y), size_t(tile_y + tile_height)).copy_from(**image);
+                const auto interior = size_t(tile_y - render_y);
+                output.slice(0, size_t(tile_y), size_t(tile_y + tile_height))
+                    .copy_from((**image).slice(0, interior, interior + size_t(tile_height)));
                 tile_y += tile_height;
                 continue;
             }
@@ -1579,7 +2062,9 @@ namespace lfs::vis {
                 preview_render_target_,
                 output,
                 0,
-                tile_y);
+                tile_y,
+                tile_y - render_y,
+                tile_height);
             if (!ticket) {
                 LOG_TRACE("Gaussian preview tiled readback submit failed at tile y={} height={}: {}",
                           tile_y,
@@ -1603,11 +2088,37 @@ namespace lfs::vis {
 
     float RenderingManager::getDepthAtPixel(ViewId view, const int x, const int y,
                                             const std::optional<SplitViewPanelId> panel, const bool nonblocking) const {
+        return sampleDepthAtPixel(view, x, y, panel, nonblocking, false);
+    }
+
+    float RenderingManager::getSurfaceDepthAtPixel(const int x, const int y, const glm::ivec2 source_size,
+                                                   const std::optional<SplitViewPanelId> panel) {
+        if (x < 0 || y < 0 || x >= source_size.x || y >= source_size.y)
+            return -1.0f;
+        const auto view = activeViewId();
+        const float depth = sampleDepthAtPixel(view, x, y, panel, true, exact_surface_picking_, source_size);
+        // Point-cloud readback already schedules its own GUI-only retry.
+        if (depth == PointSceneRenderer::kDepthSamplePending && !viewState(view).viewport_artifact_service_.hasDepthSampler()) {
+            markDirty(DirtyFlag::VIEWPORT, FrameReason::Overlay);
+            // Resolve a pending click after the requested image has been published,
+            // even if there is no further mouse or camera input.
+            lfs::python::request_redraw_after(1.0 / 60.0);
+        }
+        return depth;
+    }
+
+    float RenderingManager::sampleDepthAtPixel(ViewId view, const int x, const int y,
+                                               const std::optional<SplitViewPanelId> panel, const bool nonblocking,
+                                               const bool require_exact_depth, glm::ivec2 source_size) const {
         const float cached_depth = viewState(view).viewport_artifact_service_.sampleLinearDepthAt(
             x,
             y, viewState(view).frame_lifecycle_service_.lastViewportSize(),
             panel, nonblocking);
-        if (cached_depth > 0.0f || viewState(view).viewport_artifact_service_.hasDepthSampler()) {
+        // Captured Gaussian tensors do not carry the published exact-depth coverage.
+        // Dedicated samplers (point clouds / GT) retain their own depth contract.
+        const bool full_frame_depth = !require_exact_depth || splitViewUsesGTComparison(settingsForView(view).split_view_mode) ||
+                                      splitViewUsesPLYComparison(settingsForView(view).split_view_mode);
+        if (viewState(view).viewport_artifact_service_.hasDepthSampler() || (full_frame_depth && cached_depth > 0.0f)) {
             return cached_depth;
         }
 
@@ -1617,13 +2128,16 @@ namespace lfs::vis {
 
         RenderTargetId target = viewState(view).main_render_target_;
 
-        glm::ivec2 source_size = viewState(view).frame_lifecycle_service_.lastViewportSize();
+        if (source_size.x <= 0 || source_size.y <= 0) {
+            source_size = viewState(view).frame_lifecycle_service_.lastViewportSize();
+        }
 
         const auto depth = scene_renderer_->sampleDepthAtPixel(
             SceneRenderer::DepthSampleRequest{
                 .pixel = {x, y},
                 .source_size = source_size,
                 .target = target,
+                .require_exact_depth = require_exact_depth,
             });
         if (!depth) {
             LOG_TRACE("Scene depth sample failed: {}", depth.error());
@@ -1650,6 +2164,7 @@ namespace lfs::vis {
         const lfs::core::SplatData* model = nullptr;
         if (splitViewUsesPLYComparison(settings.split_view_mode)) {
             scene_state = request.scene_manager->buildRenderState({.metadata_only = true});
+            attachCustomEffect(scene_state, *request.scene_manager, scene_time_);
             const auto& scene = request.scene_manager->getScene();
             const auto sample = resolvePlyComparisonDepthSample(
                 scene,
@@ -1675,6 +2190,7 @@ namespace lfs::vis {
             }
         } else {
             scene_state = request.scene_manager->buildRenderState();
+            attachCustomEffect(scene_state, *request.scene_manager, scene_time_);
             model = scene_state.combined_model;
         }
         if (!hasRenderableGaussians(model)) {

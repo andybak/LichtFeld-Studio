@@ -20,7 +20,8 @@ namespace lfs::core::param {
         PropertyGroupBuilder<OptimizationParameters>("optimization", "Optimization")
             // Training control
             .size_prop(&OptimizationParameters::iterations,
-                       "iterations", "Max Iterations", d.iterations, 1, 1000000,
+                       "iterations", "Max Iterations", d.iterations, 1,
+                       static_cast<size_t>(std::numeric_limits<int>::max()),
                        "Maximum number of training iterations")
             .json_required()
             .locale("training_params.iterations")
@@ -34,7 +35,7 @@ namespace lfs::core::param {
             .json_required()
             .all_strategies()
             .size_prop(&OptimizationParameters::sh_degree_interval,
-                       "sh_degree_interval", "SH Interval", d.sh_degree_interval, 100, 10000,
+                       "sh_degree_interval", "SH Interval", d.sh_degree_interval, 1, 10000,
                        "Iterations between SH degree increases")
             .locale("training.refinement.sh_upgrade_every")
             .tooltip("training.tooltip.sh_upgrade_every")
@@ -68,6 +69,14 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.means_lr_end")
             .precision(8)
             .ui_step(1e-8)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .strategies({"mrnf"})
+            .all_strategies()
+            .float_prop(&OptimizationParameters::ray_depth_lr,
+                        "ray_depth_lr", "Ray Depth LR", d.ray_depth_lr, 0.0f, 0.1f,
+                        "Lets splats far from the cameras slide along the viewing ray to the depth the views agree on, growing in proportion; largest step as a fraction of the distance, decays with the position LR; 0 turns it off")
+            .precision(4)
+            .ui_step(0.001)
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
             .strategies({"mrnf"})
             .all_strategies()
@@ -146,6 +155,22 @@ namespace lfs::core::param {
             .precision(3)
             .ui_step(0.01)
             .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::crop_to_cropbox,
+                       "crop_to_cropbox", "Crop to ROI at end", d.crop_to_cropbox,
+                       "With an active crop box, removes every splat outside it when training completes and leaves them out of every export. Stopping keeps every splat so the run can resume")
+            .locale("training.advanced.crop_to_cropbox")
+            .tooltip("training.tooltip.crop_to_cropbox")
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::cropbox_growth_inside,
+                        "cropbox_growth_inside", "ROI growth inside", d.cropbox_growth_inside, 0.0f, 1.0f,
+                        "Share of new splats placed inside the active crop box")
+            .locale("training.advanced.cropbox_growth_inside")
+            .tooltip("training.tooltip.cropbox_growth_inside")
+            .precision(2)
+            .ui_step(0.05)
+            .flags(PROP_LIVE_UPDATE | PROP_ADVANCED)
 
             // Loss parameters
             .all_strategies()
@@ -153,6 +178,24 @@ namespace lfs::core::param {
                         "lambda_dssim", "DSSIM Weight", d.lambda_dssim, 0.0f, 1.0f,
                         "Weight for structural similarity loss")
             .json_required()
+            .all_strategies()
+            .float_prop(&OptimizationParameters::color_variance_weight,
+                        "color_variance_weight", "Color Variance Weight", d.color_variance_weight, 0.0f, 8.0f,
+                        "Reduces noise in stochastic rendering by aligning visible splat colors; 0 disables")
+            .locale("training.losses.color_variance_weight")
+            .tooltip("training.tooltip.color_variance_weight")
+            .precision(3)
+            .ui_step(0.01)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .size_prop(&OptimizationParameters::color_variance_warmup_iters,
+                       "color_variance_warmup_iters", "Color Variance Warm-up", d.color_variance_warmup_iters, 0, 1000000,
+                       "Completed training iterations before color variance starts")
+            .locale("training.losses.color_variance_warmup_iters")
+            .tooltip("training.tooltip.color_variance_warmup_iters")
+            .precision(0)
+            .ui_step(1000)
+            .flags(PROP_ADVANCED)
             .all_strategies()
             .float_prop(&OptimizationParameters::opacity_reg,
                         "opacity_reg", "Opacity Reg", d.opacity_reg, 0.0f, 1.0f,
@@ -541,16 +584,6 @@ namespace lfs::core::param {
             .strategies({"igs+"})
             // MRNF strategy parameters
             .all_strategies()
-            .float_prop(&OptimizationParameters::growth_grad_threshold,
-                        "growth_grad_threshold", "Growth Grad Threshold", d.growth_grad_threshold, 0.0f, 1.0f,
-                        "Min refine weight for growth candidacy (MRNF)")
-            .locale("training.advanced.growth_grad_threshold")
-            .tooltip("training.tooltip.growth_grad_threshold")
-            .precision(4)
-            .ui_step(0.0001)
-            .flags(PROP_ADVANCED)
-            .strategies({"mrnf"})
-            .all_strategies()
             .float_prop(&OptimizationParameters::grow_fraction,
                         "grow_fraction", "Grow Fraction", d.grow_fraction, 0.0f, 1.0f,
                         "Fraction of above-threshold splats to grow (MRNF)")
@@ -662,6 +695,23 @@ namespace lfs::core::param {
             .locale("training_params.mip_filter")
             .tooltip("training.tooltip.mip_filter")
             .all_strategies()
+            .bool_prop(&OptimizationParameters::pose_opt,
+                       "pose_opt", "Pose Refinement", d.pose_opt,
+                       "Refine the training camera poses during training; the refined poses replace the cameras' own")
+            .locale("training_params.pose_opt")
+            .tooltip("training.tooltip.pose_opt")
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::calibration_correction,
+                       "calibration_correction", "Calibration Correction", d.calibration_correction,
+                       "Fits a small, smooth warp to every training photo that absorbs what the calibration missed "
+                       "(rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that "
+                       "disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step "
+                       "count; evaluation scores each held-out view as rendered and, in addition, after aligning the render "
+                       "to the photo.")
+            .locale("training_params.calibration_correction")
+            .tooltip("training.tooltip.calibration_correction")
+            .flags(PROP_ADVANCED)
+            .all_strategies()
             .bool_prop(&OptimizationParameters::use_ppisp,
                        "ppisp", "PPISP", d.use_ppisp,
                        "Enable per-camera physically plausible image signal processing")
@@ -757,6 +807,12 @@ namespace lfs::core::param {
             .locale("training_params.enable_eval")
             .tooltip("training.tooltip.enable_eval")
             .all_strategies()
+            .bool_prop(&OptimizationParameters::keep_all_checkpoints,
+                       "keep_all_checkpoints", "Keep all checkpoints", d.keep_all_checkpoints,
+                       "Keep every training checkpoint in the .licht project. By default, each new checkpoint replaces the one it supersedes; existing history is preserved.")
+            .locale("training.save.keep_all_checkpoints")
+            .tooltip("training.tooltip.keep_all_checkpoints")
+            .all_strategies()
             .bool_prop(&OptimizationParameters::eval_all,
                        "eval_all", "Eval All", d.eval_all,
                        "Train on every image and evaluate all of them; no image is held out")
@@ -768,6 +824,14 @@ namespace lfs::core::param {
                        "Also compute FLIP per evaluated image and save its error map next to the evaluation images")
             .locale("training_params.eval_flip")
             .tooltip("training.tooltip.eval_flip")
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::eval_green_infill,
+                       "eval_green_infill", "Eval Green Infill", d.eval_green_infill,
+                       "Also score with opaque green filling the inside of a mesh, --noise-infill-mesh or else the --eval-mask mesh: "
+                       "a see-through surface loses score. Adds a second pass over the views, saved next to the evaluation images, "
+                       "and the share of the green that shows through the surface")
+            .locale("training_params.eval_green_infill")
+            .tooltip("training.tooltip.eval_green_infill")
             .all_strategies()
             .enum_prop(&OptimizationParameters::eval_space,
                        "eval_space", "Eval Space", d.eval_space,
@@ -797,12 +861,12 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.eval_mask")
             .flags(PROP_NEEDS_RESTART)
             .all_strategies()
-            .bool_prop(&OptimizationParameters::eval_mask_invert,
-                       "eval_mask_invert", "Invert Evaluation Mask", d.eval_mask_invert,
-                       "Scores the pixels outside the evaluation mask instead")
-            .locale("training_params.eval_mask_invert")
-            .tooltip("training.tooltip.eval_mask_invert")
-            .flags(PROP_NEEDS_RESTART)
+            .string_prop(&OptimizationParameters::eval_mask_report,
+                         "eval_mask_report", "Headline Set", d.eval_mask_report,
+                         "Pixel sets scored with the evaluation mask, comma list of mask, unmasked and inverted; the "
+                         "first is the headline set, whose scores go to metrics.csv, the log and this panel")
+            .locale("training_params.eval_mask_report")
+            .tooltip("training.tooltip.eval_mask_report")
             .all_strategies()
             .float_prop(&OptimizationParameters::eval_mask_opacity,
                         "eval_mask_opacity", "Splat Mask Opacity", d.eval_mask_opacity, 0.01f, 1.0f,
@@ -861,34 +925,173 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.origin_z")
             .precision(3)
             .ui_step(0.1)
+            .all_strategies()
+            .int_prop(&OptimizationParameters::init_mesh_resolution,
+                      "init_mesh_resolution", "Mesh Init Resolution", d.init_mesh_resolution,
+                      Mesh2SplatOptions::kMinResolution, kMaxInitMeshResolution,
+                      "Mesh2Splat raster resolution when the init file is a mesh; lowered automatically to fit the splat budget")
+            .locale("training.init.mesh_resolution")
+            .tooltip("training.tooltip.mesh_resolution")
+            .precision(0)
+            .ui_step(128)
+            .all_strategies()
+            .string_prop(&OptimizationParameters::noise_infill_mesh,
+                         "noise_infill_mesh", "Noise Infill Mesh", d.noise_infill_mesh,
+                         "Closed mesh whose interior opaque noise Gaussians fill during training, re-coloured every step, so "
+                         "transparent surfaces become opaque (noise guided splatting); left out of exports")
+            .locale("training.init.noise_infill_mesh")
+            .tooltip("training.tooltip.noise_infill_mesh")
+            .flags(PROP_NEEDS_RESTART)
 
             // Sparsity
             .all_strategies()
-            .bool_prop(&OptimizationParameters::enable_sparsity,
-                       "enable_sparsity", "Enable Sparsity", d.enable_sparsity,
-                       "Enable sparsity optimization")
-            .locale("training_params.sparsity")
-            .tooltip("training.tooltip.sparsity")
-            .all_strategies()
-            .int_prop(&OptimizationParameters::sparsify_steps,
-                      "sparsify_steps", "Sparsify Steps", d.sparsify_steps, 1000, 50000,
-                      "Number of sparsification steps to run after regular training")
-            .locale("training_params.sparsify_steps")
-            .tooltip("training.tooltip.sparsify_steps")
+            .int_prop(&OptimizationParameters::popspa_target_count,
+                      "popspa_target_count", "Target Gaussians", d.popspa_target_count, 1, 2147483647,
+                      "Exact final Gaussian count.")
+            .locale("training_params.popspa_target_count")
+            .tooltip("training.tooltip.popspa_target_count")
             .precision(0)
             .ui_step(1000)
             .all_strategies()
-            .float_prop(&OptimizationParameters::prune_ratio,
-                        "prune_ratio", "Prune Ratio", d.prune_ratio, 0.0f, 1.0f,
-                        "Target pruning ratio for sparsification")
+            .int_prop(&OptimizationParameters::popspa_first_prune_count,
+                      "popspa_first_prune_count", "First Prune Count", d.popspa_first_prune_count, 0, 2147483647,
+                      "Intermediate Gaussian count; zero chooses the geometric-mean budget automatically.")
+            .locale("training_params.popspa_first_prune_count")
+            .tooltip("training.tooltip.popspa_first_prune_count")
+            .precision(0)
+            .ui_step(1000)
             .all_strategies()
-            .float_prop(&OptimizationParameters::init_rho,
-                        "init_rho", "Init Rho", d.init_rho, 0.0f, 0.01f,
-                        "Initial ADMM penalty rho for sparsity optimization")
-            .locale("training_params.init_rho")
-            .tooltip("training.tooltip.init_rho")
-            .precision(4)
+            .int_prop(&OptimizationParameters::popspa_sparsify_steps,
+                      "popspa_sparsify_steps", "Sparsify Steps", d.popspa_sparsify_steps, 0, 2147483647,
+                      "GaussianSpa and shape optimization steps after the first prune.")
+            .locale("training_params.popspa_sparsify_steps")
+            .tooltip("training.tooltip.popspa_sparsify_steps")
+            .precision(0)
+            .ui_step(100)
+            .all_strategies()
+            .int_prop(&OptimizationParameters::popspa_refine_steps,
+                      "popspa_refine_steps", "Recovery Steps", d.popspa_refine_steps, 0, 2147483647,
+                      "Photometric recovery steps after the final prune.")
+            .locale("training_params.popspa_refine_steps")
+            .tooltip("training.tooltip.popspa_refine_steps")
+            .precision(0)
+            .ui_step(100)
+            .all_strategies()
+            .int_prop(&OptimizationParameters::popspa_projection_interval,
+                      "popspa_projection_interval", "Projection Interval", d.popspa_projection_interval, 1, 2147483647,
+                      "Number of sparse steps between projection and dual updates.")
+            .locale("training_params.popspa_projection_interval")
+            .tooltip("training.tooltip.popspa_projection_interval")
+            .precision(0)
+            .ui_step(1)
+            .all_strategies()
+            .int_prop(&OptimizationParameters::popspa_seed,
+                      "popspa_seed", "Seed", d.popspa_seed, 0, 2147483647,
+                      "Random seed for POPSpa optimization.")
+            .locale("training_params.popspa_seed")
+            .tooltip("training.tooltip.popspa_seed")
+            .precision(0)
+            .ui_step(1)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_rho,
+                        "popspa_rho", "ADMM Penalty", d.popspa_rho, 1e-12f, 1.0f,
+                        "GaussianSpa penalty coefficient.")
+            .locale("training_params.popspa_rho")
+            .tooltip("training.tooltip.popspa_rho")
+            .precision(8)
+            .ui_step(0.00005)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_erank_weight,
+                        "popspa_erank_weight", "Effective Rank Weight", d.popspa_erank_weight, 0.0f, 100.0f,
+                        "Weight of the effective-rank shape regularizer.")
+            .locale("training_params.popspa_erank_weight")
+            .tooltip("training.tooltip.popspa_erank_weight")
+            .precision(8)
             .ui_step(0.001)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_thin_scale_weight,
+                        "popspa_thin_scale_weight", "Thin Scale Weight", d.popspa_thin_scale_weight, 0.0f, 100.0f,
+                        "Weight of the thin-scale shape regularizer.")
+            .locale("training_params.popspa_thin_scale_weight")
+            .tooltip("training.tooltip.popspa_thin_scale_weight")
+            .precision(8)
+            .ui_step(0.1)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_erank_epsilon,
+                        "popspa_erank_epsilon", "Effective Rank Epsilon", d.popspa_erank_epsilon, 1e-12f, 1.0f,
+                        "Positive numerical epsilon for effective-rank normalization.")
+            .locale("training_params.popspa_erank_epsilon")
+            .tooltip("training.tooltip.popspa_erank_epsilon")
+            .precision(8)
+            .ui_step(1e-8)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_means_lr,
+                        "popspa_means_lr", "Position Learning Rate", d.popspa_means_lr, 0.0f, 1.0f,
+                        "Position learning rate for POPSpa optimization.")
+            .locale("training_params.popspa_means_lr")
+            .tooltip("training.tooltip.popspa_means_lr")
+            .precision(8)
+            .ui_step(1.6e-7)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_scales_lr,
+                        "popspa_scales_lr", "Scale Learning Rate", d.popspa_scales_lr, 0.0f, 1.0f,
+                        "Scale learning rate for POPSpa optimization.")
+            .locale("training_params.popspa_scales_lr")
+            .tooltip("training.tooltip.popspa_scales_lr")
+            .precision(8)
+            .ui_step(0.0005)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_opacities_lr,
+                        "popspa_opacities_lr", "Opacity Learning Rate", d.popspa_opacities_lr, 0.0f, 1.0f,
+                        "Opacity learning rate for POPSpa optimization.")
+            .locale("training_params.popspa_opacities_lr")
+            .tooltip("training.tooltip.popspa_opacities_lr")
+            .precision(8)
+            .ui_step(0.005)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_quaternions_lr,
+                        "popspa_quaternions_lr", "Rotation Learning Rate", d.popspa_quaternions_lr, 0.0f, 1.0f,
+                        "Quaternion learning rate for POPSpa optimization.")
+            .locale("training_params.popspa_quaternions_lr")
+            .tooltip("training.tooltip.popspa_quaternions_lr")
+            .precision(8)
+            .ui_step(0.0001)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_sh0_lr,
+                        "popspa_sh0_lr", "Base Color Learning Rate", d.popspa_sh0_lr, 0.0f, 1.0f,
+                        "Degree-zero spherical-harmonic learning rate.")
+            .locale("training_params.popspa_sh0_lr")
+            .tooltip("training.tooltip.popspa_sh0_lr")
+            .precision(8)
+            .ui_step(0.00025)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_shn_lr,
+                        "popspa_shn_lr", "Higher Color Learning Rate", d.popspa_shn_lr, 0.0f, 1.0f,
+                        "Higher-degree spherical-harmonic learning rate.")
+            .locale("training_params.popspa_shn_lr")
+            .tooltip("training.tooltip.popspa_shn_lr")
+            .precision(8)
+            .ui_step(0.0000125)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::popspa_ssim_weight,
+                        "popspa_ssim_weight", "SSIM Weight", d.popspa_ssim_weight, 0.0f, 1.0f,
+                        "SSIM fraction in the POPSpa photometric loss; the remainder uses L1.")
+            .locale("training_params.popspa_ssim_weight")
+            .tooltip("training.tooltip.popspa_ssim_weight")
+            .precision(8)
+            .ui_step(0.02)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::enable_sparsity,
+                       "enable_sparsity", "Enable Sparsity", d.enable_sparsity,
+                       "Run POPSpa sparsification after training")
+            .locale("training_params.sparsity")
+            .tooltip("training.tooltip.sparsity")
             .all_strategies()
             .float_prop(&OptimizationParameters::steps_scaler,
                         "steps_scaler", "Steps Scaler", d.steps_scaler, 0.0f, 10.0f,

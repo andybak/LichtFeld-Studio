@@ -17,9 +17,11 @@ target_include_directories(lfs_logger
 )
 
 target_link_libraries(lfs_logger
+    PUBLIC lfs_backend_configuration
     PRIVATE
         lfs_diagnostics
         spdlog::spdlog
+        xxHash::xxhash
 )
 
 target_compile_definitions(lfs_logger

@@ -6,6 +6,8 @@
 
 #include "helper_math.h"
 #include "lfs/training/ops/domain_types.hpp"
+#include "lfs/training/splat_dilation.hpp"
+#include <cstdint>
 
 #define DEF inline constexpr
 
@@ -20,12 +22,26 @@ namespace fast_lfs::rasterization {
         const float* bg_image = nullptr;
         const float* grad_alpha_extra = nullptr;
     };
+
+    // Per-view SteadySplats Eq. 7 loss. Its target is each pixel's expected
+    // splat color, which the blend backward derives from the forward image,
+    // its final transmittance and the background, so the forward image must
+    // still hold the raw render. The caller zeros loss_out; the blend adds
+    // weighted loss. Background contributes to the photometric adjoint only.
+    // Pixels are averaged uniformly, or with pixel_weight (e.g. the crop box ROI)
+    // as weight * w_p / sum(w), the weighted mean the photometric loss uses.
+    struct ColorVarianceLoss {
+        float weight = 0.0f;
+        const float* pixel_weight = nullptr;
+        const float* pixel_weight_sum = nullptr; // device scalar, required with pixel_weight
+        float* loss_out = nullptr;
+    };
 } // namespace fast_lfs::rasterization
 
 namespace fast_lfs::rasterization::config {
     // rendering constants
-    DEF float dilation = 0.3f;            // Standard dilation when mip_filter OFF
-    DEF float dilation_mip_filter = 0.1f; // Smaller dilation when mip_filter ON
+    DEF float dilation = lfs::training::kSplatDilation;                // Standard dilation when mip_filter OFF
+    DEF float dilation_mip_filter = lfs::training::kMipFilterDilation; // Smaller dilation when mip_filter ON
     DEF float min_alpha_threshold_rcp = 255.0f;
     DEF float min_alpha_threshold = 1.0f / min_alpha_threshold_rcp; // 0.00392156862
     DEF float max_fragment_alpha = 0.999f;                          // 0.99f in original 3dgs

@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/native_fs.hpp"
 #include "io/apple_reframe.hpp"
 #include "preferences.hpp"
 #include <algorithm>
@@ -17,12 +18,15 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_set>
 
 #include "io/media_studio_backends.hpp"
 #include "notification_bridge.hpp"
 #include "py_animation.hpp"
+#include "py_apriltag.hpp"
 #include "py_cameras.hpp"
 #include "py_command.hpp"
 #include "py_diagnostics.hpp"
@@ -35,6 +39,7 @@
 #include "py_mesh2splat.hpp"
 #include "py_nn.hpp"
 #include "py_nodes.hpp"
+#include "py_operation_callbacks.hpp"
 #include "py_operator.hpp"
 #include "py_packages.hpp"
 #include "py_params.hpp"
@@ -44,6 +49,7 @@
 #include "py_scene.hpp"
 #include "py_scripts.hpp"
 #include "py_selection.hpp"
+#include "py_shaders.hpp"
 #include "py_signals.hpp"
 #include "py_splat_data.hpp"
 #include "py_splat_simplify.hpp"
@@ -61,6 +67,7 @@
 #include "core/error.hpp"
 #include "core/event_bridge/command_api.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/guarded_task.hpp"
@@ -78,6 +85,7 @@
 #include "internal/resource_paths.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/formats/colmap.hpp"
+#include "io/project_operations.hpp"
 #include "io/project_recovery.hpp"
 #include "py_rml.hpp"
 #include "python/python_runtime.hpp"
@@ -103,6 +111,8 @@
 #include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/core/services.hpp"
 #include "visualizer/core/training_manager.hpp"
+#include "visualizer/gui/async_task_manager.hpp"
+#include "visualizer/gui/gui_manager.hpp"
 #include "visualizer/gui/panel_registry.hpp"
 #include "visualizer/gui_capabilities.hpp"
 #include "visualizer/ipc/view_context.hpp"
@@ -122,6 +132,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <span>
 #include <sstream>
 #include <string>
@@ -136,6 +147,7 @@
 #include <glm/gtx/matrix_decompose.hpp>
 
 namespace nb = nanobind;
+using namespace nb::literals;
 
 enum class RenderMode { Splats,
                         Points,
@@ -177,6 +189,15 @@ namespace {
                 }};
     }
 
+    template <typename Value>
+    bool markViewSettingIfChanged(const Value& before, const Value& after) {
+        if (before == after) {
+            return false;
+        }
+        lfs::python::markProjectSessionChapterCommitted("VIEW");
+        return true;
+    }
+
     void warn_deprecated_python_api(const std::string_view old_name, const std::string_view replacement) {
         const std::string message = std::format(
             "lichtfeld.{}() is deprecated; use lichtfeld.{}() instead",
@@ -190,7 +211,7 @@ namespace {
     // Python path strings are UTF-8. Avoid implicit std::filesystem::path(string)
     // on Windows, which routes through the active ANSI code page.
     std::filesystem::path python_utf8_path(const std::string& value) {
-        return lfs::core::utf8_to_path(value);
+        return lfs::core::native_fs::display_path(lfs::core::utf8_to_path(value));
     }
 
     lfs::Result<void> post_clear_scene_to_viewer(lfs::vis::Visualizer& viewer) {
@@ -366,6 +387,20 @@ namespace {
                 // Polling settles completed writes and mutates the session.
                 return viewer.projectPollWrite();
             },
+            python_viewer_shutdown_error());
+    }
+
+    lfs::Result<lfs::vis::ProjectTrainingSource> post_training_source_to_viewer(
+        lfs::vis::Visualizer& viewer) {
+        const lfs::core::TaskContext context{
+            .name = "python.project_training_source",
+            .domain = lfs::ErrorDomain::Python,
+            .operation_id = lfs::OperationId::generate(),
+            .site = LFS_SOURCE_SITE_CURRENT(),
+        };
+        return lfs::vis::post_guarded_and_wait<lfs::vis::ProjectTrainingSource>(
+            viewer, context,
+            [&viewer] { return viewer.projectTrainingSource(); },
             python_viewer_shutdown_error());
     }
 
@@ -568,6 +603,8 @@ namespace {
         d["num_splats"] = ctx.num_gaussians;
         d["num_gaussians"] = ctx.num_gaussians;
         d["is_refining"] = ctx.is_refining;
+        d["is_paused"] = ctx.trainer && ctx.trainer->is_paused();
+        d["iterations"] = ctx.trainer ? ctx.trainer->get_total_iterations() : 0;
         return d;
     }
 
@@ -576,7 +613,16 @@ namespace {
         HookInvocationGuard hook_guard(ctx);
         LOG_DEBUG("Python hook invoke hook={} iter={}", static_cast<int>(hook), ctx.iteration);
         try {
-            callback(build_python_hook_payload(ctx));
+            auto payload = build_python_hook_payload(ctx);
+            if (hook == ControlHook::TrainingEnd) {
+                switch (ctx.terminal_outcome) {
+                case lfs::training::TrainingOutcome::Completed: payload["terminal_state"] = "completed"; break;
+                case lfs::training::TrainingOutcome::Stopped: payload["terminal_state"] = "stopped"; break;
+                case lfs::training::TrainingOutcome::Failed: payload["terminal_state"] = "failed"; break;
+                default: payload["terminal_state"] = "unknown"; break;
+                }
+            }
+            callback(payload);
         } catch (const std::exception& e) {
             LOG_ERROR("Python hook threw: {}", e.what());
         }
@@ -958,6 +1004,7 @@ NB_MODULE(lichtfeld, m) {
         m, "ProjectOpenOutcome")
         .value("OPENED",
                lfs::vis::ProjectOpenOutcome::Opened)
+        .value("DEFERRED", lfs::vis::ProjectOpenOutcome::Deferred)
         .value(
             "RECOVERY_PROMPT_PENDING",
             lfs::vis::ProjectOpenOutcome::
@@ -968,7 +1015,7 @@ NB_MODULE(lichtfeld, m) {
         auto user_packages = lfs::python::get_user_packages_dir();
         nb::module_ sys = nb::module_::import_("sys");
         nb::list path = nb::cast<nb::list>(sys.attr("path"));
-        const std::string pkg_path = lfs::core::path_to_utf8(user_packages);
+        const std::string pkg_path = lfs::core::path_to_utf8(lfs::core::native_fs::native_path(user_packages));
         bool found = false;
         for (size_t i = 0; i < path.size(); ++i) {
             if (nb::cast<std::string>(path[i]) == pkg_path) {
@@ -1125,6 +1172,25 @@ NB_MODULE(lichtfeld, m) {
             return error.empty() ? std::nullopt : std::make_optional(error);
         },
         "Get trainer error message");
+
+    m.def(
+        "trainer_error_key",
+        []() -> std::optional<std::string> {
+            const auto* const tm = lfs::python::get_trainer_manager();
+            if (!tm || tm->getLastError().empty())
+                return std::nullopt;
+            const auto error = tm->lastTrainingError();
+            if (error && !error->frames().empty()) {
+                for (const auto& field : error->frames().front().fields.entries()) {
+                    if (field.key == "message_key") {
+                        if (const auto* key = std::get_if<std::string>(&field.value))
+                            return *key;
+                    }
+                }
+            }
+            return std::nullopt;
+        },
+        "Get the optional localization key for the trainer error message");
 
     m.def(
         "prepare_training_from_scene", []() {
@@ -1593,13 +1659,14 @@ NB_MODULE(lichtfeld, m) {
             if (project_path.empty() || stop_training ||
                 keep_asset_manager_open) {
                 nb::gil_scoped_release release;
+                bool deferred = false;
                 emit_project_cmd_marshaled(
                     project_path.empty()
                         ? "python.project_open_dialog"
                         : "python.project_open",
                     [project_path, discard_changes,
                      stop_training,
-                     keep_asset_manager_open] {
+                     keep_asset_manager_open, &deferred] {
                         lfs::core::events::cmd::
                             ProjectOpen{
                                 .path = project_path,
@@ -1610,9 +1677,10 @@ NB_MODULE(lichtfeld, m) {
                                 .keep_asset_manager_open =
                                     keep_asset_manager_open}
                                 .emit();
+                        if (const auto* viewer = lfs::python::get_visualizer())
+                            deferred = viewer->projectOpenPending();
                     });
-                return lfs::vis::
-                    ProjectOpenOutcome::Opened;
+                return deferred ? lfs::vis::ProjectOpenOutcome::Deferred : lfs::vis::ProjectOpenOutcome::Opened;
             }
             auto* const viewer =
                 lfs::python::get_visualizer();
@@ -1670,6 +1738,31 @@ NB_MODULE(lichtfeld, m) {
         if (!error.empty())
             throw std::runtime_error(error);
         return true; }, nb::arg("destination") = "", nb::arg("expected_commit") = "", "Clean the active saved project in the background, preserving its current resume point");
+    m.def(
+        "project_write_training_copy",
+        [](const std::string& destination, nb::object progress, nb::object cancel) {
+            auto* const viewer = lfs::python::get_visualizer();
+            if (!viewer) {
+                throw std::runtime_error("The viewer is not running.");
+            }
+            lfs::python::PyProgressCallback progress_callback{std::move(progress)};
+            lfs::python::PyCancelCallback cancel_callback{std::move(cancel)};
+            std::optional<lfs::Result<lfs::io::project::DatasetEmbedResult>> result;
+            {
+                nb::gil_scoped_release release;
+                auto source = post_training_source_to_viewer(*viewer);
+                if (!source) {
+                    result.emplace(std::move(source).error());
+                } else {
+                    result.emplace(lfs::io::project::write_training_project(
+                        lfs::core::utf8_to_path(destination), std::move(source->parameters), source->dataset_root,
+                        source->initialization, progress_callback.operation(), cancel_callback.operation()));
+                }
+            }
+            return lfs::python::unwrap(std::move(*result));
+        },
+        nb::arg("destination"), nb::arg("progress") = nb::none(), nb::arg("cancel") = nb::none(),
+        "Write a new untrained project from the pending parameters with the loaded dataset embedded; it blocks, so call it off the UI thread");
     m.def(
         "project_is_dirty", []() {
             auto* const viewer =
@@ -2011,7 +2104,7 @@ NB_MODULE(lichtfeld, m) {
         "create_splat_from_photo", [](const std::string& path) {
             nb::gil_scoped_release release;
             const auto photo = python_utf8_path(path);
-            if (!std::filesystem::is_regular_file(photo))
+            if (!lfs::core::native_fs::is_regular_file(photo))
                 throw std::invalid_argument("Photo does not exist");
             emit_project_cmd_marshaled("python.create_splat_from_photo", [photo] {
                 lfs::core::events::cmd::CreateSplatFromPhoto{.path = photo}.emit();
@@ -2030,7 +2123,8 @@ NB_MODULE(lichtfeld, m) {
            std::optional<int> min_track_length,
            bool stop_training,
            bool discard_changes,
-           bool replace) {
+           bool replace,
+           const std::string& images_folder) {
             nb::gil_scoped_release release;
             lfs::core::events::cmd::LoadFile command{
                 .path = python_utf8_path(path),
@@ -2043,7 +2137,8 @@ NB_MODULE(lichtfeld, m) {
                 .apply_auto_crop = apply_auto_crop,
                 .stop_training = stop_training,
                 .discard_changes = discard_changes,
-                .replace = replace};
+                .replace = replace,
+                .images_folder = images_folder};
             emit_project_cmd_marshaled(
                 "python.load_file",
                 [command = std::move(command)] { command.emit(); });
@@ -2057,6 +2152,7 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("stop_training") = false,
         nb::arg("discard_changes") = false,
         nb::arg("replace") = false,
+        nb::arg("images_folder") = "",
         "Load a file (PLY, checkpoint) or dataset into the scene.");
 
     m.def(
@@ -2071,7 +2167,7 @@ NB_MODULE(lichtfeld, m) {
                 .stop_training = stop_training,
                 .discard_changes = discard_changes,
                 .replace = replace,
-                .user_batch = user_batch && paths.size() > 1};
+                .user_batch = user_batch};
             for (const auto& path : paths)
                 command.paths.push_back(python_utf8_path(path));
             nb::gil_scoped_release release;
@@ -2408,6 +2504,19 @@ NB_MODULE(lichtfeld, m) {
         "Get maximum number of gaussians");
 
     m.def(
+        "trainer_densification_vram", []() -> std::optional<nb::dict> {
+            const auto* tm = lfs::python::get_trainer_manager();
+            const auto room = tm ? tm->getDensificationVramRoom() : std::nullopt;
+            if (!room)
+                return std::nullopt;
+            nb::dict result;
+            result["capacity"] = room->capacity;
+            result["bytes_per_gaussian"] = room->bytes_per_gaussian;
+            return result;
+        },
+        "Gaussians that fit in VRAM and the VRAM each new one takes, as of the last refine (None before the first)");
+
+    m.def(
         "trainer_num_splats", []() -> int {
             const auto* tm = lfs::python::get_trainer_manager();
             return tm ? tm->getNumSplats() : 0;
@@ -2541,6 +2650,162 @@ NB_MODULE(lichtfeld, m) {
             scene->setCameraTrainingEnabled(name, enabled);
         },
         nb::arg("name"), nb::arg("enabled"), "Enable or disable a camera for training by name");
+
+    m.def(
+        "remove_disabled_cameras", [](const int camera_group_id) -> size_t {
+            auto* const viewer = lfs::python::get_visualizer();
+            if (!viewer)
+                throw std::runtime_error("Viewer not available");
+            const auto remove = [camera_group_id]() -> lfs::Result<size_t> {
+                auto* const scene_manager = lfs::python::get_scene_manager();
+                if (!scene_manager)
+                    return lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::Unavailable,
+                        .domain = lfs::ErrorDomain::Python,
+                        .user_message = "Scene manager not available",
+                        .detection = LFS_SOURCE_SITE_CURRENT()});
+                return scene_manager->removeDisabledCamerasWithResult(
+                    static_cast<lfs::core::NodeId>(camera_group_id));
+            };
+
+            std::optional<lfs::Result<size_t>> removal;
+            if (viewer->isOnViewerThread()) {
+                removal.emplace(remove());
+            } else {
+                nb::gil_scoped_release release;
+                const lfs::core::TaskContext context{.name = "python.remove_disabled_cameras", .domain = lfs::ErrorDomain::Python, .operation_id = lfs::OperationId::generate(), .site = LFS_SOURCE_SITE_CURRENT()};
+                const auto posted = lfs::vis::post_guarded_and_wait<lfs::Result<size_t>>(
+                    *viewer, context, remove, python_viewer_shutdown_error());
+                if (!posted)
+                    throw std::runtime_error(lfs::format_for_developer(posted.error()));
+                removal.emplace(std::move(*posted));
+            }
+            if (!*removal)
+                throw std::runtime_error(lfs::format_for_developer(removal->error()));
+            return **removal;
+        },
+        nb::arg("camera_group_id"), "Remove disabled direct camera children and return their count");
+
+    m.def(
+        "camera_selection_start", [](const std::string& operation, const int camera_group_id, const double percentage, const int every_n, const double overlap, const double coverage, const int cropbox_id, const double sharpness_threshold) -> nb::dict {
+            using Task = lfs::vis::gui::AsyncTaskManager;
+            const auto type = [&]() -> Task::CameraSelectionOperation {
+                if (operation == "enable_all")
+                    return Task::CameraSelectionOperation::EnableAll;
+                if (operation == "disable_all")
+                    return Task::CameraSelectionOperation::DisableAll;
+                if (operation == "invert")
+                    return Task::CameraSelectionOperation::Invert;
+                if (operation == "random")
+                    return Task::CameraSelectionOperation::Random;
+                if (operation == "every_n")
+                    return Task::CameraSelectionOperation::EveryN;
+                if (operation == "distinct")
+                    return Task::CameraSelectionOperation::Distinct;
+                if (operation == "cropbox_visibility")
+                    return Task::CameraSelectionOperation::CropBoxVisibility;
+                if (operation == "blurry")
+                    return Task::CameraSelectionOperation::Blurry;
+                throw std::invalid_argument("Unknown camera selection operation: " + operation);
+            }();
+            auto* viewer = lfs::python::get_visualizer();
+            if (!viewer)
+                throw std::runtime_error("Viewer not available");
+            const Task::CameraSelectionOptions options{.operation = type, .percentage = static_cast<float>(percentage), .every_n = every_n, .overlap = static_cast<float>(overlap), .coverage = static_cast<float>(coverage), .sharpness_threshold = sharpness_threshold, .camera_group_id = static_cast<lfs::core::NodeId>(camera_group_id), .cropbox_id = static_cast<lfs::core::NodeId>(cropbox_id)};
+            const auto start = [&]() -> std::expected<lfs::vis::JobHandle, lfs::Error> {
+                auto* gui = lfs::python::get_gui_manager();
+                if (!gui)
+                    return std::unexpected(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::Unavailable,
+                        .domain = lfs::ErrorDomain::Python,
+                        .user_message = "GUI is unavailable",
+                        .detection = LFS_SOURCE_SITE_CURRENT()}));
+                return gui->asyncTasks().startCameraSelection(options);
+            };
+            std::optional<std::expected<lfs::vis::JobHandle, lfs::Error>> handle;
+            if (viewer->isOnViewerThread())
+                handle = start();
+            else {
+                nb::gil_scoped_release release;
+                const lfs::core::TaskContext context{.name = "python.camera_selection_start", .domain = lfs::ErrorDomain::Python, .operation_id = lfs::OperationId::generate(), .site = LFS_SOURCE_SITE_CURRENT()};
+                auto result = lfs::vis::post_guarded_and_wait<std::expected<lfs::vis::JobHandle, lfs::Error>>(*viewer, context, start, python_viewer_shutdown_error());
+                if (!result)
+                    throw std::runtime_error(lfs::format_for_developer(result.error()));
+                handle = *result;
+            }
+            if (!*handle)
+                throw std::runtime_error(lfs::format_for_developer(handle->error()));
+            nb::dict result;
+            result["job_id"] = "camera.selection";
+            result["handle"] = handle->value().id;
+            result["operation"] = operation;
+            return result;
+        },
+        nb::arg("operation"), nb::arg("camera_group_id"), nb::arg("percentage") = 25.0, nb::arg("every_n") = 2, nb::arg("overlap") = 65.0, nb::arg("coverage") = 40.0, nb::arg("cropbox_id") = 0, nb::arg("sharpness_threshold") = 10.0, "Start a cancellable camera-group selection job. Blurry selects enabled cameras visually without changing training flags; other operations update training selection on completion.");
+
+    m.def(
+        "camera_selection_status", []() -> nb::dict {
+            const auto query = [] {
+                auto* gui = lfs::python::get_gui_manager();
+                return gui ? gui->asyncTasks().cameraSelectionStatus() : std::nullopt;
+            };
+            auto* const viewer = lfs::python::get_visualizer();
+            std::optional<lfs::vis::JobSnapshot> status;
+            if (!viewer || viewer->isOnViewerThread()) {
+                status = query();
+            } else {
+                nb::gil_scoped_release release;
+                const lfs::core::TaskContext context{.name = "python.camera_selection_status", .domain = lfs::ErrorDomain::Python, .operation_id = lfs::OperationId::generate(), .site = LFS_SOURCE_SITE_CURRENT()};
+                const auto result = lfs::vis::post_guarded_and_wait<std::optional<lfs::vis::JobSnapshot>>(*viewer, context, query, python_viewer_shutdown_error());
+                if (!result)
+                    throw std::runtime_error(lfs::format_for_developer(result.error()));
+                status = *result;
+            }
+            if (!status) {
+                nb::dict result;
+                result["job_id"] = "camera.selection";
+                result["status"] = "idle";
+                result["active"] = false;
+                return result;
+            }
+            const char* state = status->running() ? "running" : status->status == lfs::vis::JobStatus::Completed ? "completed"
+                                                            : status->status == lfs::vis::JobStatus::Canceled    ? "cancelled"
+                                                            : status->status == lfs::vis::JobStatus::Failed      ? "failed"
+                                                                                                                 : "idle";
+            nb::dict result;
+            result["job_id"] = "camera.selection";
+            result["handle"] = status->handle.id;
+            result["status"] = state;
+            result["active"] = status->running();
+            result["progress"] = status->progress;
+            result["stage"] = status->stage;
+            result["error"] = status->error;
+            result["cancel_requested"] = status->cancel_requested;
+            return result;
+        },
+        "Return the camera-selection job status without changing the scene.");
+
+    m.def(
+        "camera_selection_cancel", []() -> bool {
+            const auto cancel = [] {
+                auto* gui = lfs::python::get_gui_manager();
+                const auto status = gui ? gui->asyncTasks().cameraSelectionStatus() : std::nullopt;
+                if (!status || !status->running())
+                    return false;
+                gui->asyncTasks().cancelCameraSelection();
+                return true;
+            };
+            auto* const viewer = lfs::python::get_visualizer();
+            if (!viewer || viewer->isOnViewerThread())
+                return cancel();
+            nb::gil_scoped_release release;
+            const lfs::core::TaskContext context{.name = "python.camera_selection_cancel", .domain = lfs::ErrorDomain::Python, .operation_id = lfs::OperationId::generate(), .site = LFS_SOURCE_SITE_CURRENT()};
+            const auto result = lfs::vis::post_guarded_and_wait<bool>(*viewer, context, cancel, python_viewer_shutdown_error());
+            if (!result)
+                throw std::runtime_error(lfs::format_for_developer(result.error()));
+            return *result;
+        },
+        "Request cancellation. Returns true only when a running job accepted the request.");
 
     m.def(
         "remove_node", [](const std::string& name, bool keep_children) {
@@ -3038,11 +3303,43 @@ NB_MODULE(lichtfeld, m) {
         "reset_camera", [] { lfs::core::events::cmd::ResetCamera{}.emit(); },
         "Reset the active view's camera.");
     m.def(
+        "set_vr_active", [](const bool active) {
+            // VR runs only where the OpenXR runtime and the Vulkan viewer are ready; say why otherwise.
+            if (const auto state = lfs::vis::app_store().vr_state.get(); active && !state.active && !state.available)
+                throw std::runtime_error(LOCF(state.status_key, state.status_detail));
+            lfs::core::events::cmd::SetVrActive{.active = active}.emit();
+        },
+        nb::arg("active"), "Enter or exit VR viewing; raises RuntimeError with the VR status when VR is unavailable");
+    m.def(
+        "detect_vr", []() { lfs::core::events::cmd::DetectVr{}.emit(); },
+        "Look again for a VR headset that was connected after startup");
+    m.def(
+        "recenter_vr", []() { lfs::core::events::cmd::RecenterVr{}.emit(); },
+        "Put the VR view back at the desktop camera");
+    m.def(
         "focus_selection", [] {
             auto* controller = lfs::vis::InputController::instance();
             return controller && controller->focusSelection();
         },
         "Frame the selection or the whole scene in the active view.");
+    m.def(
+        "go_home", []() {
+            if (auto* const controller = lfs::vis::InputController::instance())
+                controller->goHome();
+        },
+        "Move the active viewport to its home view");
+    m.def(
+        "set_home", []() {
+            if (auto* const controller = lfs::vis::InputController::instance())
+                controller->setHome();
+        },
+        "Make the active viewport's current view its home view");
+    m.def(
+        "reset_home", []() {
+            if (auto* const controller = lfs::vis::InputController::instance())
+                controller->resetHome();
+        },
+        "Restore the default home view of the active viewport and move the camera there");
     m.def(
         "get_camera_navigation_mode", []() -> std::string {
             const auto* controller = lfs::vis::InputController::instance();
@@ -3063,11 +3360,42 @@ NB_MODULE(lichtfeld, m) {
                 throw std::invalid_argument(
                     "camera navigation mode must be 'orbit', 'trackball', 'turntable', 'fpv', 'fly', or 'drone'");
             }
-            controller->setCameraNavigationMode(*parsed);
-            lfs::vis::saveCameraNavigationPreference(
-                lfs::vis::InputController::cameraNavigationModeName(*parsed));
+            const auto before = controller->cameraNavigationMode();
+            if (!controller->setCameraNavigationMode(*parsed))
+                throw std::runtime_error(controller->walk_error);
+            if (markViewSettingIfChanged(before, controller->cameraNavigationMode())) {
+                lfs::vis::saveCameraNavigationPreference(
+                    lfs::vis::InputController::cameraNavigationModeName(*parsed));
+            }
         },
         nb::arg("mode"), "Set the active camera navigation mode");
+    m.def("get_new_project_navigation_up_axis", [] { return lfs::vis::UserPreferences::instance().newProjectNavigationUpAxis(); }, "Get the navigation vertical used only for new projects");
+    m.def("get_new_project_align_grid", [] { return lfs::vis::UserPreferences::instance().alignNewProjectGrid(); }, "Get whether new projects start with a grid perpendicular to their navigation vertical");
+    m.def("set_new_project_navigation_defaults", [](const std::string& axis, bool align_grid) { lfs::vis::UserPreferences::instance().setNewProjectNavigation(axis, align_grid); }, nb::arg("axis"), nb::arg("align_grid"), "Set new-project defaults without modifying the current project");
+    m.def(
+        "get_navigation_up_axis", []() -> std::string {
+            const auto* controller = lfs::vis::InputController::instance();
+            return std::string(lfs::vis::navigationUpAxisName(
+                controller ? controller->navigationUpAxis() : lfs::vis::NavigationUpAxis::LegacyY));
+        },
+        "Get the project navigation vertical: legacy_y or data_z");
+    m.def(
+        "set_navigation_up_axis", [](const std::string& axis, bool align_grid) {
+            const auto parsed = lfs::vis::navigationUpAxisFromName(axis);
+            if (!parsed)
+                throw std::invalid_argument("navigation up axis must be legacy_y or data_z");
+            if (auto* controller = lfs::vis::InputController::instance()) {
+                auto* const rendering = lfs::python::get_rendering_manager();
+                const auto grid_plane = [rendering] {
+                    return rendering ? rendering->getSettings().grid_plane : -1;
+                };
+                const auto before = std::tuple{controller->navigationUpAxis(), grid_plane()};
+                controller->setNavigationUpAxis(*parsed, align_grid);
+                const auto after = std::tuple{controller->navigationUpAxis(), grid_plane()};
+                markViewSettingIfChanged(before, after);
+            }
+        },
+        nb::arg("axis"), nb::arg("align_grid") = false, "Set the project navigation vertical without transforming scene data or camera poses; optionally align both panel grids");
     m.def(
         "get_camera_view_snap_enabled", []() -> bool {
             const auto* controller = lfs::vis::InputController::instance();
@@ -3079,10 +3407,26 @@ NB_MODULE(lichtfeld, m) {
             auto* controller = lfs::vis::InputController::instance();
             if (!controller)
                 return;
+            const bool before = controller->cameraViewSnapEnabled();
             controller->setCameraViewSnapEnabled(enabled);
-            lfs::vis::saveCameraViewSnapPreference(enabled);
+            if (markViewSettingIfChanged(before, controller->cameraViewSnapEnabled())) {
+                lfs::vis::saveCameraViewSnapPreference(enabled);
+            }
         },
         nb::arg("enabled"), "Enable or disable camera axis-view snapping");
+    m.def(
+        "get_zoom_toward_cursor_enabled", []() -> bool {
+            const auto* controller = lfs::vis::InputController::instance();
+            return controller ? controller->zoomTowardCursorEnabled() : lfs::vis::loadZoomTowardCursorPreference();
+        },
+        "Check whether camera zoom moves toward the point under the cursor");
+    m.def(
+        "set_zoom_toward_cursor_enabled", [](bool enabled) {
+            if (auto* controller = lfs::vis::InputController::instance())
+                controller->setZoomTowardCursorEnabled(enabled);
+            lfs::vis::saveZoomTowardCursorPreference(enabled);
+        },
+        nb::arg("enabled"), "Enable or disable zooming toward the point under the cursor instead of the view center");
     m.def(
         "file_associations_status", []() {
             nb::list rows;
@@ -3136,6 +3480,11 @@ NB_MODULE(lichtfeld, m) {
           "Return graphics capabilities used to gate rendering controls");
     m.def("get_vulkan_capabilities", get_graphics_capabilities,
           "Deprecated alias for get_graphics_capabilities");
+    m.def("toggle_side_dock", [](const std::string& side) {
+        if (side != "left" && side != "right")
+            throw nb::value_error("side must be 'left' or 'right'");
+        lfs::core::events::ui::ToggleSideDock{.side = side == "left" ? lfs::core::SideDock::Left : lfs::core::SideDock::Right}.emit(); }, nb::arg("side"), "Toggle the left or right side dock.");
+
     m.def(
         "toggle_ui", []() { lfs::core::events::ui::ToggleUI{}.emit(); },
         "Toggle UI overlay visibility");
@@ -3159,7 +3508,6 @@ NB_MODULE(lichtfeld, m) {
             }
         },
         "Open a second 3D viewport beside the one under the pointer, or close it again");
-
     m.def(
         "get_render_mode", []() -> RenderMode {
             const auto* rm = lfs::python::get_rendering_manager();
@@ -3181,6 +3529,12 @@ NB_MODULE(lichtfeld, m) {
             auto* rm = lfs::python::get_rendering_manager();
             if (!rm)
                 return;
+            const auto render_mode = [rm] {
+                const auto& settings = rm->getSettings();
+                return std::tuple{settings.point_cloud_mode, settings.show_rings,
+                                  settings.show_center_markers};
+            };
+            const auto before = render_mode();
             auto settings = rm->getSettings();
             const bool enable_point_cloud_mode = mode == RenderMode::Points;
             const bool point_cloud_mode_changed = settings.point_cloud_mode != enable_point_cloud_mode;
@@ -3191,6 +3545,7 @@ NB_MODULE(lichtfeld, m) {
                                point_cloud_mode_changed && enable_point_cloud_mode
                                    ? lfs::vis::DirtyFlag::ALL
                                    : lfs::vis::DirtyFlag::SELECTION);
+            markViewSettingIfChanged(before, render_mode());
         },
         nb::arg("mode"), "Set the render mode (Splats, Points, Rings, Centers)");
 
@@ -3200,6 +3555,58 @@ NB_MODULE(lichtfeld, m) {
             return rm ? rm->getSettings().orthographic : false;
         },
         "Check if orthographic projection is active");
+
+    m.def(
+        "get_viewport_display_mode", []() -> std::string {
+            const auto* rm = lfs::python::get_rendering_manager();
+            if (!rm)
+                return "rgb";
+            const auto settings = rm->getSettings();
+            switch (lfs::vis::viewportDisplayMode(settings)) {
+            case lfs::vis::ViewportDisplayMode::Depth:
+                return "depth";
+            case lfs::vis::ViewportDisplayMode::Normal:
+                return "normal";
+            case lfs::vis::ViewportDisplayMode::RGB:
+                return "rgb";
+            }
+            return "rgb";
+        },
+        "Get viewport display mode: rgb, depth, or normal");
+    m.def(
+        "set_viewport_display_mode", [](const std::string& mode) {
+            if (mode != "rgb" && mode != "depth" && mode != "normal")
+                throw nb::value_error("Viewport display mode must be 'rgb', 'depth', or 'normal'");
+            auto* rm = lfs::python::get_rendering_manager();
+            if (!rm)
+                return;
+            auto settings = rm->getSettings();
+            const auto before = std::tuple{settings.depth_view, settings.normal_view, settings.split_view_mode, settings.point_cloud_mode};
+            settings.depth_view = mode == "depth";
+            settings.normal_view = mode == "normal";
+            if (settings.normal_view)
+                settings.point_cloud_mode = false;
+            if (lfs::vis::splitViewUsesGTComparison(settings.split_view_mode))
+                settings.split_view_mode = lfs::vis::SplitViewMode::Disabled;
+            rm->updateSettings(settings, lfs::vis::DirtyFlag::ALL);
+            markViewSettingIfChanged(before, std::tuple{settings.depth_view, settings.normal_view, settings.split_view_mode, settings.point_cloud_mode});
+        },
+        nb::arg("mode"), "Set viewport display mode independently of the selector visibility");
+    m.def(
+        "get_render_mode_controls_open", [] {
+            const auto* rm = lfs::python::get_rendering_manager();
+            return rm && rm->getSettings().render_mode_controls_open;
+        },
+        "Return whether the viewport render-mode selector is open.");
+    m.def(
+        "set_render_mode_controls_open", [](bool open) {
+            if (auto* rm = lfs::python::get_rendering_manager()) {
+                auto settings = rm->getSettings();
+                settings.render_mode_controls_open = open;
+                rm->updateSettings(settings, lfs::vis::DirtyFlag::OVERLAY);
+            }
+        },
+        nb::arg("open"), "Open or close the render-mode selector without changing the view");
 
     m.def(
         "get_depth_view", []() -> bool {
@@ -3213,9 +3620,15 @@ NB_MODULE(lichtfeld, m) {
             auto* rm = lfs::python::get_rendering_manager();
             if (!rm)
                 return;
+            const bool before = rm->getSettings().depth_view;
             auto settings = rm->getSettings();
             settings.depth_view = enabled;
+            settings.render_mode_controls_open = enabled;
+            if (enabled) {
+                settings.normal_view = false;
+            }
             rm->updateSettings(settings, lfs::vis::DirtyFlag::ALL);
+            markViewSettingIfChanged(before, rm->getSettings().depth_view);
         },
         nb::arg("enabled"), "Enable or disable depth-map view");
 
@@ -3237,11 +3650,17 @@ NB_MODULE(lichtfeld, m) {
             auto* rm = lfs::python::get_rendering_manager();
             if (!rm)
                 return;
+            const auto depth_range = [rm] {
+                const auto& settings = rm->getSettings();
+                return std::tuple{settings.depth_view_min, settings.depth_view_max};
+            };
+            const auto before = depth_range();
             auto settings = rm->getSettings();
             settings.depth_view_min = depth_min;
             settings.depth_view_max = depth_max;
             lfs::vis::sanitizeDepthViewSettings(settings);
             rm->updateSettings(settings, lfs::vis::DirtyFlag::ALL);
+            markViewSettingIfChanged(before, depth_range());
         },
         nb::arg("depth_min"), nb::arg("depth_max"), "Set depth-map visualization range");
 
@@ -3262,15 +3681,19 @@ NB_MODULE(lichtfeld, m) {
             auto* rm = lfs::python::get_rendering_manager();
             if (!rm)
                 return;
-            auto settings = rm->getSettings();
+            lfs::rendering::DepthVisualizationMode parsed;
             if (mode == "palette" || mode == "color" || mode == "current") {
-                settings.depth_visualization_mode = lfs::rendering::DepthVisualizationMode::Palette;
+                parsed = lfs::rendering::DepthVisualizationMode::Palette;
             } else if (mode == "gray" || mode == "grayscale") {
-                settings.depth_visualization_mode = lfs::rendering::DepthVisualizationMode::Grayscale;
+                parsed = lfs::rendering::DepthVisualizationMode::Grayscale;
             } else {
                 throw nb::value_error("Depth view mode must be 'palette' or 'gray'");
             }
+            const auto before = rm->getSettings().depth_visualization_mode;
+            auto settings = rm->getSettings();
+            settings.depth_visualization_mode = parsed;
             rm->updateSettings(settings, lfs::vis::DirtyFlag::ALL);
+            markViewSettingIfChanged(before, rm->getSettings().depth_visualization_mode);
         },
         nb::arg("mode"), "Set depth-map visualization mode");
 
@@ -3291,12 +3714,19 @@ NB_MODULE(lichtfeld, m) {
                 distance_to_pivot = glm::length(pivot - eye);
             }
 
+            const auto orthographic_state = [rm] {
+                const auto& settings = rm->getSettings();
+                return std::tuple{settings.orthographic, settings.equirectangular,
+                                  settings.ortho_scale};
+            };
+            const auto before = orthographic_state();
             if (extent_world) {
                 const float scale = static_cast<float>(viewport_height / *extent_world);
                 if (!std::isfinite(scale) || scale <= 0.0f)
                     throw nb::value_error("Open a viewport with a representable orthographic extent");
                 auto settings = rm->getSettings();
                 settings.orthographic = true;
+                settings.equirectangular = false;
                 settings.ortho_scale = scale;
                 rm->updateSettings(settings, lfs::vis::DirtyFlag::ALL);
                 lfs::vis::apply_set_ortho_scale(std::nullopt);
@@ -3304,6 +3734,7 @@ NB_MODULE(lichtfeld, m) {
                 rm->setOrthographic(ortho, viewport_height, distance_to_pivot);
                 lfs::vis::apply_set_ortho_scale(std::nullopt);
             }
+            markViewSettingIfChanged(before, orthographic_state());
         },
         nb::arg("ortho"), nb::arg("extent_world") = nb::none(), "Enable or disable orthographic projection, optionally setting its vertical world extent");
 
@@ -3380,14 +3811,16 @@ NB_MODULE(lichtfeld, m) {
     auto nn_module = m.def_submodule("nn", "Neural network inference");
     lfs::python::register_nn(nn_module);
 
+    auto mesh_module = m.def_submodule("mesh", "Mesh operations and OpenMesh bindings");
+    lfs::python::register_mesh(mesh_module);
+
     // Scene submodule
     auto scene_module = m.def_submodule("scene", "Scene graph API");
     lfs::python::register_splat_data(scene_module);
     lfs::python::register_scene(scene_module);
+    for (const auto* name : {"generate_collision", "export_collision", "cancel_collision", "get_collision_state", "set_walk_settings"})
+        m.attr(name) = scene_module.attr(name);
     lfs::python::register_cameras(scene_module);
-
-    auto mesh_module = m.def_submodule("mesh", "Mesh operations and OpenMesh bindings");
-    lfs::python::register_mesh(mesh_module);
 
     // Mesh-to-splat conversion (async, uses the graphics thread)
     lfs::python::register_mesh2splat(m);
@@ -3395,6 +3828,7 @@ NB_MODULE(lichtfeld, m) {
 
     // Rendering functions (render_view, compute_screen_positions, etc.)
     lfs::python::register_rendering(m);
+    lfs::python::register_shaders(m);
 
     // Selection primitives for Python operators
     lfs::python::register_selection(m);
@@ -3480,6 +3914,43 @@ NB_MODULE(lichtfeld, m) {
 
     // Logging submodule
     auto log_module = m.def_submodule("log", "Logging utilities");
+    log_module.def("snapshot", [](const int64_t previous_generation) -> nb::object {
+        auto& logger = lfs::core::Logger::get();
+        if (previous_generation >= 0 && logger.buffered_log_generation() == static_cast<uint64_t>(previous_generation))
+            return nb::none();
+        const auto snapshot = logger.log_buffer_snapshot(previous_generation < 0 ? 0 : static_cast<uint64_t>(previous_generation));
+        nb::dict result;
+        result["generation"] = snapshot.generation;
+        result["limit"] = snapshot.max_entries;
+        result["max_bytes"] = snapshot.max_bytes;
+        result["bytes"] = snapshot.bytes;
+        result["discarded"] = snapshot.discarded;
+        result["entry_count"] = snapshot.entry_count;
+        result["first_sequence"] = snapshot.first_sequence;
+        result["incremental"] = previous_generation >= 0;
+        nb::list entries;
+        for (const auto& entry : snapshot.entries) {
+            nb::dict row;
+            row["sequence"] = entry.sequence;
+            row["timestamp"] = std::chrono::duration<double>(entry.timestamp.time_since_epoch()).count();
+            row["level"] = static_cast<int>(entry.level);
+            row["file"] = entry.file;
+            row["line"] = entry.line;
+            row["message"] = entry.message;
+            entries.append(row);
+        }
+        result["entries"] = entries;
+        return result; }, nb::arg("previous_generation") = -1, "Return a consistent bounded log snapshot, or None if unchanged.");
+    log_module.def("clear_buffer", [] { lfs::core::Logger::get().clear_log_buffer(); }, "Clear the in-memory log buffer without modifying log files.");
+    log_module.def("set_buffer_limit", [](int64_t limit) {
+        if (limit < 0 || limit > 50000)
+            throw std::invalid_argument("limit must be between 0 and 50000 entries");
+        lfs::core::Logger::get().set_log_buffer_limit(static_cast<size_t>(limit)); }, nb::arg("limit"));
+    log_module.def("capture_level", [] { return static_cast<int>(lfs::core::Logger::get().level()); });
+    log_module.def("set_capture_level", [](int level) {
+        if (level < 0 || level > 7)
+            throw std::invalid_argument("level must be between 0 and 7");
+        lfs::core::Logger::get().set_level(static_cast<lfs::core::LogLevel>(level)); }, nb::arg("level"));
     log_module.def(
         "info",
         [](const std::string& msg) { LOG_INFO("[Python] {}", msg); },
@@ -3573,7 +4044,7 @@ NB_MODULE(lichtfeld, m) {
     m.def(
         "run", [](const std::string& path) {
             const std::filesystem::path script_path = lfs::core::utf8_to_path(path);
-            if (!std::filesystem::exists(script_path)) {
+            if (!lfs::core::native_fs::exists(script_path)) {
                 throw std::runtime_error("Script not found: " + path);
             }
 
@@ -3659,6 +4130,7 @@ NB_MODULE(lichtfeld, m) {
                     case lfs::core::NodeType::PLY_SEQUENCE: type_name = "PLY_SEQUENCE"; break;
                     case lfs::core::NodeType::CROPBOX: type_name = "CROPBOX"; break;
                     case lfs::core::NodeType::ELLIPSOID: type_name = "ELLIPSOID"; break;
+                    case lfs::core::NodeType::CROP_POLYGON: type_name = "CROP_POLYGON"; break;
                     case lfs::core::NodeType::DATASET: type_name = "DATASET"; break;
                     case lfs::core::NodeType::CAMERA_GROUP: type_name = "CAMERA_GROUP"; break;
                     case lfs::core::NodeType::CAMERA: type_name = "CAMERA"; break;
@@ -3950,12 +4422,14 @@ Example:
 
     m.def(
         "detect_dataset_info",
-        [](const std::string& path) {
+        [](const std::string& path, const std::optional<std::string>& images_path) {
             const auto native_path = python_utf8_path(path);
+            const auto native_images = images_path ? python_utf8_path(*images_path) : std::filesystem::path{};
             nb::gil_scoped_release release;
-            return lfs::io::detect_dataset_info(native_path);
+            return lfs::io::detect_dataset_info(native_path, native_images);
         },
-        nb::arg("path"), "Detect dataset information from a directory path");
+        nb::arg("path"), nb::arg("images_path") = nb::none(),
+        "Detect dataset information from a directory path; images_path replaces the detected images folder");
     m.def(
         "is_dataset_path",
         [](const std::string& path) {
@@ -4008,6 +4482,8 @@ Example:
         },
         nb::arg("path"), "Read training parameters from a checkpoint (None if failed)");
 
+    lfs::python::register_apriltag(m);
+
     lfs::python::set_invalidate_poll_cache_callback([](uint8_t dependency) {
         const auto dep = static_cast<lfs::vis::op::PollDependency>(dependency);
         lfs::vis::op::OperatorRegistry::instance().invalidatePollCache(dep);
@@ -4042,5 +4518,5 @@ Example:
         // Utilities
         "run", "list_scene", "mat4", "colormap", "help",
         // Submodules
-        "scene", "io", "media", "packages", "mcp");
+        "scene", "io", "media", "packages", "mcp", "shaders");
 }

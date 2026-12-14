@@ -8,10 +8,17 @@
 // central differences of the reference with its contribution lists frozen, so
 // both sides differentiate the same piecewise-smooth function.
 
+#include "components/bilateral_grid.hpp"
+#include "components/ppisp.hpp"
 #include "core/gpu_backend_fwd.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
+#include "lfs/training/ops/popspa.hpp"
 #include "lfs/training/ops/registry.hpp"
+#ifdef LFS_TENSOR_METAL
+#include "ops/metal_kernels.hpp"
+#include "ops/sh_metal.hpp"
+#endif
 
 #include "cuda_backend_test.hpp"
 #include <gtest/gtest.h>
@@ -280,6 +287,10 @@ namespace {
         std::vector<double> image, alpha, depth, normal;
         std::vector<std::vector<int>> lists;                   // per pixel, front to back
         std::vector<double> weight, weight_error, weight_edge; // per splat
+        // Per splat: summed and peak per-pixel change when the splat is removed.
+        std::vector<double> impact_sum, impact_peak;
+        // Per splat: the largest blend weight alpha * T over the pixels.
+        std::vector<double> blend_peak;
     };
 
     // Front-to-back blend over splats ordered by (depth key, index). With
@@ -304,10 +315,19 @@ namespace {
         r.weight.assign(s.count, 0.0);
         r.weight_error.assign(s.count, 0.0);
         r.weight_edge.assign(s.count, 0.0);
+        r.impact_sum.assign(s.count, 0.0);
+        r.impact_peak.assign(s.count, 0.0);
+        r.blend_peak.assign(s.count, 0.0);
+        struct Fragment {
+            int splat;
+            double alpha, weight;
+        };
+        std::vector<Fragment> fragments;
         for (int py = 0; py < v.height; ++py) {
             for (int px = 0; px < v.width; ++px) {
                 const size_t pixel = size_t{static_cast<size_t>(py)} * v.width + px;
                 double color[3] = {0, 0, 0}, depth = 0, normal[3] = {0, 0, 0}, transmittance = 1.0;
+                fragments.clear();
                 auto blend = [&](const int i, const bool gate) {
                     const Splat& g = splats[i];
                     const double dx = g.mean[0] - (px + 0.5), dy = g.mean[1] - (py + 0.5);
@@ -323,7 +343,9 @@ namespace {
                         normal[c] += w * g.normal[c];
                     }
                     depth += w * g.depth;
+                    fragments.push_back({i, alpha, w});
                     r.weight[i] += w;
+                    r.blend_peak[i] = std::max(r.blend_peak[i], w);
                     if (error != nullptr)
                         r.weight_error[i] += w * (*error)[pixel];
                     if (edge != nullptr)
@@ -356,6 +378,19 @@ namespace {
                 }
                 r.alpha[pixel] = 1.0 - transmittance;
                 r.depth[pixel] = depth;
+                // Back to front, each splat covers the composite of everything behind it.
+                double behind[3] = {bg[0], bg[1], bg[2]};
+                for (auto f = fragments.rbegin(); f != fragments.rend(); ++f) {
+                    const Splat& g = splats[f->splat];
+                    double change = 0.0;
+                    for (int c = 0; c < 3; ++c)
+                        change += std::abs(std::clamp(g.color[c], 0.0, 4.0) - behind[c]);
+                    const double impact = f->weight * change;
+                    r.impact_sum[f->splat] += impact;
+                    r.impact_peak[f->splat] = std::max(r.impact_peak[f->splat], impact);
+                    for (int c = 0; c < 3; ++c)
+                        behind[c] = f->alpha * std::clamp(g.color[c], 0.0, 4.0) + (1.0 - f->alpha) * behind[c];
+                }
             }
         }
         return r;
@@ -399,6 +434,7 @@ namespace {
     }
 
     Tensor upload(const std::vector<float>& values, lfs::core::TensorShape shape) {
+        LFS_ASSERT_MSG(values.size() == shape.elements(), "Test upload shape exceeds its CPU vector");
         return Tensor::from_blob(const_cast<float*>(values.data()), std::move(shape), Device::CPU, DataType::Float32)
             .to(Device::GPU);
     }
@@ -528,7 +564,7 @@ namespace {
     // and regularizer tensors (absent unless a test sets them).
     struct AdamState {
         std::array<Tensor, 6> moments, bounds;
-        Tensor none, frozen, crop, screen_share, scale_loss, opacity_loss, sparsity_sigmoid, sparsity_z, sparsity_u;
+        Tensor none, frozen, crop, screen_share, scale_loss, opacity_loss;
         float frozen_lr_scale = 0.0f, cropbox_lr_scale = 1.0f, screen_share_limit = 0.0f, screen_share_penalty = 0.0f;
     };
 
@@ -574,9 +610,6 @@ namespace {
         return {.groups = {group(0), group(1), group(2), group(3), group(4), group(5)},
                 .scale_reg_loss = state.scale_loss,
                 .opacity_reg_loss = state.opacity_loss,
-                .sparsity_sigmoid = state.sparsity_sigmoid,
-                .sparsity_z = state.sparsity_z,
-                .sparsity_u = state.sparsity_u,
                 .beta1 = setup.beta1,
                 .beta2 = setup.beta2,
                 .eps = setup.eps};
@@ -650,11 +683,11 @@ namespace {
         // The background image covers the rendered tile.
         const int w = c.tile_w > 0 ? c.tile_w : s.width;
         const int h = c.tile_h > 0 ? c.tile_h : s.height;
-        if (fc.bg_image)
-            s.bg_image = random_image(w, h, 5u);
         Gpu g = upload_scene(s, fc.storage);
-        if (fc.bg_image)
+        if (fc.bg_image) {
+            s.bg_image = random_image(w, h, 5u);
             g.bg_image = plane(s.bg_image, 3, h, w);
+        }
         Frame frame;
         forward(frame, s, g, c);
         ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
@@ -686,10 +719,88 @@ namespace {
             {"sh3_half", 40, 3, 48, 40, ops::ShStorage::IeeeFloat16, false, {}},
             {"sh2_q16_of_layout_3", 32, 3, 40, 36, ops::ShStorage::Q16, true, {.active_bases = 9}},
             {"tile", 40, 2, 64, 48, ops::ShStorage::Float32, true, {.tile_x = 16, .tile_y = 8, .tile_w = 40, .tile_h = 32}},
+            {"odd_partial", 33, 3, 65, 37, ops::ShStorage::Float32, true, {.normals = true}},
             {"many_blocks", 4000, 3, 320, 240, ops::ShStorage::Float32, false, {.normals = true}},
         };
         for (const auto& fc : cases)
             check_forward(fc);
+    }
+
+    TEST_P(PortableFastRaster, DepthTiesAndVisibilityChangesPreserveOrder) {
+        // Cross depth-sort blocks with equal keys and interspersed culled primitives. The
+        // count takes both the Metal (>= 65536) and Vulkan (>= 131072) depth-ordered path.
+        Scene s = make_scene(131073, 0, 65, 37, 91u, -4.5f, -3.0f);
+        s.view = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 1};
+        s.camera = {0, 0, -4};
+        for (int i = 0; i < s.count; ++i) {
+            s.means[3 * i + 2] = 0;
+            if (i % 3 == 0)
+                s.opacities[i] = -100;
+        }
+        Gpu g = upload_scene(s, ops::ShStorage::Float32);
+        const Rendered expected = render(s, Params(s), make_view(s, false), nullptr);
+        Frame frame;
+        for (const bool visible : {true, false, true}) {
+            g.opacities = upload(visible ? s.opacities : std::vector<float>(s.count, -100),
+                                 {static_cast<size_t>(s.count), 1});
+            forward(frame, s, g, {});
+            ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
+            if (visible) {
+                expect_close(download(frame.image), expected.image, 2e-4, "depth ties image");
+                expect_close(download(frame.alpha), expected.alpha, 2e-4, "depth ties alpha");
+            } else {
+                EXPECT_EQ(download(frame.alpha), std::vector<float>(s.width * s.height, 0));
+            }
+        }
+        const auto& table = fast_ops();
+        if (table.set_instance_capacity_for_testing && table.set_deferred_count && table.resolve_deferred_count) {
+            table.set_instance_capacity_for_testing(frame.saved, 1);
+            table.set_deferred_count(frame.saved, true);
+            forward(frame, s, g, {});
+            ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success);
+            EXPECT_EQ(table.resolve_deferred_count(frame.saved, true).code, ops::RasterResult::Code::CapacityOverflow);
+            table.set_instance_capacity_for_testing(frame.saved, 0);
+            forward(frame, s, g, {});
+            ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success);
+            expect_close(download(frame.image), expected.image, 2e-4, "replayed depth ties image");
+        }
+    }
+
+    TEST_P(PortableFastRaster, GrowingSortCapacityPreservesRender) {
+        const auto& table = fast_ops();
+        if (table.set_instance_capacity_for_testing == nullptr)
+            GTEST_SKIP() << "backend has no forced FastGS capacity path";
+
+        Scene s = make_scene(24, 3, 48, 40, 93u, -2.3f, -1.6f);
+        const Gpu g = upload_scene(s, ops::ShStorage::Float32);
+        const Config config{.normals = true};
+        Frame reference;
+        reference.saved.backend = table.create();
+        table.set_instance_capacity_for_testing(reference.saved, 16385);
+        forward(reference, s, g, config);
+        ASSERT_EQ(reference.result.code, ops::RasterResult::Code::Success) << reference.result.message;
+        const auto image = download(reference.image);
+        const auto alpha = download(reference.alpha);
+        const auto depth = download(reference.depth);
+        const auto normal = download(reference.normal);
+        table.release(reference.saved);
+
+        Frame growing;
+        growing.saved.backend = table.create();
+        // Non-power-of-two capacities exercise sort padding and cross backing
+        // allocation size classes with and without extra growth headroom.
+        // The scene fits in every capacity; allocation must not affect its render.
+        for (const uint32_t capacity : {1801u, 2305u, 3601u, 4609u, 7201u, 9217u}) {
+            SCOPED_TRACE(capacity);
+            table.set_instance_capacity_for_testing(growing.saved, capacity);
+            forward(growing, s, g, config);
+            ASSERT_EQ(growing.result.code, ops::RasterResult::Code::Success) << growing.result.message;
+            EXPECT_EQ(download(growing.image), image);
+            EXPECT_EQ(download(growing.alpha), alpha);
+            EXPECT_EQ(download(growing.depth), depth);
+            EXPECT_EQ(download(growing.normal), normal);
+            table.release(growing.saved);
+        }
     }
 
     // Zero moments and a zero image gradient leave every parameter bit-identical,
@@ -717,7 +828,85 @@ namespace {
         EXPECT_EQ(codes_before, download_bytes(g.shN));
     }
 
-    TEST_P(PortableFastRaster, CapacityOverflowIsNoOpAndReplayMatchesLargeCapacity) {
+    std::vector<float> wave(const size_t count, const float seed, const float amplitude) {
+        std::vector<float> values(count);
+        for (size_t i = 0; i < count; ++i)
+            values[i] = amplitude * std::sin(seed * 0.31f * static_cast<float>(i + 3));
+        return values;
+    }
+
+    // PPISP in front of the exposure-chroma bilateral grid, as the trainer chains them with exposure correction on.
+    // The step trains the first of two PPISP frames, so that the projection to a zero mean leaves it an exposure and
+    // a color. Both start away from the identity so that every parameter gets a gradient.
+    struct ExposureCorrection {
+        static lfs::training::PPISPConfig ppisp_config() {
+            lfs::training::PPISPConfig config;
+            config.train_crf = false;
+            config.exposure_mean = 0.0f;
+            config.color_mean = 0.0f;
+            config.crf_channel = 0.0f;
+            config.vig_center = 0.02f;
+            config.vig_non_pos = 0.01f;
+            config.vig_channel = 0.1f;
+            return config;
+        }
+
+        lfs::training::PPISP ppisp{100, ppisp_config()};
+        lfs::training::BilateralGrid grid{1, 16, 16, 8, 100, {}, lfs::training::BilateralGridParameterization::ExposureChroma};
+        Tensor target;
+
+        explicit ExposureCorrection(const Tensor& target_image) : target(target_image) {
+            ppisp.register_frame(0, 0);
+            ppisp.register_frame(1, 0);
+            ppisp.finalize();
+            float seed = 3.0f;
+            for (Tensor params : {ppisp.exposure_params(), ppisp.vignetting_params(), ppisp.color_params()}) {
+                params.add_(upload(wave(params.numel(), seed, 0.05f), params.shape()));
+                seed += 2.0f;
+            }
+            Tensor& host_grid = grid.grids();
+            float* const cells = host_grid.ptr<float>();
+            for (size_t i = 0; i < host_grid.numel(); ++i)
+                cells[i] += 0.08f * std::sin(0.17f * static_cast<float>(i + 1));
+        }
+
+        // The trainer's exposure correction of the raster image, the gradient of half its squared error to the
+        // target, and that gradient back through the grid and PPISP in place.
+        Tensor raster_gradient(const Tensor& image) {
+            Tensor grad = ppisp.apply(image, 0, 0);
+            grid.apply_in_place(grad, 0);
+            grad.clamp_(0.0f, 1.0f);
+            grad.sub_(target);
+            grid.backward_in_place(ppisp.apply(image, 0, 0), grad, 0);
+            ppisp.backward_in_place(image, grad, 0, 0);
+            return grad;
+        }
+
+        // The appearance updates the trainer makes after the count has resolved.
+        void commit() {
+            grid.step_image(0, 1.0f);
+            ppisp.reg_backward();
+            ppisp.optimizer_step();
+            ppisp.project_mean();
+            ppisp.zero_grad();
+            ppisp.scheduler_step();
+        }
+
+        std::vector<std::vector<float>> gradients() const {
+            return {download(grid.grad_slice()), download(ppisp.exposure_grad()), download(ppisp.vignetting_grad()),
+                    download(ppisp.color_grad()), download(ppisp.crf_grad())};
+        }
+
+        std::vector<std::vector<float>> parameters() const {
+            return {download(grid.grids()), download(ppisp.exposure_params()), download(ppisp.vignetting_params()),
+                    download(ppisp.color_params()), download(ppisp.crf_params())};
+        }
+    };
+
+    // With exposure correction on, PPISP and the bilateral grid sit between the raster image and the loss, as in the
+    // trainer. The overflowed attempt's gradients through them are discarded (PPISP's by zeroing them, the grid's by
+    // being overwritten), and their updates only run once the count has resolved.
+    void check_capacity_overflow_replay(const bool exposure_correction) {
         const auto& table = fast_ops();
         if (table.set_deferred_count == nullptr || table.resolve_deferred_count == nullptr ||
             table.set_instance_capacity_for_testing == nullptr)
@@ -732,9 +921,16 @@ namespace {
         const Tensor error_map = upload(map, {static_cast<size_t>(s.height), static_cast<size_t>(s.width)});
         const Tensor edge_map = upload(map, {static_cast<size_t>(s.height), static_cast<size_t>(s.width)});
         Tensor none;
+        std::optional<ExposureCorrection> replay_appearance, baseline_appearance;
+        if (exposure_correction) {
+            const Tensor target = plane(random_image(s.width, s.height, 29u), 3, s.height, s.width);
+            replay_appearance.emplace(target);
+            baseline_appearance.emplace(target);
+        }
 
         auto run_backward = [&](Frame& frame, Gpu& g, AdamState& state, Tensor& densification,
-                                Tensor& edge_scores) {
+                                Tensor& edge_scores, std::optional<ExposureCorrection>& appearance) {
+            const Tensor image_grad = appearance ? appearance->raster_gradient(frame.image) : grad_image;
             ops::BackwardAdam adam = make_adam(g, state, s.count, {});
             state.scale_loss = Tensor::zeros({1}, Device::GPU);
             state.opacity_loss = Tensor::zeros({1}, Device::GPU);
@@ -742,7 +938,7 @@ namespace {
             adam.opacity_reg_loss = state.opacity_loss;
             adam.scale_reg_weight = 0.2f;
             adam.opacity_reg_weight = 0.3f;
-            table.backward(frame.saved, {.image = grad_image, .alpha = none, .depth = none, .normal = none},
+            table.backward(frame.saved, {.image = image_grad, .alpha = none, .depth = none, .normal = none},
                            densification, error_map, edge_map, edge_scores, adam, DensificationType::MRNF);
         };
 
@@ -757,9 +953,15 @@ namespace {
         AdamState replay_state;
         Tensor replay_densification = Tensor::zeros({2, n}, Device::GPU);
         Tensor replay_edges = Tensor::zeros({n}, Device::GPU);
-        run_backward(replay, replay_gpu, replay_state, replay_densification, replay_edges);
+        run_backward(replay, replay_gpu, replay_state, replay_densification, replay_edges, replay_appearance);
         const ops::RasterResult overflow = table.resolve_deferred_count(replay.saved, true);
         ASSERT_EQ(overflow.code, ops::RasterResult::Code::CapacityOverflow) << overflow.message;
+        if (replay_appearance) {
+            // What the trainer discards before it replays the step.
+            const auto exposure_grad = download(replay_appearance->ppisp.exposure_grad());
+            EXPECT_TRUE(std::ranges::any_of(exposure_grad, [](const float g) { return g != 0.0f; }));
+            replay_appearance->ppisp.zero_grad();
+        }
 
         const HostParams after_overflow = read_params(replay_gpu);
         EXPECT_EQ(original.means, after_overflow.means);
@@ -783,7 +985,7 @@ namespace {
         table.set_deferred_count(replay.saved, true);
         forward(replay, s, replay_gpu, {});
         ASSERT_EQ(replay.result.code, ops::RasterResult::Code::Success) << replay.result.message;
-        run_backward(replay, replay_gpu, replay_state, replay_densification, replay_edges);
+        run_backward(replay, replay_gpu, replay_state, replay_densification, replay_edges, replay_appearance);
         const ops::RasterResult replay_result = table.resolve_deferred_count(replay.saved, true);
         ASSERT_EQ(replay_result.code, ops::RasterResult::Code::Success) << replay_result.message;
 
@@ -797,7 +999,8 @@ namespace {
         AdamState baseline_state;
         Tensor baseline_densification = Tensor::zeros({2, n}, Device::GPU);
         Tensor baseline_edges = Tensor::zeros({n}, Device::GPU);
-        run_backward(baseline, baseline_gpu, baseline_state, baseline_densification, baseline_edges);
+        run_backward(baseline, baseline_gpu, baseline_state, baseline_densification, baseline_edges,
+                     baseline_appearance);
         const ops::RasterResult baseline_result = table.resolve_deferred_count(baseline.saved, true);
         ASSERT_EQ(baseline_result.code, ops::RasterResult::Code::Success) << baseline_result.message;
 
@@ -818,6 +1021,38 @@ namespace {
         expect_same(download(replay_edges), download(baseline_edges), "edge scores");
         expect_same(download(replay_state.scale_loss), download(baseline_state.scale_loss), "scale loss");
         expect_same(download(replay_state.opacity_loss), download(baseline_state.opacity_loss), "opacity loss");
+        if (!exposure_correction)
+            return;
+
+        // The appearance gradients, then the parameters after their updates. A first Adam step moves each parameter
+        // by about the learning rate whatever its gradient's size, so the gradients are compared as well. They are
+        // sums over pixels, so the tolerance follows each group's largest value.
+        constexpr std::array names{"bilateral grid", "PPISP exposure", "PPISP vignetting", "PPISP color", "PPISP CRF"};
+        auto expect_matching = [&](const std::vector<std::vector<float>>& a, const std::vector<std::vector<float>>& b,
+                                   const char* what) {
+            ASSERT_EQ(a.size(), names.size());
+            ASSERT_EQ(b.size(), names.size());
+            for (size_t k = 0; k < names.size(); ++k) {
+                ASSERT_EQ(a[k].size(), b[k].size()) << names[k] << what;
+                float scale = 0.0f;
+                for (const float value : b[k])
+                    scale = std::max(scale, std::abs(value));
+                for (size_t i = 0; i < a[k].size(); ++i)
+                    EXPECT_NEAR(a[k][i], b[k][i], 1e-6f + 1e-5f * scale) << names[k] << what << " at " << i;
+            }
+        };
+        expect_matching(replay_appearance->gradients(), baseline_appearance->gradients(), " gradient");
+        replay_appearance->commit();
+        baseline_appearance->commit();
+        expect_matching(replay_appearance->parameters(), baseline_appearance->parameters(), " parameters");
+    }
+
+    TEST_P(PortableFastRaster, CapacityOverflowIsNoOpAndReplayMatchesLargeCapacity) {
+        check_capacity_overflow_replay(false);
+    }
+
+    TEST_P(PortableFastRaster, CapacityOverflowWithExposureCorrectionReplayMatchesLargeCapacity) {
+        check_capacity_overflow_replay(true);
     }
 
     // Reference gradient of every parameter by central differences.
@@ -940,6 +1175,57 @@ namespace {
         check_gradients(1, true, ops::ShStorage::Float32, true);
     }
 
+    TEST_P(PortableFastRaster, ContributorBatchesMatchReference) {
+        // Interleave splats below every pixel's alpha cutoff with contributors
+        // across several 128-entry batches, then exercise early stop and no kept entries.
+        Scene s = make_scene(513, 0, 17, 13, 97u);
+        s.view = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 1};
+        s.camera = {0, 0, -4};
+        Frame frame;
+        for (const float opacity : {-4.2f, 2.0f, -5.4f, -4.2f}) {
+            SCOPED_TRACE(opacity);
+            for (int i = 0; i < s.count; ++i) {
+                const bool missed = i % 3 == 0 || opacity == -5.4f;
+                s.means[3 * i] = s.means[3 * i + 1] = 0;
+                s.means[3 * i + 2] = 0.001f * i;
+                s.opacities[i] = missed ? -5.4f : opacity;
+                for (int c = 0; c < 3; ++c)
+                    s.scales[3 * i + c] = missed ? -8.0f : -0.4f;
+            }
+            const auto expected = render(s, Params(s), make_view(s, false), nullptr);
+            if (opacity == -4.2f) {
+                size_t longest = 0;
+                for (const auto& list : expected.lists)
+                    longest = std::max(longest, list.size());
+                EXPECT_GT(longest, 128u);
+            }
+            for (int i = 0; i < s.count; i += 3)
+                EXPECT_EQ(expected.weight[i], 0.0);
+            Gpu g = upload_scene(s, ops::ShStorage::Float32);
+            forward(frame, s, g, {.normals = true});
+            ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
+            expect_close(download(frame.image), expected.image, 2e-4, "compacted image");
+            expect_close(download(frame.alpha), expected.alpha, 2e-4, "compacted alpha");
+            expect_close(download(frame.depth), expected.depth, 1e-3, "compacted depth");
+            expect_close(download(frame.normal), expected.normal, 2e-4, "compacted normal");
+
+            AdamState state;
+            auto adam = make_adam(g, state, s.count, {});
+            for (auto& group : adam.groups)
+                group.enabled = false;
+            adam.groups[4].gradient = Tensor::zeros_like(g.sh0);
+            const auto grad = Tensor::ones_like(frame.image);
+            Tensor none;
+            fast_ops().backward(frame.saved, {grad, none, none, none}, none, none, none, none, adam,
+                                DensificationType::None);
+            std::vector<double> sh0(s.count * 3);
+            for (int i = 0; i < s.count; ++i)
+                for (int c = 0; c < 3; ++c)
+                    sh0[3 * i + c] = 0.28209479177387814 * expected.weight[i];
+            expect_close(download(adam.groups[4].gradient), sh0, 2e-4, "compacted SH gradient");
+        }
+    }
+
     // With the trainer's Adam settings a first step from zero moments moves every
     // gradient-carrying parameter by the learning rate against its gradient.
     TEST_P(PortableFastRaster, FirstAdamStepFollowsGradientSign) {
@@ -1050,8 +1336,348 @@ namespace {
         }
     }
 
+    // Catches a removal impact that misses the composite behind each splat: MRNF's growth
+    // exchange frees the splats whose removal changes the image least.
+    TEST_P(PortableFastRaster, RemovalImpactMatchesReference) {
+        Scene s = make_scene(30, 1, 48, 40, 45u, -2.3f, -1.6f);
+        const View view = make_view(s, false);
+        const Rendered r = render(s, Params(s), view, nullptr);
+        const auto n = static_cast<size_t>(s.count);
+        Gpu g = upload_scene(s, ops::ShStorage::Float32);
+        Frame frame;
+        forward(frame, s, g, {});
+        ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
+        AdamState state;
+        ops::BackwardAdam adam = make_adam(g, state, s.count, {});
+        adam.impact_sum = Tensor::zeros({n}, Device::GPU);
+        adam.impact_peak = Tensor::zeros({n}, Device::GPU);
+        const LossWeights w = random_weights(s.width, s.height, 13u, false);
+        const Tensor grad_image = plane(w.image, 3, s.height, s.width);
+        Tensor none;
+        fast_ops().backward(frame.saved, {.image = grad_image, .alpha = none, .depth = none, .normal = none}, none,
+                            none, none, none, adam, DensificationType::None);
+        double scale = 1.0;
+        for (const double v : r.impact_sum)
+            scale = std::max(scale, v);
+        expect_close(download(adam.impact_sum), r.impact_sum, 1e-4 * scale, "impact sum");
+        expect_close(download(adam.impact_peak), r.impact_peak, 1e-5, "impact peak");
+        double total = 0.0;
+        for (const double v : r.impact_sum)
+            total += v;
+        EXPECT_GT(total, 1.0) << "the scene must exercise the impact walk";
+    }
+
+    // MRNF's retire quota and keep-covered read each splat's largest blend weight alpha * T of the view, raised
+    // into the row it passes (atomic max). Its densification buffer is [4, N]: the backward adds to rows 0 and 1
+    // and leaves the strategy's rows 2 and 3 alone.
+    TEST_P(PortableFastRaster, BlendPeakMatchesReference) {
+        Scene s = make_scene(30, 1, 48, 40, 46u, -2.3f, -1.6f);
+        const auto n = static_cast<size_t>(s.count);
+        const size_t pixels = size_t{static_cast<size_t>(s.width)} * s.height;
+        std::mt19937 rng(9u);
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        std::vector<float> error(pixels);
+        for (auto& v : error)
+            v = uniform(rng);
+        const View view = make_view(s, false);
+        const Rendered r = render(s, Params(s), view, nullptr, &error);
+        size_t rendered = 0;
+        for (const double v : r.blend_peak)
+            rendered += v > 0.0 ? 1 : 0;
+        ASSERT_GT(rendered, n / 2) << "the scene must render most splats";
+        const LossWeights w = random_weights(s.width, s.height, 14u, false);
+        for (const bool zeroed : {true, false}) {
+            SCOPED_TRACE(zeroed ? "zeroed row" : "row with earlier values");
+            // Earlier values below and above this view's peak, and on splats the view does not render.
+            std::vector<float> initial(n, 0.0f);
+            if (!zeroed)
+                for (size_t i = 0; i < n; ++i)
+                    initial[i] = static_cast<float>(r.blend_peak[i]) * (i % 2 == 0 ? 0.5f : 1.5f) +
+                                 0.01f * static_cast<float>(i % 3);
+            Gpu g = upload_scene(s, ops::ShStorage::Float32);
+            Frame frame;
+            forward(frame, s, g, {});
+            ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
+            AdamState state;
+            ops::BackwardAdam adam = make_adam(g, state, s.count, {});
+            adam.blend_peak = upload(initial, {n});
+            std::vector<float> rows(4 * n, 0.0f);
+            for (size_t i = 0; i < 2 * n; ++i)
+                rows[2 * n + i] = 3.0f + static_cast<float>(i % 7);
+            Tensor densification = upload(rows, {4, n});
+            const Tensor error_map = upload(error, {static_cast<size_t>(s.height), static_cast<size_t>(s.width)});
+            Tensor none;
+            fast_ops().backward(frame.saved,
+                                {.image = plane(w.image, 3, s.height, s.width), .alpha = none, .depth = none, .normal = none},
+                                densification, error_map, none, none, adam, DensificationType::MRNF);
+            std::vector<double> expected(n);
+            for (size_t i = 0; i < n; ++i)
+                expected[i] = std::max<double>(initial[i], r.blend_peak[i]);
+            expect_close(download(adam.blend_peak), expected, 1e-5, "blend peak");
+            const std::vector<float> dens = download(densification);
+            expect_close(std::vector<float>(dens.begin(), dens.begin() + n), r.weight, 1e-4, "densification row 0");
+            double scale = 1.0;
+            for (const double v : r.weight_error)
+                scale = std::max(scale, std::abs(v));
+            expect_close(std::vector<float>(dens.begin() + n, dens.begin() + 2 * n), r.weight_error, 2e-3 * scale,
+                         "densification row 1");
+            EXPECT_TRUE(std::equal(dens.begin() + 2 * n, dens.end(), rows.begin() + 2 * n)) << "rows 2 and 3 changed";
+        }
+    }
+
+    // MRNF regularizes shape only where a splat renders: with reg_rendered_only a splat that covers no pixel of the
+    // view (culled, or visible but below the alpha cutoff at every pixel) gets no scale, flatten or rank gradient,
+    // so with fresh moments its scales stay put; the opacity regularizer still applies, and splats that render step
+    // as without the flag.
+    TEST_P(PortableFastRaster, RenderedOnlyRegularizersSkipSplatsThatDidNotRender) {
+        Scene s = make_scene(64, 1, 32, 32, 47u, -3.2f, -2.2f);
+        // Odd splats faint: about half of them sit within reach of a pixel centre, the rest touch a tile but no
+        // pixel. Two behind the camera are culled.
+        for (int i = 1; i < s.count; i += 2)
+            s.opacities[static_cast<size_t>(i)] = -5.3f;
+        for (const int i : {4, 10})
+            s.means[static_cast<size_t>(i) * 3 + 2] = -6.0f;
+        const auto n = static_cast<size_t>(s.count);
+        const View view = make_view(s, false);
+        const LossWeights w = random_weights(s.width, s.height, 15u, false);
+        std::array<HostParams, 2> after;
+        std::array<std::vector<float>, 2> peaks;
+        std::array<float, 2> erank_loss{}, scale_loss{};
+        for (const bool rendered_only : {false, true}) {
+            Gpu g = upload_scene(s, ops::ShStorage::Float32);
+            Frame frame;
+            forward(frame, s, g, {});
+            ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
+            AdamState state;
+            state.scale_loss = Tensor::zeros({1}, Device::GPU);
+            state.opacity_loss = Tensor::zeros({1}, Device::GPU);
+            ops::BackwardAdam adam = make_adam(g, state, s.count, {});
+            adam.scale_reg_weight = 0.01f;
+            adam.flatten_reg_weight = 0.003f;
+            adam.opacity_reg_weight = 0.005f;
+            adam.erank_reg_weight = 0.002f;
+            adam.erank_reg_loss = Tensor::zeros({1}, Device::GPU);
+            adam.blend_peak = Tensor::zeros({n}, Device::GPU);
+            adam.reg_rendered_only = rendered_only;
+            Tensor none;
+            fast_ops().backward(frame.saved,
+                                {.image = plane(w.image, 3, s.height, s.width), .alpha = none, .depth = none, .normal = none},
+                                none, none, none, none, adam, DensificationType::None);
+            after[rendered_only] = read_params(g);
+            peaks[rendered_only] = download(adam.blend_peak);
+            erank_loss[rendered_only] = download(adam.erank_reg_loss)[0];
+            scale_loss[rendered_only] = download(state.scale_loss)[0];
+        }
+        EXPECT_EQ(peaks[0], peaks[1]) << "the peak does not depend on the flag";
+        // The reported losses still cover every splat.
+        EXPECT_NEAR(erank_loss[1], erank_loss[0], 1e-6 * std::max(1.0f, std::abs(erank_loss[0])));
+        EXPECT_NEAR(scale_loss[1], scale_loss[0], 1e-6 * std::max(1.0f, std::abs(scale_loss[0])));
+        size_t rendered = 0, silent = 0, culled = 0;
+        for (size_t i = 0; i < n; ++i) {
+            SCOPED_TRACE(std::format("splat {}", i));
+            const bool visible = project(s, Params(s), view, static_cast<int>(i), true).visible;
+            if (peaks[1][i] > 0.0f) {
+                ++rendered;
+                for (size_t k = 0; k < 3; ++k) {
+                    EXPECT_NEAR(after[1].scales[3 * i + k], after[0].scales[3 * i + k], 1e-6);
+                    EXPECT_NEAR(after[1].means[3 * i + k], after[0].means[3 * i + k], 1e-6);
+                }
+                EXPECT_NEAR(after[1].opacities[i], after[0].opacities[i], 1e-6);
+                continue;
+            }
+            visible ? ++silent : ++culled;
+            // Vulkan without its quadrant layout (devices without wave32 pipelines) cannot tell a visible splat
+            // that covers no pixel from one that does, and regularizes both.
+            if (visible && backend_under_test() == GpuBackend::Vulkan)
+                continue;
+            bool moved = false;
+            for (size_t k = 0; k < 3; ++k) {
+                EXPECT_EQ(std::bit_cast<uint32_t>(after[1].scales[3 * i + k]), std::bit_cast<uint32_t>(s.scales[3 * i + k]));
+                moved |= after[0].scales[3 * i + k] != s.scales[3 * i + k];
+            }
+            EXPECT_TRUE(moved) << "without the flag the shape regularizers move the scales";
+            EXPECT_EQ(std::bit_cast<uint32_t>(after[1].opacities[i]), std::bit_cast<uint32_t>(after[0].opacities[i]));
+            EXPECT_NE(after[1].opacities[i], s.opacities[i]) << "the opacity regularizer still applies";
+        }
+        EXPECT_GT(rendered, 0u);
+        EXPECT_GT(silent, 0u) << "the scene must have a visible splat that renders no pixel";
+        EXPECT_GT(culled, 0u);
+    }
+
     // Q16 shN: the fused step moves the decoded values by -grad and re-encodes them
     // under the new block bounds.
+    TEST_P(PortableFastRaster, PopScoresMatchLeaveOneOut) {
+        ASSERT_NE(fast_ops().pop_scores, nullptr);
+        for (const bool image_background : {false, true}) {
+            SCOPED_TRACE(image_background);
+            Scene s = make_scene(12, 1, 40, 24, 47u, -2.3f, -1.6f);
+            if (image_background)
+                s.bg_image = random_image(s.width, s.height, 13u);
+            Gpu g = upload_scene(s, ops::ShStorage::Float32);
+            Frame frame;
+            forward(frame, s, g, {});
+            ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
+            const auto full = download(frame.image);
+            Tensor scores = Tensor::zeros({size_t(s.count), 8}, Device::GPU, DataType::UInt8);
+            fast_ops().pop_scores(frame.saved, g.bg_color, g.bg_image, scores);
+            const auto once = scores.cpu();
+            fast_ops().pop_scores(frame.saved, g.bg_color, g.bg_image, scores);
+            const auto twice = scores.cpu();
+            double total = 0;
+            for (int i = 0; i < s.count; ++i) {
+                SCOPED_TRACE(i);
+                Scene removed = s;
+                removed.opacities[i] = -100.f;
+                Gpu other = upload_scene(removed, ops::ShStorage::Float32);
+                Frame without;
+                forward(without, removed, other, {});
+                ASSERT_EQ(without.result.code, ops::RasterResult::Code::Success) << without.result.message;
+                const auto image = download(without.image);
+                double expected = 0;
+                for (size_t p = 0; p < full.size(); ++p) {
+                    const double delta = double(full[p]) - image[p];
+                    expected += delta * delta;
+                }
+                const double score = ops::decode_pop_score(once.ptr<uint8_t>() + 8 * i, ops::PopScoreEncoding::Float32Pair);
+                EXPECT_NEAR(score, expected, 1e-4 * expected + 1e-7);
+                EXPECT_NEAR(ops::decode_pop_score(twice.ptr<uint8_t>() + 8 * i, ops::PopScoreEncoding::Float32Pair),
+                            2 * score, 1e-6 * score + 1e-9);
+                total += score;
+                fast_ops().release(without.saved);
+            }
+            EXPECT_GT(total, 0.01);
+            // Scoring leaves the live frame available to backward.
+            AdamState state;
+            const auto adam = make_adam(g, state, s.count, {});
+            Tensor none;
+            const auto zero = Tensor::zeros_like(frame.image);
+            fast_ops().backward(frame.saved, {zero, none, none, none}, none, none, none, none, adam, DensificationType::None);
+            Scene missed = s;
+            for (int i = 0; i < missed.count; ++i)
+                missed.means[3 * i + 2] = -100.f;
+            Gpu missing = upload_scene(missed, ops::ShStorage::Float32);
+            Frame empty;
+            forward(empty, missed, missing, {});
+            ASSERT_EQ(empty.result.code, ops::RasterResult::Code::Success) << empty.result.message;
+            EXPECT_FALSE(empty.result.has_work);
+            fast_ops().pop_scores(empty.saved, missing.bg_color, missing.bg_image, scores);
+            const auto unchanged = scores.cpu();
+            EXPECT_EQ(std::memcmp(twice.data_ptr(), unchanged.data_ptr(), size_t(s.count) * 8), 0);
+            fast_ops().release(empty.saved);
+        }
+    }
+
+    void check_gradient_capture_accumulation(const bool single_pixel) {
+        for (const auto storage : {ops::ShStorage::Float32, ops::ShStorage::Q16}) {
+            SCOPED_TRACE(static_cast<int>(storage));
+            Scene s = make_scene(24, 3, single_pixel ? 1 : 48, single_pixel ? 1 : 40, 61u, -2.3f, -1.6f);
+            const float initial = single_pixel ? 0.125f : 0.f;
+            const auto n = size_t(s.count);
+            s.sh0[0] = 2.1f; // Outside the DC regularizer's permitted range.
+            Gpu g = upload_scene(s, storage);
+            const LossWeights w = random_weights(s.width, s.height, 14u, false);
+            const auto render = reference_grads(s, make_view(s, false), w, false);
+            std::array<std::vector<double>, 6> expected{render.means, render.scales, render.rotations,
+                                                        render.opacities, render.sh0, std::vector<double>(padded(n) * float4_slots(g.layout_rest) * 4, 0)};
+            for (uint32_t i = 0; i < n; ++i)
+                for (uint32_t k = 0; k < rest_count(s.degree); ++k)
+                    for (uint32_t c = 0; c < 3; ++c)
+                        expected[5][swizzled_float_index(i, k, c, g.layout_rest)] = render.rest[i * 45 + k * 3 + c];
+            std::vector<double> sh_regularizer(expected[5].size(), 0);
+            for (uint32_t i = 0; i < n; ++i)
+                for (uint32_t k = 0; k < rest_count(s.degree); ++k)
+                    for (uint32_t c = 0; c < 3; ++c)
+                        sh_regularizer[swizzled_float_index(i, k, c, g.layout_rest)] =
+                            s.rest[i * 45 + k * 3 + c] / (n * rest_count(s.degree) * 3);
+            AdamState state;
+            auto adam = make_adam(g, state, s.count, {});
+            std::array<Tensor, 6> before, moments, bounds, value_bounds;
+            for (size_t i = 0; i < 6; ++i) {
+                auto& group = adam.groups[i];
+                group.enabled = false;
+                // Capture must also work without a fused Adam codec.
+                group.joint_bits = 0;
+                group.gradient = Tensor::full(i == 5 ? lfs::core::TensorShape{expected[5].size()} : group.parameter.shape(), initial, Device::GPU);
+                before[i] = group.parameter.cpu();
+                moments[i] = group.packed_moments.cpu();
+                bounds[i] = group.joint_bounds.cpu();
+                value_bounds[i] = group.sh_value_bounds.is_valid() ? group.sh_value_bounds.cpu() : Tensor();
+            }
+            Tensor none;
+            const Tensor grad = plane(w.image, 3, s.height, s.width);
+            std::array<std::vector<float>, 6> first;
+            for (int pass = 1; pass <= 3; ++pass) {
+                SCOPED_TRACE(pass);
+                if (pass == 3) {
+                    adam.scale_reg_weight = 0.3f;
+                    adam.opacity_reg_weight = 0.4f;
+                    adam.dc_reg_weight = 0.2f;
+                    adam.sh_rest_reg_weight = 0.5f;
+                }
+                Frame frame;
+                forward(frame, s, g, {});
+                ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
+                fast_ops().backward(frame.saved, {grad, none, none, none}, none, none, none, none, adam, DensificationType::None);
+                for (size_t slot = 0; slot < 6; ++slot) {
+                    SCOPED_TRACE(slot);
+                    const auto& group = adam.groups[slot];
+                    const auto actual = download(group.gradient);
+                    if (pass == 1)
+                        first[slot] = actual;
+                    double scale = 0;
+                    for (double v : expected[slot])
+                        scale = std::max(scale, std::abs(v));
+                    EXPECT_GT(scale, 0) << "The capture oracle must exercise slot " << slot;
+                    for (size_t i = 0; i < actual.size(); ++i) {
+                        double reg = 0;
+                        if (pass == 3 && slot == 1)
+                            reg = 0.3 * std::exp(s.scales[i]) / (3 * n);
+                        if (pass == 3 && slot == 3) {
+                            const double o = 1.0 / (1.0 + std::exp(-double(s.opacities[i])));
+                            reg = 0.4 * o * (1 - o) / n;
+                        }
+                        if (pass == 3 && slot == 4) {
+                            const double limit = 0.5 / 0.28209479177387814;
+                            reg = (2.0 * 0.2 / 3.0) * (s.sh0[i] - std::clamp(double(s.sh0[i]), -limit, limit));
+                        }
+                        if (pass == 3 && slot == 5)
+                            reg = sh_regularizer[i];
+                        EXPECT_NEAR(actual[i], initial + pass * expected[slot][i] + reg, pass * (1e-4 * scale + 1e-5)) << i;
+                        // Multiple tiles/subgroups atomically sum into the same
+                        // splat; a fresh backward need not reproduce the first
+                        // floating-point reduction. Check tight repeatability
+                        // with one contributing pixel, retaining the full CPU
+                        // reference above for the multi-tile scene.
+                        if (single_pixel && pass > 1) {
+                            const double captured = double(actual[i]) - initial;
+                            EXPECT_NEAR(captured, pass * (double(first[slot][i]) - initial) + reg, 2e-6 * std::abs(captured) + 1e-7) << i;
+                        }
+                    }
+                    const auto after = group.parameter.cpu();
+                    EXPECT_EQ(std::memcmp(before[slot].data_ptr(), after.data_ptr(), before[slot].numel() * lfs::core::dtype_size(before[slot].dtype())), 0);
+                    const auto after_moments = group.packed_moments.cpu();
+                    EXPECT_EQ(std::memcmp(moments[slot].data_ptr(), after_moments.data_ptr(), moments[slot].numel()), 0);
+                    if (value_bounds[slot].is_valid()) {
+                        const auto after_value_bounds = group.sh_value_bounds.cpu();
+                        EXPECT_EQ(std::memcmp(value_bounds[slot].data_ptr(), after_value_bounds.data_ptr(),
+                                              value_bounds[slot].numel() * sizeof(float)),
+                                  0);
+                    }
+                    const auto after_bounds = group.joint_bounds.cpu();
+                    EXPECT_EQ(std::memcmp(bounds[slot].data_ptr(), after_bounds.data_ptr(), bounds[slot].numel() * sizeof(float)), 0);
+                }
+            }
+        }
+    }
+
+    TEST_P(PortableFastRaster, GradientCaptureAccumulatesWithoutAdamWrites) {
+        check_gradient_capture_accumulation(false);
+    }
+
+    TEST_P(PortableFastRaster, SinglePixelGradientCaptureAccumulatesWithoutAdamWrites) {
+        check_gradient_capture_accumulation(true);
+    }
+
     TEST_P(PortableFastRaster, Q16ShRestFollowsReferenceGradient) {
         Scene s = make_scene(24, 2, 48, 40, 51u, -2.3f, -1.6f);
         Gpu g = upload_scene(s, ops::ShStorage::Q16);
@@ -1087,8 +1713,67 @@ namespace {
 
     double sigmoid(const double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
-    // Masks, regularizers, sparsity and the
-    // screen-share hinge on top of the render gradient, under the unit step.
+    // Scale the unit step so even a tiny analytic derivative moves the stored logit.
+    TEST_P(PortableFastRaster, SaturatedOpacityRegularizationPreservesGradient) {
+        for (const float logit : {-20.f, -17.f, 0.f, 17.f, 20.f, 40.f, 80.f}) {
+            SCOPED_TRACE(logit);
+            Scene s = make_scene(1, 1, 32, 32, 61u, -2.3f, -1.6f);
+            s.opacities[0] = logit;
+            Gpu g = upload_scene(s, ops::ShStorage::Float32);
+            Frame frame;
+            forward(frame, s, g, {});
+            ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
+            const double e = std::exp(-std::abs(double(logit)));
+            const double derivative = e / ((1.0 + e) * (1.0 + e));
+            AdamState state;
+            auto adam = make_adam(g, state, 1, {.step = float(0.25 / derivative)});
+            adam.opacity_reg_weight = 1.f;
+            Tensor none;
+            const auto grad = Tensor::zeros_like(frame.image);
+            fast_ops().backward(frame.saved, {.image = grad, .alpha = none, .depth = none, .normal = none},
+                                none, none, none, none, adam, DensificationType::None);
+            EXPECT_NEAR(download(g.opacities)[0], logit - 0.25f, 2e-5f);
+        }
+    }
+
+    TEST_P(PortableFastRaster, SaturatedOpacityProjectionPreservesGradient) {
+        for (const bool mip : {false, true}) {
+            SCOPED_TRACE(mip);
+            double reference = 0.0;
+            for (const float logit : {12.f, 17.f, 20.f, 40.f, 80.f}) {
+                SCOPED_TRACE(logit);
+                Scene s = make_scene(1, 1, 32, 32, 61u, -2.3f, -1.6f);
+                s.means = {0.f, 0.f, 0.f};
+                s.bg_color = {0.f, 0.f, 0.f};
+                s.opacities[0] = logit;
+                Gpu g = upload_scene(s, ops::ShStorage::Float32);
+                Frame frame;
+                forward(frame, s, g, {.mip = mip});
+                ASSERT_EQ(frame.result.code, ops::RasterResult::Code::Success) << frame.result.message;
+                ASSERT_TRUE(frame.result.has_work);
+                AdamState state;
+                auto adam = make_adam(g, state, 1, {});
+                for (auto& group : adam.groups)
+                    group.enabled = false;
+                auto& opacity = adam.groups[static_cast<size_t>(ops::AdamSlot::Opacity)];
+                opacity.gradient = Tensor::zeros_like(g.opacities);
+                Tensor none;
+                const auto grad = Tensor::ones(frame.image.shape(), Device::GPU);
+                fast_ops().backward(frame.saved, {grad, none, none, none}, none, none, none, none,
+                                    adam, DensificationType::None);
+                const double actual = download(opacity.gradient)[0];
+                const double derivative = 1.0 / (2.0 + 2.0 * std::cosh(double(logit)));
+                ASSERT_GT(actual, 0.0);
+                if (logit == 12.f)
+                    reference = actual / derivative;
+                else
+                    EXPECT_NEAR(actual / derivative / reference, 1.0, 2e-4);
+                EXPECT_EQ(download(g.opacities)[0], logit);
+            }
+        }
+    }
+
+    // Masks, regularizers and the screen-share hinge on top of the render gradient, under the unit step.
     TEST_P(PortableFastRaster, FusedAdamTermsMatchReference) {
         Scene s = make_scene(24, 1, 48, 40, 61u, -2.3f, -1.6f);
         const auto n = static_cast<size_t>(s.count);
@@ -1099,17 +1784,11 @@ namespace {
         const ReferenceGrads render = reference_grads(s, view, w, false);
 
         std::vector<uint8_t> frozen(n, 0), crop(n, 0);
-        std::vector<float> sparsity(n), z(n), u(n);
-        std::mt19937 rng(3u);
-        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
         for (size_t i = 0; i < n; ++i) {
             frozen[i] = i % 7 == 3;
             crop[i] = i % 5 == 1;
-            sparsity[i] = uniform(rng);
-            z[i] = uniform(rng);
-            u[i] = uniform(rng) - 0.5f;
         }
-        constexpr float scale_w = 0.3f, flatten_w = 0.2f, opacity_w = 0.4f, rho = 0.7f, grad_loss = 0.5f;
+        constexpr float scale_w = 0.3f, flatten_w = 0.2f, opacity_w = 0.4f;
         constexpr float limit = 0.01f, penalty = 0.5f;
         AdamState state;
         state.frozen = upload_mask(frozen);
@@ -1118,9 +1797,6 @@ namespace {
         state.cropbox_lr_scale = 0.5f;
         state.scale_loss = Tensor::zeros({1}, Device::GPU);
         state.opacity_loss = Tensor::zeros({1}, Device::GPU);
-        state.sparsity_sigmoid = upload(sparsity, {n});
-        state.sparsity_z = upload(z, {n});
-        state.sparsity_u = upload(u, {n});
         state.screen_share_limit = limit;
         state.screen_share_penalty = penalty;
 
@@ -1133,8 +1809,6 @@ namespace {
         adam.scale_reg_weight = scale_w;
         adam.flatten_reg_weight = flatten_w;
         adam.opacity_reg_weight = opacity_w;
-        adam.sparsity_rho = rho;
-        adam.sparsity_grad_loss = grad_loss;
         const Tensor grad_image = plane(w.image, 3, s.height, s.width);
         Tensor none;
         fast_ops().backward(frame.saved, {.image = grad_image, .alpha = none, .depth = none, .normal = none}, none,
@@ -1168,8 +1842,7 @@ namespace {
                 scale_loss += scale_w / (3.0 * n) * std::exp(sc[k]);
             }
             const double o = sigmoid(base.opacities[i]);
-            opacities[i] = row * (render.opacities[i] + opacity_w * o * (1.0 - o) / n +
-                                  rho * (sparsity[i] - z[i] + u[i]) * sparsity[i] * (1.0 - sparsity[i]) * grad_loss);
+            opacities[i] = row * (render.opacities[i] + opacity_w * o * (1.0 - o) / n);
             opacity_loss += opacity_w * o / n;
         }
         expect_grads(before.means, after.means, means, 1e-4, "means");
@@ -1184,10 +1857,10 @@ namespace {
 
     // Timing on a synthetic scene: ./lichtfeld_tests --tensor-backend=metal
     // --gtest_also_run_disabled_tests --gtest_filter='*PortableFastRaster.DISABLED_Benchmark*'
-    TEST_P(PortableFastRaster, DISABLED_Benchmark) {
+    void benchmark_fast_raster(const ops::ShStorage storage) {
         constexpr int count = 1'000'000;
         Scene s = make_scene(count, 3, 1000, 700, 77u, -4.5f, -3.0f);
-        Gpu g = upload_scene(s, ops::ShStorage::Q16);
+        Gpu g = upload_scene(s, storage);
         const LossWeights w = random_weights(s.width, s.height, 1u, false);
         const Tensor grad_image = plane(w.image, 3, s.height, s.width);
         AdamState state;
@@ -1212,9 +1885,19 @@ namespace {
                 backward_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
             }
         }
-        std::printf("Metal fast raster, %d splats, %dx%d: forward %.2f ms, backward %.2f ms\n", count, s.width,
+        std::printf("Metal fast raster (%s), %d splats, %dx%d: forward %.2f ms, backward %.2f ms\n",
+                    storage == ops::ShStorage::Q16 ? "Q16" : "Float32", count, s.width,
                     s.height, forward_ms / runs, backward_ms / runs);
     }
+
+    TEST_P(PortableFastRaster, DISABLED_Benchmark) {
+        benchmark_fast_raster(ops::ShStorage::Q16);
+    }
+
+    TEST_P(PortableFastRaster, DISABLED_BenchmarkFloat32) {
+        benchmark_fast_raster(ops::ShStorage::Float32);
+    }
+
     // A primitive with NaN/Inf geometry or opacity has no footprint on any backend.
     // Vulkan used to turn NaN tile bounds into tile 0 while Metal's clamp emptied
     // them, so a NaN model trained on (or failed) depending on the backend.
@@ -1248,5 +1931,53 @@ namespace {
 
     INSTANTIATE_TEST_SUITE_P(Backends, PortableFastRaster, testing::Values(GpuBackend::Metal, GpuBackend::Vulkan),
                              [](const auto& info) { return std::string(lfs::core::gpu_backend_name(info.param)); });
+
+#ifdef LFS_TENSOR_METAL
+    // A Metal dispatch runs its thread count modulo 2^32 and the trainer's kernels index threads in 32 bits, so a
+    // launch of 2^32 threads or more would leave work undone silently; the launcher refuses it before anything is
+    // dispatched.
+    TEST(MetalTrainingLaunch, RefusesGridsPastThe32BitThreadIndex) {
+        const struct {
+            uint64_t values = 0, indices = 0;
+            uint32_t count = 0, slots = 0;
+        } params;
+        namespace mk = lfs::training::metal;
+        EXPECT_THROW(mk::launch_items("sh_zero_rows", params, {}, size_t{1} << 32), std::runtime_error);
+        EXPECT_THROW(mk::launch_items("sh_zero_rows", params, {}, (size_t{1} << 32) + 1), std::runtime_error);
+        EXPECT_THROW(mk::launch("sh_zero_rows", params, {}, 1u << 24, 256u), std::runtime_error);
+        EXPECT_THROW(mk::launch_2d("sh_zero_rows", params, {}, 1u << 28, 1u, 16u, 16u), std::runtime_error);
+        EXPECT_THROW(mk::launch_2d("sh_zero_rows", params, {}, 1u << 16, 1u << 16, 16u, 16u), std::runtime_error);
+    }
+
+    // The SH byte fill writes every byte, and the row copy every row between pitched buffers.
+    TEST(MetalTrainingLaunch, ByteFillAndPitchedRowCopyWriteEveryByte) {
+        if (lfs::core::default_gpu_backend() != GpuBackend::Metal)
+            GTEST_SKIP() << "Metal ShOps";
+        namespace mk = lfs::training::metal;
+        constexpr size_t fill_bytes = 3 * 4096 + 17;
+        std::vector<uint8_t> zeros(fill_bytes, 0);
+        Tensor filled =
+            Tensor::from_blob(zeros.data(), {fill_bytes}, Device::CPU, DataType::UInt8).to(Device::GPU);
+        lfs::training::training_ops(GpuBackend::Metal).sh->fill_bytes(filled, fill_bytes, 0x5a);
+        const std::vector<uint8_t> got_fill = download_bytes(filled);
+        EXPECT_EQ(std::count(got_fill.begin(), got_fill.end(), uint8_t{0x5a}), static_cast<std::ptrdiff_t>(fill_bytes));
+
+        constexpr size_t width = 100, rows = 150, source_pitch = 131, destination_pitch = 117;
+        std::vector<uint8_t> source(rows * source_pitch), destination(rows * destination_pitch, 0xee);
+        for (size_t i = 0; i < source.size(); ++i)
+            source[i] = uint8_t(i % 251);
+        Tensor source_gpu = Tensor::from_blob(source.data(), {source.size()}, Device::CPU, DataType::UInt8).to(Device::GPU);
+        Tensor destination_gpu =
+            Tensor::from_blob(destination.data(), {destination.size()}, Device::CPU, DataType::UInt8).to(Device::GPU);
+        mk::copy_rows(mk::address(source_gpu), mk::address(destination_gpu), width, rows, source_pitch,
+                      destination_pitch, {&source_gpu, &destination_gpu});
+        const std::vector<uint8_t> got_copy = download_bytes(destination_gpu);
+        size_t wrong = 0;
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t c = 0; c < destination_pitch; ++c)
+                wrong += got_copy[r * destination_pitch + c] != (c < width ? source[r * source_pitch + c] : 0xee) ? 1 : 0;
+        EXPECT_EQ(wrong, 0u);
+    }
+#endif
 
 } // namespace

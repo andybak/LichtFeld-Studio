@@ -360,7 +360,11 @@ kernel void gsplat_camera_setup(constant GsplatSetupParams& p [[buffer(0)]]) {
             max_angle = (!converged || x <= 0.0f) ? FLT_MAX : x;
         }
         cam.max_angle = fmin(fmin(max_angle,kGsplatPi), fmax(max_radius / p.fx, max_radius / p.fy));
-        cam.backward_slope = cam.max_angle / fmax(res.x / 2.0f / p.fx, res.y / 2.0f / p.fy);
+        // Newton seeds on the line through the origin and the radius the lens reaches at
+        // max_angle, so it starts below the turning point for every radius up to it: a lens
+        // whose widest angle lies beyond half the image width keeps its rim.
+        const float t2 = cam.max_angle * cam.max_angle;
+        cam.backward_slope = cam.max_angle / (cam.max_angle * (1.0f + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4)))));
     }
     *p.camera = cam;
 }
@@ -378,6 +382,12 @@ static float4 gsplat_load4(device const float* p, const uint i) {
 
 static float gsplat_sigmoid(const float raw) {
     return 1.0f / (1.0f + exp(-raw));
+}
+
+static float gsplat_sigmoid_derivative_from_logit(const float raw) {
+    const float e = exp(-fabs(raw));
+    const float d = 1.0f + e;
+    return e / (d * d);
 }
 
 // Rotation of a unit (w, x, y, z) quaternion, column-major as glm.
@@ -487,9 +497,9 @@ static void gsplat_sh_basis(const float3 dir, const uint degree, thread float* b
 }
 
 // Float index of SH-rest value (coeff, channel) in swizzled float storage.
-static uint gsplat_sh_float_index(const uint g, const uint coeff, const uint channel, const uint layout_rest) {
+static ulong gsplat_sh_float_index(const uint g, const uint coeff, const uint channel, const uint layout_rest) {
     const uint offset = coeff * 3u + channel;
-    return sh_swizzled_index(g, offset / 4u, layout_rest) * 4u + offset % 4u;
+    return ulong(sh_swizzled_index(g, offset / 4u, layout_rest)) * 4u + offset % 4u;
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +818,7 @@ struct GsplatRasterParams {
     device const float* v_depth;
     device const float* v_normal;
     uint mode;
+    device float* pop_scores;
 };
 
 static float gsplat_background(constant GsplatRasterParams& p, const uint channel, const uint pixel) {
@@ -929,6 +940,7 @@ struct GsplatPixel {
     bool radial_depth;
     float v_depth, depth_buffer;
     float T, T_final, v_a, bg_accum, error, edge_weight;
+    bool pop;
     int bin_final;
     bool active;
 };
@@ -951,8 +963,33 @@ static GsplatPixel gsplat_pixel(constant GsplatRasterParams& p, const uint i, co
     px.T_final = 1.0f - p.alpha[pixel];
     px.T = px.T_final;
     px.bin_final = px.active ? p.last_ids[pixel] : 0;
-    px.v_c = float3(p.v_image[pixel], p.v_image[plane + pixel], p.v_image[2u * plane + pixel]);
-    px.v_a = p.v_alpha[pixel];
+    px.pop = p.pop_scores != nullptr;
+    if (px.pop && p.alpha[pixel] == 0.0f)
+        px.active = false;
+    if (px.pop && px.active) {
+        // Recover the forward float product directly: 1 - rendered alpha
+        // loses relative precision near the transmittance cutoff.
+        const uint tile = (i / kGsplatTile) * p.tiles_x + j / kGsplatTile;
+        float T = 1.0f;
+        for (int idx = p.tile_offsets[tile]; idx <= px.bin_final; ++idx) {
+            const uint g = p.gaussian_ids[idx];
+            const float3x3 M = gsplat_world_to_unit(gsplat_load4(p.quats, g), exp(gsplat_load3(p.scales, g)));
+            const float3 gro = M * (ray.origin - gsplat_load3(p.means, g));
+            const float3 grd = gsplat_safe_normalize(M * ray.dir);
+            const float3 gcrod = cross(grd, gro);
+            const float alpha = min(0.999f, gsplat_sigmoid(p.opacities[g]) * exp(-0.5f * dot(gcrod, gcrod)));
+            if (alpha < kGsplatAlphaMin)
+                continue;
+            const float next_T = T * (1.0f - alpha);
+            if (next_T <= 1e-4f)
+                break;
+            T = next_T;
+        }
+        px.T_final = T;
+        px.T = T;
+    }
+    px.v_c = px.pop ? float3(0.0f) : float3(p.v_image[pixel], p.v_image[plane + pixel], p.v_image[2u * plane + pixel]);
+    px.v_a = px.pop ? 0.0f : p.v_alpha[pixel];
     if(p.v_depth && (p.mode==2 || p.mode==4)) {
         px.v_depth/=max(p.alpha[pixel],1e-10f);
         if(p.alpha[pixel]>1e-10f) px.v_a-=px.v_depth*p.depth[pixel];
@@ -964,7 +1001,8 @@ static GsplatPixel gsplat_pixel(constant GsplatRasterParams& p, const uint i, co
     }
     px.error = p.error_map != nullptr ? p.error_map[pixel] : 0.0f;
     px.edge_weight = p.edge_map != nullptr ? p.edge_map[pixel] : 0.0f;
-    px.buffer = float3(0.0f);
+    px.buffer = px.pop ? float3(gsplat_background(p, 0u, pixel), gsplat_background(p, 1u, pixel),
+                                gsplat_background(p, 2u, pixel)) : float3(0.0f);
     return px;
 }
 
@@ -996,6 +1034,12 @@ static bool gsplat_contribute(thread GsplatPixel& px, const int isect, const flo
     const float ra = 1.0f / (1.0f - alpha);
     px.T *= ra;
     const float fac = alpha * px.T;
+    if (px.pop) {
+        const float3 delta = fac * (rgb - px.buffer);
+        grad.edge += dot(delta, delta);
+        px.buffer = alpha * rgb + (1.0f - alpha) * px.buffer;
+        return true;
+    }
     grad.rgb += fac * px.v_c;
     const float3 delta=xyzo.xyz-px.origin;
     const float depth=px.radial_depth?length(delta):dot(delta,px.depth_axis);
@@ -1072,6 +1116,12 @@ kernel void gsplat_rasterize_backward(constant GsplatRasterParams& p [[buffer(0)
             const bool hit1 = gsplat_contribute(px1, batch_end - t, xyzo, m0, m1, m2, quat, rgb, have_bg, grad);
             if (!simd_any(hit0 || hit1))
                 continue;
+            if (p.pop_scores != nullptr) {
+                const float score = simd_sum(grad.edge);
+                if (simd_is_first() && score != 0.0f)
+                    gsplat_atomic_add(p.pop_scores + as_type<uint>(s_rgb[t].w), score);
+                continue;
+            }
             const float values[kGsplatGradStride] = {
                 simd_sum(grad.mean.x),  simd_sum(grad.mean.y),  simd_sum(grad.mean.z),  simd_sum(grad.scale.x),
                 simd_sum(grad.scale.y), simd_sum(grad.scale.z), simd_sum(grad.quat.x),  simd_sum(grad.quat.y),
@@ -1082,7 +1132,7 @@ kernel void gsplat_rasterize_backward(constant GsplatRasterParams& p [[buffer(0)
             const float edge = edge_scoring ? simd_sum(grad.edge) : 0.0f;
             if (simd_is_first()) {
                 const uint g = as_type<uint>(s_rgb[t].w);
-                device float* out = p.grads + g * kGsplatGradStride;
+                device float* out = p.grads + ulong(g) * kGsplatGradStride;
                 for (uint k = 0; k < kGsplatGradStride; ++k)
                     gsplat_atomic_add(out + k, values[k]);
                 if (do_dens) {
@@ -1127,9 +1177,8 @@ struct GsplatAccumulateParams {
 kernel void gsplat_accumulate(constant GsplatAccumulateParams& p [[buffer(0)]], uint g [[thread_position_in_grid]]) {
     if (g >= p.count)
         return;
-    device const float* v = p.grads + g * kGsplatGradStride;
+    device const float* v = p.grads + ulong(g) * kGsplatGradStride;
     const float3 scale = exp(gsplat_load3(p.scales, g));
-    const float opacity = gsplat_sigmoid(p.opacities[g]);
     for (uint k = 0; k < 3u; ++k) {
         p.means_grad[g * 3u + k] += v[k];
         p.scaling_grad[g * 3u + k] += v[3u + k] * scale[k];
@@ -1138,7 +1187,7 @@ kernel void gsplat_accumulate(constant GsplatAccumulateParams& p [[buffer(0)]], 
     p.scaling_grad[g*3+axis]+=p.flatten_weight*scale[axis]/float(p.count);
     for (uint k = 0; k < 4u; ++k)
         p.rotation_grad[g * 4u + k] += v[6u + k];
-    p.opacity_grad[g] += v[10] * opacity * (1.0f - opacity);
+    p.opacity_grad[g] += v[10] * gsplat_sigmoid_derivative_from_logit(p.opacities[g]);
 
     float basis[16];
     gsplat_sh_basis(gsplat_load3(p.means, g) - p.camera->origin, p.degree, basis);

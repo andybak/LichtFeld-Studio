@@ -9,19 +9,23 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <vulkan/vulkan.h>
 
 namespace lfs::core {
     struct MeshData;
-}
+    struct CollisionVolume;
+} // namespace lfs::core
 
 namespace lfs::vis {
 
     class VulkanContext;
     class SharedViewportGpuAssets;
+    class SceneManager;
 
     // GPU-rendered mesh draw item. Full PBR (Cook-Torrance: GGX + Smith + Schlick) with
     // albedo / normal / metallic-roughness textures, vertex colors, Reinhard tonemap +
@@ -48,7 +52,8 @@ namespace lfs::vis {
         [[nodiscard]] bool init(VulkanContext& context,
                                 VkFormat color_format,
                                 VkFormat depth_stencil_format,
-                                std::shared_ptr<SharedViewportGpuAssets> shared_assets = {});
+                                std::shared_ptr<SharedViewportGpuAssets> shared_assets = {},
+                                std::function<void()> collision_wake = {});
 
         // Upload any new / changed mesh GPU buffers into the shared (or private)
         // asset cache. Idempotent — caches by (MeshData::id, generation). Per-view
@@ -58,9 +63,11 @@ namespace lfs::vis {
         // Record draw commands into an already-active dynamic-rendering pass.
         // Caller must have transitioned the color attachment to
         // VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL and bound a depth attachment.
+        // `scissor` clips inside viewport_rect; it defaults to all of it.
         void record(VkCommandBuffer command_buffer,
                     VkRect2D viewport_rect,
-                    const VulkanMeshPassParams& params);
+                    const VulkanMeshPassParams& params,
+                    std::optional<VkRect2D> scissor = std::nullopt);
 
         void discardImport(uint64_t mesh_id);
         void shutdown();

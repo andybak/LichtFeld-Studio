@@ -8,6 +8,7 @@
 # ============================================================================
 
 set(LFS_CORE_CUDA_SOURCES
+    collision_voxelization.cu
     memory_arena.cu
     exportable_storage.cpp
     lanczos_resize/lanczos_resize.cu
@@ -16,6 +17,7 @@ set(LFS_CORE_CUDA_SOURCES
     kernels/sh_layout.cu
     kernels/initial_scales.cu
     kernels/image_quantize.cu
+    kernels/mask_normalization.cu
     sh_value_quant_kernels.cu
 )
 
@@ -56,10 +58,22 @@ target_include_directories(lfs_cuda_diagnostics_compile_check
 )
 
 find_package(OpenMP REQUIRED COMPONENTS CXX)
+# On ELF systems a direct libcuda dependency prevents a complete build from
+# loading on a Vulkan-only computer. The core-owned driver_entry.hpp resolves
+# entry points through the CUDA runtime, independently of optional codecs.
+# Keep Windows' SDK linkage and delay loading unchanged.
+add_library(lfs_cuda_driver INTERFACE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Deliberately no libcuda dependency: LFS_CUDA_DRIVER calls use cudart's
+    # lazy entry-point lookup, as the existing diagnostics backend does.
+else()
+    target_link_libraries(lfs_cuda_driver INTERFACE CUDA::cuda_driver)
+endif()
+
 target_link_libraries(lfs_core_cuda
     PUBLIC
         CUDA::cudart
-        CUDA::cuda_driver
+        lfs_cuda_driver
         CUDA::curand
         lfs_diagnostics
         spdlog::spdlog

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "lens_views.hpp"
 #include "core/crash_handler.hpp"
+#include "core/distortion_model.hpp"
 #include "core/gpu_kernel_module.hpp"
 #include "core/tensor_backend.hpp"
 #include "lens_views_program.hpp"
@@ -51,6 +52,20 @@ namespace lfs::preprocessing {
     void lens_rays(const LensCamera& camera, core::Tensor& rays) {
         run("rays", camera, {}, {&rays}, size_t(camera.width) * camera.height);
     }
+    float lens_max_angle(const LensCamera& camera) {
+        const auto model = static_cast<core::CameraModelType>(camera.projection.model);
+        if (model != core::CameraModelType::FISHEYE && model != core::CameraModelType::THIN_PRISM_FISHEYE)
+            return 0.f;
+        return static_cast<float>(core::fisheye_radial_limit(camera.projection.radial));
+    }
+
+    void lens_rays_at(const LensCamera& camera, const core::Tensor& image_xy, core::Tensor& rays) {
+        LFS_ASSERT_MSG(image_xy.ndim() == 2 && image_xy.shape()[1] == 2 &&
+                           rays.numel() == image_xy.shape()[0] * 3,
+                       "Invalid selected lens ray grid");
+        run("raysAt", camera, {}, {&rays, &image_xy}, image_xy.shape()[0]);
+    }
+
     void sample_lens_face(const core::Tensor& lens_rgb, const LensCamera& camera, const LensFace& face, core::Tensor& face_rgb) {
         run("sampleFace", camera, face, {&lens_rgb, &face_rgb}, size_t(face.size) * face.size);
     }

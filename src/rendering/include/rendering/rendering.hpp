@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "rendering/program_set_handle.hpp"
 
 #include "core/tensor.hpp"
 #include "frame_contract.hpp"
@@ -16,6 +17,7 @@
 #include <glm/glm.hpp>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -78,6 +80,13 @@ namespace lfs::rendering {
         glm::mat4 transform{1.0f};
     };
 
+    // Extruded polygon: outline in local XY, local z within +-half_depth.
+    struct CropPolygon {
+        std::vector<glm::vec2> vertices;
+        float half_depth = 1.0f;
+        glm::mat4 transform{1.0f}; // world -> local
+    };
+
     struct GaussianSceneState {
         const std::vector<glm::mat4>* model_transforms = nullptr;
         std::shared_ptr<lfs::core::Tensor> transform_indices;
@@ -107,18 +116,74 @@ namespace lfs::rendering {
         bool drag_preview = false;
     };
 
+    struct GaussianScopedCropPolygonFilter {
+        CropPolygon bounds;
+        bool inverse = false;
+        bool desaturate = false;
+        int parent_node_index = -1;
+    };
+
     struct GaussianFilterState {
         std::optional<GaussianScopedBoxFilter> crop_region;
         std::optional<GaussianScopedEllipsoidFilter> ellipsoid_region;
         std::vector<GaussianScopedBoxFilter> crop_regions;
         std::vector<GaussianScopedEllipsoidFilter> ellipsoid_regions;
+        std::vector<GaussianScopedCropPolygonFilter> crop_polygon_regions;
         std::optional<BoundingBox> view_volume;
         std::optional<SelectionScreenWindow> screen_window;
         bool cull_outside_view_volume = false;
         bool dim_outside_view_volume = false;
     };
 
+    struct GaussianRevealState {
+        float progress = 0.0f;
+        float softness = 0.1f;
+        float center_x = 0.0f;
+        float center_z = 0.0f;
+        float radius = 1.0f;
+        int effect = 2;
+        float min_y = 0.0f;
+        float max_y = 0.0f;
+        bool operator==(const GaussianRevealState&) const = default;
+    };
+
+    // Inputs of a custom element effect draw. The renderer's published program
+    // set holds the code. An element runs the global binding, then its node's,
+    // then the reveal binding while a reveal is set.
+    struct GaussianCustomEffectState {
+        static constexpr std::uint32_t kNone = 0xffffffffu;
+        using Parameters = std::array<glm::vec4, 16>; // parameter slots of one binding
+        struct Binding {
+            Parameters values{};
+            std::uint32_t effect = 0; // the effect of the program set it runs
+            bool operator==(const Binding&) const = default;
+        };
+        struct Object {
+            std::uint32_t binding = kNone;
+            std::uint32_t id = 0; // dense object id the effect sees
+            bool operator==(const Object&) const = default;
+        };
+        float time = 0.0f;          // timeline seconds
+        glm::vec3 bounds_min{0.0f}; // original visible geometry
+        glm::vec3 bounds_max{0.0f};
+        std::vector<Binding> bindings;
+        std::shared_ptr<const std::vector<Binding>> shared_bindings;
+        [[nodiscard]] std::span<const Binding> bindingData() const { return shared_bindings ? std::span<const Binding>(*shared_bindings) : std::span<const Binding>(bindings); }
+        std::vector<Object> objects; // per scene node slot
+        std::uint32_t global_binding = kNone;
+        std::uint32_t reveal_binding = kNone;
+        float reveal_progress = 1.0f;
+        float reveal_softness = 0.0f;
+        bool operator==(const GaussianCustomEffectState&) const = default;
+    };
+
     struct GaussianMarkerOverlayState {
+        bool show_object_outline = false;
+        glm::vec3 outline_color{0.0f, 0.604f, 0.733f};
+        float outline_opacity = 1.0f;
+        float outline_width = 2.0f;
+        float outline_threshold = 0.5f;
+        bool outline_holes = true;
         bool show_rings = false;
         float ring_width = 0.002f;
         bool show_center_markers = false;
@@ -207,10 +272,15 @@ namespace lfs::rendering {
 
     struct ViewportRenderRequest {
         FrameView frame_view;
+        // Offline pixels use stable model-id depth ties and alpha blending.
+        // Live views leave this false, retaining the fast HiGS path.
+        bool deterministic_export = false;
         // Display color: tone IDs match none, linear, filmic, hejl, aces, aces2, neutral.
         float color_exposure = 1.0f;
         int color_tonemapping = 0;
         int splat_render_profile = 0; // 0: Studio, 1: standard portal
+        GaussianTransparencyMode transparency_mode = GaussianTransparencyMode::AlphaBlend;
+        int stochastic_max_frames = DEFAULT_STOCHASTIC_REFINEMENT_FRAMES;
 
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
@@ -221,12 +291,19 @@ namespace lfs::rendering {
         bool equirectangular = false;
         GaussianSceneState scene;
         GaussianFilterState filters;
+        std::optional<GaussianRevealState> reveal;
+        std::optional<GaussianCustomEffectState> custom_effect;
         GaussianOverlayState overlay;
         bool transparent_background = false;
         bool depth_view = false;
         // Export-only capture before RGBA8 presentation; interactive/default
         // renders retain their current allocation and readback behavior.
         bool capture_float_color = false;
+        // The caller reads this output back right after render() returns.
+        // Renderers that grow their reservation from measured demand must
+        // re-render until it fits instead of publishing the overflow fallback.
+        bool require_complete_output = false;
+        bool normal_view = false;
         // Occlusion consumers need per-pixel depth, not HiGS batch-leading depth.
         bool require_exact_depth = false;
         // Optional row-major bitset of 4x4 pixel regions (rounded up at edges).
@@ -259,6 +336,7 @@ namespace lfs::rendering {
     struct PointCloudFilterState {
         std::optional<BoundingBox> crop_box;
         std::optional<Ellipsoid> crop_ellipsoid;
+        std::optional<CropPolygon> crop_polygon;
         bool crop_inverse = false;
         bool crop_desaturate = false;
     };
@@ -373,7 +451,7 @@ namespace lfs::rendering {
         ViewportData viewport;
         float scale = 0.1f;
         glm::mat4 scene_transform{1.0f};
-        std::vector<glm::mat4> scene_transforms;
+        std::span<const glm::mat4> scene_transforms;
     };
 
     // Main rendering engine

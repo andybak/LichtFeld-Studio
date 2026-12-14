@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/logger.hpp"
+#include "core/tensor_backend.hpp"
+#include "cuda/sharpness_score.cuh"
 #include "media/media_backends.hpp"
 #include "nvcodec_image_loader.hpp"
 #include "video/color_convert.cuh"
@@ -31,6 +33,7 @@ namespace lfs::io {
             buffer = nullptr;
         }
         class CudaJpegEncoder final : public media::detail::GpuJpegEncoder {
+            SharpnessScorer scorer;
             std::unique_ptr<NvCodecImageLoader> nvcodec;
             std::unique_ptr<video::CudaFrameHandoff> handoff;
             std::uint8_t* gpu_batch_buffer = nullptr;
@@ -92,6 +95,7 @@ namespace lfs::io {
 
                 if (jpeg_batch_size > 0) {
                     NvCodecImageLoader::Options opts;
+                    opts.device_id = lfs::core::selected_cuda_device();
                     nvcodec = std::make_unique<NvCodecImageLoader>(opts);
                     const cudaError_t allocation_result = cudaMalloc(
                         &gpu_batch_buffer, jpeg_batch_size * frame_size);
@@ -146,15 +150,24 @@ namespace lfs::io {
             bool canConvertHardware() const noexcept override {
                 return gpu_rgb_buffer && (rotation == 0 || gpu_rotated_buffer);
             }
-            void convertHardware(const media::detail::CudaVideoFrame& frame, std::uint8_t* readback) override {
+            void convertHardware(const media::detail::CudaVideoFrame& frame) override {
                 handoff = std::make_unique<video::CudaFrameHandoff>(frame.decoder);
-                video::nv12ToRgbCuda(frame.planes[0], frame.planes[1], gpu_rgb_buffer,
-                                     src_width, src_height, frame.row_stride[0], frame.row_stride[1], nullptr);
-                requireCudaSuccess(cudaGetLastError(), "CUDA NV12-to-RGB conversion failed");
-                if (readback)
-                    requireCudaSuccess(cudaMemcpy(readback, gpu_rgb_buffer, frame_size,
-                                                  cudaMemcpyDeviceToHost),
-                                       "CUDA sharpness readback failed");
+                if (frame.legacy_bt601)
+                    video::nv12ToRgbCuda(frame.planes[0], frame.planes[1], gpu_rgb_buffer,
+                                         src_width, src_height, frame.row_stride[0], frame.row_stride[1], nullptr, frame.full_range);
+                else
+                    video::semiplanarToRgbCuda(frame.planes[0], frame.planes[1], gpu_rgb_buffer,
+                                               src_width, src_height, frame.row_stride[0], frame.row_stride[1],
+                                               frame.layout == media::detail::CudaVideoLayout::P010, frame.color);
+                requireCudaSuccess(cudaGetLastError(), "CUDA video-to-RGB conversion failed");
+            }
+            std::optional<double> scoreHardware(SharpnessAlgorithm algorithm) override {
+                return scorer.scoreDevice(gpu_rgb_buffer, out_width, out_height, algorithm);
+            }
+            void readHardware(std::uint8_t* readback) override {
+                requireCudaSuccess(cudaMemcpy(readback, gpu_rgb_buffer, frame_size,
+                                              cudaMemcpyDeviceToHost),
+                                   "CUDA sharpness readback failed");
             }
             void finishHardware() override {
                 if (handoff)

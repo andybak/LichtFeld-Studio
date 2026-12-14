@@ -9,6 +9,7 @@ import time
 import lichtfeld as lf
 
 from . import rml_widgets as w
+from .default_reset import LabelDefaultReset, values_match
 from . import property_view
 from .panels import panel_class
 from .property_view import parse_number as _parse_num
@@ -36,6 +37,20 @@ def tr_fallback(key, fallback):
     return result if result and result != key else fallback
 
 
+def _green_infill_mesh_available(params):
+    """Whether a mesh exists for the green infill of an evaluation."""
+    if params.noise_infill_mesh:
+        return True
+    return bool(params.eval_mask) and not params.eval_mask.startswith(
+        ("bbox:", "masks:", "depth:", "points", "splat:", "cropbox")
+    )
+
+
+def _green_infill_option_visible(params):
+    """An enabled option stays visible so it can be turned off once its mesh is gone."""
+    return params.enable_eval and (params.eval_green_infill or _green_infill_mesh_available(params))
+
+
 def _eval_mask_display(params):
     if not (params and params.has_params() and params.eval_mask):
         return tr("training.value.none")
@@ -46,6 +61,21 @@ def _eval_mask_display(params):
     if params.eval_mask.startswith("masks:"):
         return tr("training.value.mask_folder").format(os.path.basename(params.eval_mask[len("masks:"):].rstrip("/\\")))
     return os.path.basename(params.eval_mask)
+
+
+EVAL_PIXEL_SETS = ("mask", "unmasked", "inverted")
+
+
+def _eval_report_sets(params):
+    """The pixel sets eval_mask_report lists, headline first; the mask alone for an empty list."""
+    if not (params and params.has_params() and params.eval_mask_report):
+        return ["mask"]
+    return [entry.strip() for entry in params.eval_mask_report.split(",")]
+
+
+def _eval_report_value(headline, also_scored):
+    sets = [headline] + [s for s in EVAL_PIXEL_SETS if s != headline and s in also_scored]
+    return "" if sets == ["mask"] else ",".join(sets)
 
 
 class IterationRateTracker:
@@ -75,6 +105,13 @@ class IterationRateTracker:
 
 
 _rate_tracker = IterationRateTracker()
+
+
+def _compact_count(count):
+    for limit, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):
+        if count >= limit:
+            return f"{count / limit:.1f}{suffix}"
+    return str(count)
 
 
 def _is_mrnf_strategy(strategy):
@@ -155,6 +192,8 @@ def _localized_backend_conflict_message(
     )
 
 DATASET_BOOL_PROPS = ["use_cpu_cache", "use_16bit_color"]
+DATASET_SLIDER_PROPS = ["sharpen_amount", "sharpen_radius", "sharpen_threshold"]
+SHARPEN_KERNELS = ("usm", "laplacian4", "laplacian8")
 
 def _resolved_ppisp_activation_step(
     params,
@@ -174,12 +213,14 @@ def _display_ppisp_activation_step(params):
     return step if step >= 0 else _resolved_ppisp_activation_step(params)
 
 
-SLIDER_PROPS = ["lambda_dssim", "init_opacity", "prune_ratio"]
+SLIDER_PROPS = ["lambda_dssim", "init_opacity"]
 
 SCRUB_FIELD_DEFS = {
     "lambda_dssim": ScrubFieldSpec(0.0, 1.0, 0.01, "%.3f"),
     "init_opacity": ScrubFieldSpec(0.01, 1.0, 0.01, "%.3f"),
-    "prune_ratio": ScrubFieldSpec(0.0, 1.0, 0.01, "%.3f"),
+    "sharpen_amount": ScrubFieldSpec(0.0, 5.0, 0.05, "%.2f"),
+    "sharpen_radius": ScrubFieldSpec(0.3, 10.0, 0.1, "%.1f"),
+    "sharpen_threshold": ScrubFieldSpec(0.0, 1.0, 0.005, "%.3f"),
 }
 
 RENDER_SYNC = {
@@ -190,23 +231,14 @@ RENDER_SYNC = {
 
 SECTIONS = [
     "basic_params",
-    "camera",
-    "background",
-    "appearance",
-    "masking",
-    "dataset",
     "advanced_params",
-    "depth",
-    "normal",
-    "ppisp",
-    "bilateral",
-    "exposure",
-    "evaluation",
-    "optimization",
+    "dataset",
+    "appearance",
+    "refinement",
+    "learning_rates",
     "losses",
     "init",
-    "random_init",
-    "sparsity",
+    "evaluation",
     "save_steps",
     "advanced_registry",
 ]
@@ -214,11 +246,13 @@ SECTIONS = [
 INITIALLY_COLLAPSED = {
     "advanced_params",
     "advanced_registry",
-    "optimization",
-    "bilateral",
+    "dataset",
+    "appearance",
+    "refinement",
+    "learning_rates",
     "losses",
     "init",
-    "sparsity",
+    "evaluation",
     "save_steps",
 }
 
@@ -264,9 +298,13 @@ class TrainingPanel(Panel):
         self._last_save_steps = None
         self._color_edit_prop = None
         self._picker_click_handled = False
+        self._init_mesh_checked_path = ""
+        self._init_is_mesh = False
         self._collapsed = set(INITIALLY_COLLAPSED)
         self._last_iteration = -1
         self._last_num_gaussians = -1
+        self._densify_vram = None
+        self._densify_vram_key = None
         self._last_progress_frac = -1.0
         self._last_bg_color = None
         self._doc = None
@@ -294,10 +332,15 @@ class TrainingPanel(Panel):
         self._last_toolbar_fit_key = None
         self._last_saving_model = False
         self._reactive_binding = PanelStateBinding()
+        self._param_subscriptions = []
+        self._params_subscription_generation = 0
+        self._params_changed = set()
+        self._params_refresh_pending = False
         self._deferred_update_pending = False
         self._deferred_update_deadline = None
         self._deferred_update_generation = 0
         self._escape_revert = w.EscapeRevertController()
+        self._default_reset = LabelDefaultReset(self._reset_default, self._apply_reset)
         self._scrub_fields = ScrubFieldController(
             SCRUB_FIELD_DEFS,
             self._get_scrub_value,
@@ -306,7 +349,7 @@ class TrainingPanel(Panel):
 
     def capture_chrome(self):
         return {
-            "collapsed": sorted(self._collapsed),
+            "expanded": sorted(set(SECTIONS) - self._collapsed),
             "property_search": self._pv_search_query,
             "steps_scaling_lock": bool(self._auto_scale_steps_locked),
         }
@@ -319,9 +362,9 @@ class TrainingPanel(Panel):
             if self._handle:
                 self._handle.dirty_all()
             return
-        collapsed = payload.get("collapsed")
-        if isinstance(collapsed, (list, tuple)):
-            self._collapsed = {str(name) for name in collapsed}
+        expanded = payload.get("expanded")
+        if isinstance(expanded, (list, tuple)):
+            self._collapsed = set(INITIALLY_COLLAPSED) - {str(name) for name in expanded}
         search = payload.get("property_search")
         if isinstance(search, str):
             self._pv_search_query = search
@@ -347,7 +390,7 @@ class TrainingPanel(Panel):
         self._bind_select_props(model, p, d)
         self._bind_text_props(model, p)
         self._bind_bespoke_num_props(model, p, d)
-        self._bind_slider_props(model, p)
+        self._bind_slider_props(model, p, d)
         self._bind_color(model, p)
         self._bind_status(model, p)
         self._bind_display(model, p, d)
@@ -441,9 +484,20 @@ class TrainingPanel(Panel):
         model.bind_func("label_bg_color", lambda: tr("training_params.bg_color"))
         model.bind_func("label_bg_image", lambda: tr("training_params.bg_image"))
         model.bind_func("label_eval_mask", lambda: tr("training_params.eval_mask"))
+        model.bind_func("label_noise_infill_mesh", lambda: tr("training.init.noise_infill_mesh"))
         model.bind_func("label_use_cropbox", lambda: tr("training_params.eval_mask_use_cropbox"))
         model.bind_func("label_mask_folder", lambda: tr("training_params.eval_mask_folder"))
         model.bind_func("label_eval_mask_spec", lambda: tr("training_params.eval_mask_spec"))
+        model.bind_func("label_eval_mask_headline", lambda: tr("training_params.eval_mask_report"))
+        for pixel_set in EVAL_PIXEL_SETS:
+            model.bind_func(
+                f"label_eval_set_{pixel_set}",
+                lambda pixel_set=pixel_set: tr(f"training.options.eval_mask_set.{pixel_set}"),
+            )
+            model.bind_func(
+                f"label_eval_also_{pixel_set}",
+                lambda pixel_set=pixel_set: tr(f"training_params.eval_mask_report_{pixel_set}"),
+            )
         model.bind_func(
             "label_bg_browse", lambda: tr("training_params.bg_image_browse")
         )
@@ -462,6 +516,17 @@ class TrainingPanel(Panel):
         model.bind_func(
             "label_use_16bit_color", lambda: tr("training.dataset.use_16bit_color")
         )
+        model.bind_func("label_sharpen", lambda: tr("training.dataset.sharpen"))
+        for setting in ("amount", "radius", "threshold"):
+            model.bind_func(
+                f"label_sharpen_{setting}",
+                lambda setting=setting: tr(f"training.dataset.sharpen_{setting}"),
+            )
+        for kernel in SHARPEN_KERNELS:
+            model.bind_func(
+                f"label_sharpen_{kernel}",
+                lambda kernel=kernel: tr(f"training.options.sharpen_kernel.{kernel}"),
+            )
         model.bind_func(
             "label_dataset_output", lambda: tr("training.dataset.output")
         )
@@ -479,9 +544,6 @@ class TrainingPanel(Panel):
         )
         model.bind_func(
             "label_init_opacity", lambda: tr("training.init.init_opacity")
-        )
-        model.bind_func(
-            "label_prune_ratio", lambda: tr("training_params.prune_ratio")
         )
         model.bind_func(
             "label_no_save_steps", lambda: tr("training_panel.no_save_steps")
@@ -528,15 +590,14 @@ class TrainingPanel(Panel):
         "strategy": ("basic_params", "strategy mrnf igs+ mcmc", ("training_params.strategy",)),
         "backend": ("basic_params", "raster backend 3dgs 3dgut gut", ("training.backend",)),
         "sh_degree": ("basic_params", "sh_degree spherical harmonics", ("training_params.sh_degree",)),
-        "depth_loss_mode": ("depth", "depth_loss_mode ssi disparity", ("training.tooltip.depth_loss_mode",)),
-        "background_fields": ("background", "bg_color bg_image background color image", ("training.tooltip.bg_color", "training.tooltip.bg_image_path")),
-        "appearance": ("ppisp", "ppisp", ("training.section.appearance",)),
-        "appearance_fields": ("ppisp", "ppisp sidecar path controller activation step", ("training.tooltip.ppisp_sidecar_path", "training.tooltip.ppisp_activation_step")),
+        "depth_loss_mode": ("basic_params", "depth_loss_mode ssi disparity", ("training.tooltip.depth_loss_mode",)),
+        "background_fields": ("basic_params", "bg_color bg_image background color image", ("training.tooltip.bg_color", "training.tooltip.bg_image_path")),
+        "appearance": ("appearance", "ppisp", ("training.section.appearance",)),
+        "appearance_fields": ("appearance", "ppisp sidecar path controller activation step", ("training.tooltip.ppisp_sidecar_path", "training.tooltip.ppisp_activation_step")),
         "dataset_fields": ("dataset", "dataset path images output resize_factor max_width cpu_cache use_16bit_color", ("training.tooltip.dataset_path", "training.tooltip.dataset_images", "training.tooltip.resize_factor", "training.tooltip.max_width", "training.tooltip.cpu_cache", "training.tooltip.use_16bit_color", "training.tooltip.dataset_output")),
         "evaluation_fields": ("evaluation", "test_every evaluation", ("training.tooltip.test_every",)),
         "lambda_dssim": ("losses", "lambda_dssim ssim", ("training.tooltip.lambda_dssim",)),
         "init_opacity": ("init", "init_opacity", ("training.tooltip.init_opacity",)),
-        "prune_ratio": ("sparsity", "prune_ratio", ("training.tooltip.prune_ratio",)),
         "save_steps": ("save_steps", "save_steps eval_steps", ("training_panel.save_eval_steps",)),
     }
 
@@ -646,10 +707,20 @@ class TrainingPanel(Panel):
         for binding in self._pv_bindings:
             self._queue_pv_publish(binding)
 
+    def _init_file_is_mesh(self):
+        dataset = lf.dataset_params()
+        path = dataset.init_path if dataset and dataset.has_params() else ""
+        if path != self._init_mesh_checked_path:
+            self._init_mesh_checked_path = path
+            self._init_is_mesh = bool(path) and lf.io.is_mesh_file(path)
+        return self._init_is_mesh
+
     def _property_view_condition_visible(self, condition_id):
         if str(condition_id) == "has_dataset":
             dataset = lf.dataset_params()
             return bool(dataset and dataset.has_params())
+        if str(condition_id) == "dep_init_mesh":
+            return self._init_file_is_mesh()
 
         params = lf.optimization_params()
         if not params or not params.has_params():
@@ -676,6 +747,7 @@ class TrainingPanel(Panel):
             "dep_undistort": params.undistort,
             "dep_eval_mask": params.enable_eval and bool(params.eval_mask),
             "dep_eval_mask_splat": params.enable_eval and params.eval_mask.startswith("splat:"),
+            "dep_eval_green_infill": _green_infill_option_visible(params),
         }
         return bool(conditions.get(str(condition_id), True))
 
@@ -685,13 +757,16 @@ class TrainingPanel(Panel):
             session = _training_session_state()
             if session.get("restoring"):
                 return "restoring"
-            if session.get("error") and not session.get("hydrated") and not RuntimeState.has_trainer.value:
+            if (
+                session.get("error")
+                and not session.get("hydrated")
+                and (session.get("available") or not RuntimeState.has_trainer.value)
+            ):
                 return "error"
             if (
                 not RuntimeState.has_trainer.value
                 and session.get("available")
                 and not session.get("hydrated")
-                and not session.get("restoring")
                 and value in ("idle", "ready", "", None)
             ):
                 return "completed" if session.get("completed") else "paused"
@@ -895,6 +970,14 @@ class TrainingPanel(Panel):
             lambda: p() is not None and p().has_params() and bool(p().eval_mask),
         )
         model.bind_func(
+            "dep_noise_infill",
+            lambda: p() is not None and p().has_params() and bool(p().noise_infill_mesh),
+        )
+        model.bind_func(
+            "dep_eval_green_infill",
+            lambda: p() is not None and p().has_params() and _green_infill_option_visible(p()),
+        )
+        model.bind_func(
             "dep_eval_holdout",
             lambda: p() is not None
             and p().has_params()
@@ -910,6 +993,11 @@ class TrainingPanel(Panel):
             ),
         )
         model.bind_func("has_dataset", lambda: d() is not None and d().has_params())
+        model.bind_func(
+            "sharpen_uses_radius",
+            lambda: d() is not None and d().has_params() and d().sharpen_kernel == "usm",
+        )
+        model.bind_func("dep_init_mesh", self._init_file_is_mesh)
         model.bind_func(
             "show_dataset_no_data", lambda: d() is None or not d().has_params()
         )
@@ -942,12 +1030,7 @@ class TrainingPanel(Panel):
 
     def _bind_disabled(self, model, p):
         def _params_edit_locked():
-            if _trainer_run_is_finished():
-                return False
-            return not (
-                RuntimeState.trainer_state.value == "ready"
-                and RuntimeState.iteration.value == 0
-            )
+            return not self._can_edit_parameters()
 
         model.bind_func("struct_disabled", _params_edit_locked)
         model.bind_func("live_disabled", _params_edit_locked)
@@ -1027,6 +1110,11 @@ class TrainingPanel(Panel):
             lambda: str(d().resize_factor) if d() and d().has_params() else "-1",
             lambda v: self._set_resize_factor(v),
         )
+        model.bind(
+            "sharpen_kernel",
+            lambda: d().sharpen_kernel if d() and d().has_params() else "usm",
+            lambda v: self._set_sharpen_kernel(v),
+        )
 
     def _bind_text_props(self, model, p):
         model.bind(
@@ -1069,6 +1157,25 @@ class TrainingPanel(Panel):
             self._text_bufs["eval_mask_spec_str"] = str(v)
 
         model.bind("eval_mask_spec_str", eval_mask_spec_getter, eval_mask_spec_setter)
+        model.bind(
+            "eval_mask_headline_str",
+            lambda: _eval_report_sets(p())[0],
+            lambda v: self._set_eval_report(str(v), _eval_report_sets(p())[1:]),
+        )
+        for pixel_set in EVAL_PIXEL_SETS:
+            model.bind(
+                f"eval_also_{pixel_set}",
+                lambda pixel_set=pixel_set: pixel_set in _eval_report_sets(p())[1:],
+                lambda v, pixel_set=pixel_set: self._set_eval_also_scored(pixel_set, bool(v)),
+            )
+            model.bind_func(
+                f"show_eval_also_{pixel_set}",
+                lambda pixel_set=pixel_set: p() is not None
+                and p().has_params()
+                and p().enable_eval
+                and bool(p().eval_mask)
+                and _eval_report_sets(p())[0] != pixel_set,
+            )
 
         self._text_bufs["max_width_str"] = None
 
@@ -1165,7 +1272,7 @@ class TrainingPanel(Panel):
             return f"{d.max_width:,}" if d and d.has_params() else ""
 
         if key == "eval_mask_spec_str":
-            return p.eval_mask if p and p.has_params() else ""
+            return getattr(p, "eval_mask", "") if p and p.has_params() else ""
 
         if key == "test_every_str":
             return f"{d.test_every:,}" if d and d.has_params() else "8"
@@ -1228,27 +1335,34 @@ class TrainingPanel(Panel):
         else:
             self._mark_text_buf_dirty(key)
 
-    def _sync_text_bufs(self, *, publish=True):
-        p = lf.optimization_params()
-        d = lf.dataset_params()
-        if p and p.has_params():
-            self._text_bufs["ppisp_activation_step_str"] = (
-                f"{_display_ppisp_activation_step(p):,}"
+    def _sync_text_bufs(self, changed=None, *, publish=True):
+        preserve_active = changed is not None
+        strategy_changed = changed is not None and "optimization.strategy" in changed
+        manual_fields = {
+            "ppisp_activation_step_str": "optimization.ppisp_controller_activation_step",
+            "max_width_str": "dataset.max_width",
+            "test_every_str": "dataset.test_every",
+            "eval_mask_spec_str": "optimization.eval_mask",
+            "new_step_str": None,
+        }
+        for key, path in manual_fields.items():
+            affected = changed is None or path in changed or (
+                strategy_changed and path and path.startswith("optimization.")
             )
-        else:
-            self._text_bufs["ppisp_activation_step_str"] = ""
-        self._text_bufs["max_width_str"] = (
-            f"{d.max_width:,}" if d and d.has_params() else ""
-        )
-        self._text_bufs["test_every_str"] = (
-            f"{d.test_every:,}" if d and d.has_params() else "8"
-        )
-        self._text_bufs["new_step_str"] = f"{self._new_save_step:,}"
-        self._sync_bg_color_text_bufs(p)
+            if key == "ppisp_activation_step_str" and changed is not None:
+                affected |= bool(changed & {"optimization.iterations", "optimization.steps_scaler"})
+            if affected and not (preserve_active and self._escape_revert.is_editing(key)):
+                self._text_bufs[key] = self._canonical_text_buf_value(key)
+        if changed is None or strategy_changed or "optimization.bg_color" in changed:
+            self._sync_bg_color_text_bufs(preserve_active=preserve_active)
+        properties = None if changed is None or strategy_changed else {
+            path.removeprefix("optimization.") for path in changed
+            if path.startswith("optimization.")
+        }
         for binding in self._pv_bindings:
-            binding.sync_text_bufs(publish=publish)
+            binding.sync_text_bufs(publish=publish, properties=properties, preserve_active=preserve_active)
 
-    def _sync_bg_color_text_bufs(self, params=None):
+    def _sync_bg_color_text_bufs(self, params=None, *, preserve_active=False):
         if params is None:
             params = lf.optimization_params()
         color = (
@@ -1257,8 +1371,10 @@ class TrainingPanel(Panel):
             else (0.0, 0.0, 0.0)
         )
         for key, channel_index in BG_COLOR_CHANNELS:
-            self._text_bufs[key] = w.color_channel_text(color, channel_index)
-        self._text_bufs[BG_COLOR_HEX_KEY] = w.color_to_hex(color)
+            if not (preserve_active and self._escape_revert.is_editing(key)):
+                self._text_bufs[key] = w.color_channel_text(color, channel_index)
+        if not (preserve_active and self._escape_revert.is_editing(BG_COLOR_HEX_KEY)):
+            self._text_bufs[BG_COLOR_HEX_KEY] = w.color_to_hex(color)
 
     def _dirty_bg_color_bindings(self):
         if not self._handle:
@@ -1266,15 +1382,16 @@ class TrainingPanel(Panel):
         for key in BG_COLOR_TEXT_KEYS:
             self._handle.dirty(key)
 
-    def _bind_slider_props(self, model, p):
-        for prop in SLIDER_PROPS:
-            model.bind(
-                prop,
-                lambda pr=prop: (
-                    float(getattr(p(), pr, 0.0)) if p() and p().has_params() else 0.0
-                ),
-                lambda v, pr=prop: self._set_slider_prop(pr, v),
-            )
+    def _bind_slider_props(self, model, p, d):
+        for source, props in ((p, SLIDER_PROPS), (d, DATASET_SLIDER_PROPS)):
+            for prop in props:
+                model.bind(
+                    prop,
+                    lambda pr=prop, src=source: (
+                        float(getattr(src(), pr, 0.0)) if src() and src().has_params() else 0.0
+                    ),
+                    lambda v, pr=prop: self._set_slider_prop(pr, v),
+                )
 
     def _bind_color(self, model, p):
         def _bg():
@@ -1326,14 +1443,44 @@ class TrainingPanel(Panel):
     def _bind_status(self, model, p):
         def _status_iteration():
             it = RuntimeState.iteration.value
+            has_trainer = RuntimeState.has_trainer.value
+            session = _training_session_state() if not has_trainer or it <= 0 else {}
             if it <= 0:
-                it = int(_training_session_state().get("iteration") or 0)
+                it = int(session.get("iteration") or 0)
+            if (
+                not has_trainer
+                and session.get("available")
+                and not session.get("hydrated")
+            ):
+                # Restored counters are not iterations performed in this sampling window.
+                _rate_tracker.clear()
+                return f"{tr('status.iteration')} {it:,}"
             _rate_tracker.add_sample(it)
             rate = _rate_tracker.get_rate()
             return f"{tr('status.iteration')} {it:,} ({rate:.1f} {tr('training_panel.iters_per_sec')})"
 
         def _status_gaussians():
             return tr("progress.num_splats") % f"{RuntimeState.num_gaussians.value:,}"
+
+        # Used share and Gaussians left of the capacity the last refine measured.
+        def _densify_vram():
+            capacity = self._densify_vram["capacity"] if self._densify_vram else 0
+            left = max(0, capacity - RuntimeState.num_gaussians.value)
+            return (1.0 - left / capacity if capacity else 1.0), left
+
+        def _densify_vram_text():
+            if not self._densify_vram:
+                return ""
+            _, left = _densify_vram()
+            if left == 0:
+                return tr("training_panel.densify_vram_full") % f"{RuntimeState.num_gaussians.value:,}"
+            gib = left * self._densify_vram["bytes_per_gaussian"] / 2**30
+            return tr("training_panel.densify_vram_left") % (_compact_count(left), f"{gib:.2f}")
+
+        def _densify_vram_class():
+            used, _ = _densify_vram()
+            level = sum(used >= step for step in (0.5, 0.7, 0.85, 0.95))
+            return f"training-progress-wrap densify-vram--level-{level}"
 
         def _progress_text():
             session = _training_session_state()
@@ -1350,12 +1497,25 @@ class TrainingPanel(Panel):
             session_error = str(session.get("error") or "")
             if session_error and not session.get("hydrated") and not RuntimeState.has_trainer.value:
                 return f"{tr('training_panel.session_restore_failed')}: {session_error}"
-            return lf.trainer_error() or ""
+            message = lf.trainer_error() or ""
+            if not message:
+                return ""
+            key = lf.trainer_error_key()
+            if key == "messages.err_distorted_images":
+                return lf.ui.tr("messages.err_distorted_images")
+            if key == "messages.err_non_pinhole":
+                return lf.ui.tr("messages.err_non_pinhole")
+            return message
 
         model.bind_func("status_iteration", _status_iteration)
         model.bind_func("status_gaussians", _status_gaussians)
         model.bind_func("progress_text", _progress_text)
         model.bind_func("progress_value", lambda: self._progress_value)
+        model.bind_func("show_densify_vram", lambda: self._densify_vram is not None)
+        model.bind_func("densify_vram_label", lambda: tr("training_panel.densify_vram"))
+        model.bind_func("densify_vram_value", lambda: str(_densify_vram()[0]))
+        model.bind_func("densify_vram_text", _densify_vram_text)
+        model.bind_func("densify_vram_class", _densify_vram_class)
         model.bind_func("loss_label", lambda: self._loss_label)
         model.bind_func("loss_tick_max", lambda: self._loss_tick_max)
         model.bind_func("loss_tick_mid", lambda: self._loss_tick_mid)
@@ -1418,6 +1578,14 @@ class TrainingPanel(Panel):
             ),
         )
         model.bind_func("eval_mask_path_display", lambda: _eval_mask_display(p()))
+        model.bind_func(
+            "noise_infill_mesh_display",
+            lambda: (
+                os.path.basename(p().noise_infill_mesh)
+                if p() and p().has_params() and p().noise_infill_mesh
+                else tr("training.value.none")
+            ),
+        )
 
     def _bind_events(self, model):
         model.bind_event("toggle_section", self._on_toggle_section)
@@ -1517,6 +1685,7 @@ class TrainingPanel(Panel):
         self._loss_graph_el = doc.get_element_by_id("loss-graph-el")
         self._psnr_graph_el = doc.get_element_by_id("psnr-graph-el")
         self._scrub_fields.mount(doc)
+        self._default_reset.mount(doc)
         self._sync_section_states()
         self._subscribe_reactive_state()
         self._request_reactive_update()
@@ -1535,9 +1704,32 @@ class TrainingPanel(Panel):
             RuntimeState.eval_psnr,
             RuntimeState.num_gaussians,
             RuntimeState.scene_generation,
+            RuntimeState.stored_session_generation,
             RuntimeState.language_generation,
         )
         self._reactive_binding.set_handle(self._handle).watch(*native_signals)
+        generation = self._params_subscription_generation
+        for group in ("optimization", "dataset"):
+            for prop in lf.ui.property_group_info(group).get("properties", ()):
+                path = f"{group}.{prop['id']}"
+                self._param_subscriptions.append(lf.on_property_change(
+                    path, lambda old, new, key=path: self._on_params_changed(
+                        key, generation, old, new
+                    )
+                ))
+
+    def _on_params_changed(self, path, generation, _old, _new):
+        if generation != self._params_subscription_generation:
+            return
+        self._params_changed.add(path)
+        if not self._params_refresh_pending:
+            self._params_refresh_pending = True
+
+            def request():
+                if generation == self._params_subscription_generation:
+                    self._request_reactive_update()
+
+            lf.ui.schedule_on_ui_thread(request)
 
     def _sync_auto_scale_markers(self):
         d = lf.dataset_params()
@@ -1548,7 +1740,13 @@ class TrainingPanel(Panel):
             self._auto_scale_user_override = False
 
     def _unsubscribe_reactive_state(self):
+        self._params_subscription_generation += 1
+        self._params_changed.clear()
         self._reactive_binding.close()
+        for token in self._param_subscriptions:
+            lf.unsubscribe_property_change(token)
+        self._param_subscriptions.clear()
+        self._params_refresh_pending = False
 
     def _request_reactive_update(self):
         if self._handle:
@@ -1615,7 +1813,11 @@ class TrainingPanel(Panel):
             backend_changed = backend_controls != getattr(self, "_last_backend_controls", None)
             numeric_changed = False
             for binding in self._pv_bindings:
-                numeric_changed |= binding.sync_text_bufs(publish=False)
+                if isinstance(binding, property_view.SectionBinding):
+                    numeric_changed |= binding.sync_text_bufs(
+                        publish=False, preserve_active=True, only_changed=True)
+                else:
+                    numeric_changed |= binding.sync_text_bufs(publish=False)
             if backend_changed or numeric_changed:
                 self._last_backend_controls = backend_controls
                 # Native rollback does not go through Python property setters.
@@ -1699,7 +1901,13 @@ class TrainingPanel(Panel):
             return False
         self._sync_auto_scale_markers()
 
-        dirty = self._flush_pv_publish()
+        params_changed = self._params_refresh_pending
+        self._params_refresh_pending = False
+        if params_changed:
+            changed, self._params_changed = self._params_changed, set()
+            self._sync_text_bufs(changed)
+            self._handle.dirty_all()
+        dirty = self._flush_pv_publish() or params_changed
         dirty |= self._sync_saving_status()
         dirty |= self._sync_toolbar_fit()
         dirty |= self._refresh_native_backend_controls()
@@ -1759,7 +1967,8 @@ class TrainingPanel(Panel):
             ng = RuntimeState.num_gaussians.value
             if ng != self._last_num_gaussians:
                 self._last_num_gaussians = ng
-                self._handle.dirty("status_gaussians")
+                for name in ("status_gaussians", "densify_vram_value", "densify_vram_text", "densify_vram_class"):
+                    self._handle.dirty(name)
                 dirty = True
 
             project_saved_visible = (
@@ -1781,6 +1990,7 @@ class TrainingPanel(Panel):
 
         dirty |= self._update_step_repeat()
         dirty |= self._update_progress()
+        dirty |= self._update_densify_vram()
         dirty |= self._update_save_steps(doc)
         dirty |= self._update_color_swatch(doc)
         dirty |= self._update_loss_graph()
@@ -1799,6 +2009,21 @@ class TrainingPanel(Panel):
                 self._handle.dirty("progress_value")
             return True
         return False
+
+    def _update_densify_vram(self):
+        # The room changes only at refines, so it is read once per step.
+        key = (RuntimeState.trainer_state.value, RuntimeState.iteration.value)
+        if key == self._densify_vram_key:
+            return False
+        self._densify_vram_key = key
+        room = lf.trainer_densification_vram()
+        if room == self._densify_vram:
+            return False
+        self._densify_vram = room
+        if self._handle:
+            for name in ("show_densify_vram", "densify_vram_value", "densify_vram_text", "densify_vram_class"):
+                self._handle.dirty(name)
+        return True
 
     def _update_save_steps(self, doc):
         params = lf.optimization_params()
@@ -1835,7 +2060,7 @@ class TrainingPanel(Panel):
             return False
         self._last_bg_color = c
         self._sync_render_background_to_training(params)
-        self._sync_bg_color_text_bufs(params)
+        self._sync_bg_color_text_bufs(params, preserve_active=True)
         swatch = doc.get_element_by_id("swatch-bg_color")
         if swatch:
             r = w.color_channel_byte(c, 0)
@@ -1865,6 +2090,7 @@ class TrainingPanel(Panel):
         self._doc = None
         self._escape_revert.clear()
         self._scrub_fields.unmount()
+        self._default_reset.unmount()
 
     def _update_loss_graph(self):
         if not self._loss_graph_el:
@@ -2019,7 +2245,11 @@ class TrainingPanel(Panel):
             and not self._clamp_current_test_every_for_eval()
         ):
             return False
-        setattr(params, prop, val)
+        try:
+            setattr(params, prop, val)
+        except (ValueError, TypeError, RuntimeError) as e:
+            lf.logger.warning(str(e))
+            return False
         if prop == "enable_eval" and val:
             self._add_save_steps_to_eval_steps(params)
         if prop in RENDER_SYNC:
@@ -2096,6 +2326,24 @@ class TrainingPanel(Panel):
             self._handle.dirty_all()
         return True
 
+    def _set_eval_report(self, headline, also_scored):
+        params = lf.optimization_params()
+        if not params or not params.has_params() or headline not in EVAL_PIXEL_SETS:
+            return
+        value = _eval_report_value(headline, also_scored)
+        if value == params.eval_mask_report:
+            return
+        params.eval_mask_report = value
+        if self._handle:
+            self._handle.dirty_all()
+
+    def _set_eval_also_scored(self, pixel_set, scored):
+        sets = _eval_report_sets(lf.optimization_params())
+        also_scored = set(sets[1:]) - {pixel_set}
+        if scored:
+            also_scored.add(pixel_set)
+        self._set_eval_report(sets[0], also_scored)
+
     def _set_depth_loss_mode(self, val_str):
         params = lf.optimization_params()
         if not params or not params.has_params():
@@ -2129,6 +2377,69 @@ class TrainingPanel(Panel):
         except (ValueError, TypeError, RuntimeError):
             pass
 
+    def _set_sharpen_kernel(self, val_str):
+        d = lf.dataset_params()
+        value = str(val_str or "")
+        if not d or not d.has_params() or value not in SHARPEN_KERNELS or value == d.sharpen_kernel:
+            return
+        try:
+            d.sharpen_kernel = value
+        except (ValueError, RuntimeError):
+            return
+        if self._handle:
+            self._handle.dirty_all()
+
+    @staticmethod
+    def _can_edit_parameters():
+        # A finished run resets on Start, so its parameters stay editable; the
+        # backend selector follows _can_edit_configuration.
+        return _trainer_run_is_finished() or (
+            RuntimeState.trainer_state.value == "ready" and RuntimeState.iteration.value == 0)
+
+    def _reset_default(self, prop):
+        params = lf.optimization_params()
+        if params is None or not params.has_params():
+            return None
+        if prop != "keep_all_checkpoints" and not self._can_edit_parameters():
+            return None
+        # Preserve the coupled-step lock, even if an event is dispatched directly.
+        if self._auto_scale_steps_locked and any(
+                run.disabled_condition_id == "step_scaling_params_locked" and prop in run.prop_ids
+                for run in property_view.RUNS):
+            return None
+        if prop == "bg_color":
+            return params.builtin_default(prop)
+        if prop == "gut" and params.strategy == "igs+":
+            return None
+        info = params.prop_info(prop)
+        if info.get("readonly") or prop in ("strategy", "raster_backend", "steps_scaler"):
+            return None
+        return params.builtin_default(prop)
+
+    def _apply_reset(self, prop, value):
+        # Recheck runtime locks at commit time rather than trusting DOM state.
+        if self._reset_default(prop) is None:
+            return False
+        self._scrub_fields.prepare_reset(prop)
+        params = lf.optimization_params()
+        committed = (-1.0 if property_view.canonical_strategy_name(params.strategy) == "mrnf"
+                     and prop in ("grow_fraction", "shs_lr") else value)
+        accepted = (self._set_training_bg_color(value) if prop == "bg_color"
+                    else self._set_property_view_value(prop, committed))
+        if not accepted:
+            return False
+        binding = self._pv_binding_by_prop.get(prop)
+        if binding is not None:
+            binding.finish_edit(prop)
+        self._sync_text_bufs()
+        if self._handle:
+            self._handle.dirty_all()
+        params = lf.optimization_params()
+        if prop == "bg_color":
+            self._escape_revert.rebase([BG_COLOR_HEX_KEY] + [key for key, _ in BG_COLOR_CHANNELS])
+            return values_match(params.bg_color, value)
+        return values_match(params.get(prop), value)
+
     def _set_property_view_value(self, prop, value):
         params = lf.optimization_params()
         if not params or not params.has_params():
@@ -2160,6 +2471,9 @@ class TrainingPanel(Panel):
     def _set_iterations(self, params, val):
         if val <= 0:
             return False
+        if (RuntimeState.training_state.value == "paused"
+                and val <= RuntimeState.iteration.value):
+            return False
         if not self._auto_scale_steps_locked:
             params.iterations = val
             return True
@@ -2168,12 +2482,7 @@ class TrainingPanel(Panel):
         if current == val:
             return True
 
-        current_scaler = float(getattr(params, "steps_scaler", 1.0))
-        if current_scaler <= 0.0:
-            current_scaler = 1.0
-        next_scaler = current_scaler * (float(val) / float(current))
-        params.apply_step_scaling(next_scaler)
-        params.iterations = val
+        params.set_scaled_iterations(val)
         if self._handle:
             self._sync_text_bufs()
             self._handle.dirty_all()
@@ -2294,13 +2603,22 @@ class TrainingPanel(Panel):
             return False
         return True
 
+    @staticmethod
+    def _slider_params(prop):
+        return lf.dataset_params() if prop in DATASET_SLIDER_PROPS else lf.optimization_params()
+
     def _set_slider_prop(self, prop, val):
-        params = lf.optimization_params()
+        params = self._slider_params(prop)
         if not params or not params.has_params():
+            return
+        # Dataset settings are locked while training runs.
+        if prop in DATASET_SLIDER_PROPS and not params.can_edit():
             return
         try:
             value = float(val)
-            if value == getattr(params, prop):
+            current = getattr(params, prop)
+            # Range controls can echo a rounded float when a saved value is bound.
+            if value == current or abs(value - current) <= 1e-6:
                 return
             params.set(prop, value)
             if self._handle:
@@ -2309,7 +2627,7 @@ class TrainingPanel(Panel):
             pass
 
     def _get_scrub_value(self, prop):
-        params = lf.optimization_params()
+        params = self._slider_params(prop)
         if not params or not params.has_params():
             spec = SCRUB_FIELD_DEFS[prop]
             return spec.min_value
@@ -2444,11 +2762,11 @@ class TrainingPanel(Panel):
                     if other_binding is not None:
                         other_binding.set_value(other, False)
                 # The enable flag is authoritative; opening its settings is a UI effect.
+                # Depth, normal and sparsity settings show inline in the base block.
                 sections = {
-                    "use_depth_loss": "depth", "use_normal_loss": "normal",
-                    "use_bilateral_grid": "bilateral", "ppisp": "ppisp",
-                    "use_exposure_correction": "exposure", "enable_sparsity": "sparsity",
-                    "random": "random_init", "enable_eval": "evaluation",
+                    "use_bilateral_grid": "appearance", "ppisp": "appearance",
+                    "use_exposure_correction": "appearance",
+                    "random": "init", "enable_eval": "evaluation",
                 }
                 section = sections.get(prop)
                 params = lf.optimization_params()
@@ -2757,16 +3075,30 @@ class TrainingPanel(Panel):
                 params.eval_mask = "cropbox"
                 if self._handle:
                     self._handle.dirty_all()
+        elif action == "browse_noise_infill_mesh":
+            params = lf.optimization_params()
+            start_dir = ""
+            if params and params.has_params() and os.path.isabs(params.noise_infill_mesh):
+                start_dir = os.path.dirname(params.noise_infill_mesh)
+            selected = lf.ui.open_mesh_file_dialog(start_dir)
+            if selected and params and params.has_params():
+                params.noise_infill_mesh = selected
+                if self._handle:
+                    self._handle.dirty_all()
+        elif action == "clear_noise_infill_mesh":
+            params = lf.optimization_params()
+            if params and params.has_params():
+                params.noise_infill_mesh = ""
+                params.eval_green_infill = params.eval_green_infill and _green_infill_mesh_available(params)
+                if self._handle:
+                    self._handle.dirty_all()
         elif action == "clear_eval_mask":
             self._text_bufs["eval_mask_spec_str"] = None
             params = lf.optimization_params()
             if params and params.has_params():
                 params.eval_mask = ""
-                invert_binding = self._pv_binding_by_prop.get("eval_mask_invert")
-                if invert_binding is not None:
-                    invert_binding.set_value("eval_mask_invert", False)
-                else:
-                    params.eval_mask_invert = False
+                params.eval_mask_report = ""
+                params.eval_green_infill = params.eval_green_infill and _green_infill_mesh_available(params)
                 if self._handle:
                     self._handle.dirty_all()
         elif action == "clear_ppisp_sidecar":
@@ -2903,7 +3235,72 @@ class TrainingPanel(Panel):
         elif self._should_offer_pc_save():
             self._show_save_pc_dialog()
         else:
-            lf.start_training()
+            self._check_distortion_and_start()
+
+    def _scene_has_active_distorted_cameras(self):
+        scene = lf.get_scene()
+        if scene is None:
+            return False
+        return scene.has_active_distorted_cameras()
+
+    def _scene_can_undistort_active_cameras(self):
+        scene = lf.get_scene()
+        if scene is None:
+            return False
+        return scene.can_undistort_active_cameras()
+
+    def _check_distortion_and_start(self):
+        params = lf.optimization_params()
+        if (
+            params is not None
+            and params.has_params()
+            and not (params.undistort or params.gut)
+            and self._scene_has_active_distorted_cameras()
+        ):
+            can_undistort = self._scene_can_undistort_active_cameras()
+            can_gut = params.strategy != "igs+"
+            btn_undistort = tr("training.distorted_warning.btn_undistort")
+            btn_gut = tr("training.distorted_warning.btn_gut")
+            btn_cancel = tr("training.conflict.btn_cancel")
+
+            buttons = []
+            if can_undistort:
+                buttons.append(btn_undistort)
+            if can_gut:
+                buttons.append(btn_gut)
+            buttons.append(btn_cancel)
+
+            def _on_result(button, _u=btn_undistort, _g=btn_gut):
+                if button == _u:
+                    p = lf.optimization_params()
+                    if p and p.has_params():
+                        p.undistort = True
+                    if self._handle:
+                        self._handle.dirty_all()
+                    lf.start_training()
+                elif button == _g:
+                    p = lf.optimization_params()
+                    if p and p.has_params():
+                        p.gut = True
+                        self._sync_render_setting("gut", True)
+                    if self._handle:
+                        self._handle.dirty_all()
+                    if self._validation_error():
+                        # Shows the backend conflict dialog for the GUT choice.
+                        self._start_after_consent()
+                    else:
+                        lf.start_training()
+
+            lf.ui.confirm_dialog(
+                tr("training.distorted_warning.title"),
+                tr("training.distorted_warning.message"),
+                buttons,
+                _on_result,
+                style="warning",
+            )
+            return
+
+        lf.start_training()
 
     def _show_overwrite_dialog(self, conflict):
         btn_overwrite = tr("training.overwrite.btn_overwrite_start")
@@ -2959,9 +3356,9 @@ class TrainingPanel(Panel):
                     self._save_modified_pc()
                 except Exception as e:
                     lf.log.error(f"Failed to save point cloud: {e}")
-                lf.start_training()
+                self._check_distortion_and_start()
             elif button == _k:
-                lf.start_training()
+                self._check_distortion_and_start()
 
         message = (
             tr("training.save_pc.message_project")
@@ -3046,22 +3443,31 @@ class TrainingPanel(Panel):
         camera_count = scene.active_camera_count
         if camera_count == 0 or camera_count == self._auto_scaled_for_cameras:
             return False
-        self._auto_scaled_for_cameras = camera_count
         params.auto_scale_steps(camera_count)
+        self._auto_scaled_for_cameras = camera_count
         return True
 
     def _set_auto_scale_steps_locked(self, locked):
         locked = bool(locked)
         if self._auto_scale_steps_locked == locked:
             return
-        self._auto_scale_steps_locked = locked
-
+        camera_count = 0
         if locked:
-            self._auto_scaled_for_cameras = 0
-            self._auto_scale_user_override = False
             params = lf.optimization_params()
-            if params and params.has_params() and self._try_auto_scale_steps(params):
-                self._sync_text_bufs()
+            if params and params.has_params():
+                camera_count = self._active_camera_count() or 0
+                if camera_count:
+                    try:
+                        params.auto_scale_steps(camera_count)
+                    except ValueError as error:
+                        lf.ui.message_dialog(tr("status.error"), str(error), style="error")
+                        return
+            self._sync_auto_scale_markers()
+            self._auto_scaled_for_cameras = camera_count
+            self._auto_scale_user_override = False
 
+        self._auto_scale_steps_locked = locked
+        if camera_count:
+            self._sync_text_bufs()
         if self._handle:
             self._handle.dirty_all()

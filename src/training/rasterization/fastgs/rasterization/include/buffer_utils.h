@@ -256,13 +256,16 @@ namespace fast_lfs::rasterization {
     }
 
     // A FastGS frame has one persistent prefix and one phase-local slice.  The
-    // latter is allocated as one arena block and suballocated here so phase B
-    // can rewind over phase A after the forward kernels have finished.  The
-    // retained prefix is the sorted primitive list, which backward still reads.
+    // latter is allocated as one arena block and suballocated here so each phase
+    // rewinds over the previous one once its kernels have been enqueued: the
+    // forward sort scratch, then the loss scratch between forward and backward,
+    // then the backward helpers.  The retained prefix is the sorted primitive
+    // list and its contributor storage, which backward still reads.
     class FastGSPhaseArena {
     public:
         enum class Phase : unsigned char { Forward = 1,
-                                           Backward = 2 };
+                                           Loss = 2,
+                                           Backward = 3 };
 
         FastGSPhaseArena(std::function<char*(size_t)> backing, cudaStream_t stream)
             : backing_(std::move(backing)), stream_(stream), poison_(std::getenv("LFS_FASTGS_PHASE_POISON") != nullptr) {}
@@ -318,6 +321,11 @@ namespace fast_lfs::rasterization {
             const size_t aligned = align_allocation_size(size);
             LFS_ASSERT_MSG(aligned <= cursor_, "FastGS retained prefix exceeds the phase high-water");
             if (size > 0 && source != base_) {
+                const auto source_address = reinterpret_cast<std::uintptr_t>(source);
+                const auto destination_address = reinterpret_cast<std::uintptr_t>(base_);
+                LFS_ASSERT_MSG(source_address >= destination_address &&
+                                   source_address - destination_address >= size,
+                               "FastGS retained prefix overlaps its source");
                 LFS_CUDA_CHECK_MSG(
                     cudaMemcpyAsync(base_, source, size, cudaMemcpyDeviceToDevice, stream_),
                     "cudaMemcpyAsync(FastGS retained sorted indices)");
@@ -389,15 +397,15 @@ namespace fast_lfs::rasterization {
     };
 
     // The visibility mask and its block scan are forward-only.  The original
-    // order map and compact IDs remain persistent because backward consumes
-    // both.  Keeping the map avoids a rank/popcount walk in the full-N
-    // backward preprocess.
+    // order map remains persistent because backward consumes it.  Keeping the
+    // map avoids a rank/popcount walk in the full-N backward preprocess.  The
+    // compact IDs are sized to the visible count once the scan knows it.
     struct VisibilityBuffers {
         uint* visibility_mask;
         uint* block_counts;
         uint* block_offsets;
         uint* primitive_work_indices;
-        uint* visible_indices;
+        uint* visible_indices = nullptr;
         char* cub_workspace;
         size_t cub_workspace_size;
 
@@ -411,7 +419,6 @@ namespace fast_lfs::rasterization {
             obtain(blob, buffers.block_counts, n_blocks, 128);
             obtain(blob, buffers.block_offsets, n_blocks, 128);
             obtain(blob, buffers.primitive_work_indices, n_primitives, 128);
-            obtain(blob, buffers.visible_indices, n_primitives, 128);
             LFS_CUDA_CHECK_MSG(
                 cub::DeviceScan::InclusiveSum(
                     nullptr, buffers.cub_workspace_size,
@@ -433,6 +440,16 @@ namespace fast_lfs::rasterization {
     };
     static_assert(sizeof(PackedMeanBBox) == 16, "PackedMeanBBox must be 128-bit");
 
+    // Projected attributes consumed together by blend and scoring kernels.
+    // Each field is one aligned 128-bit load; optional depth and normals stay separate.
+    struct alignas(16) ProjectedRecord {
+        PackedMeanBBox geometry;
+        float4 conic_opacity;
+        float4 color;
+    };
+    static_assert(sizeof(ProjectedRecord) == 48);
+    static_assert(alignof(ProjectedRecord) == 16);
+
     struct PerPrimitiveBuffers {
         size_t cub_workspace_size;
         char* cub_workspace;
@@ -441,17 +458,13 @@ namespace fast_lfs::rasterization {
         std::uint64_t* n_touched_tiles;
         std::uint64_t* offset;
         ushort4* screen_bounds;
-        PackedMeanBBox* mean2d;
-        float4* conic_opacity;
-        float4* color; // float3 padded to float4 for 128-bit shared/global loads
+        ProjectedRecord* projected;
         FastGSForwardStatus* forward_status;
 
         static PerPrimitiveBuffers from_persistent_blob(char*& blob, int n_visible) {
             PerPrimitiveBuffers buffers{};
             obtain(blob, buffers.depths, n_visible, 128);
-            obtain(blob, buffers.mean2d, n_visible, 128);
-            obtain(blob, buffers.conic_opacity, n_visible, 128);
-            obtain(blob, buffers.color, n_visible, 128);
+            obtain(blob, buffers.projected, n_visible, 128);
             obtain(blob, buffers.forward_status, 1, 128);
             return buffers;
         }

@@ -7,11 +7,13 @@
 
 #include "checkpoint.hpp"
 #include "components/bilateral_grid.hpp"
+#include "components/camera_pose_refinement.hpp"
+#include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
-#include "components/sparsity_optimizer.hpp"
 #include "core/camera.hpp"
 #include "core/error.hpp"
+#include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_readback.hpp"
@@ -21,13 +23,13 @@
 #include "lfs/training/ops/geometry_types.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/ops/structure.hpp"
-#include "lfs/training/refine_scratch.hpp"
 #include "losses/mask_loss.hpp"
 #include "metrics/metrics.hpp"
 #include "optimizer/scheduler.hpp"
 #include "progress.hpp"
 #include "project_snapshot_chapters.hpp"
 #include "strategies/istrategy.hpp"
+#include "training_cropbox_mask.hpp"
 #include "training_snapshot_service.hpp"
 #include <array>
 #include <atomic>
@@ -47,6 +49,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace lfs::core {
     class Scene;
@@ -96,6 +99,13 @@ namespace lfs::training {
     struct TrainerRetryTestAccess;
     struct TrainerCropboxMaskTestAccess;
     struct PPISPFileMetadata;
+
+    // With --undistort: replaces each camera of `cameras` that is trained through pinhole views by its views.
+    // `legacy_uids`, if given, receives for every view whose id changed the id earlier versions gave it
+    // (largest scene uid + 1 + 6 * photograph uid + view), by which their checkpoints index per-camera state.
+    lfs::Status expand_camera_views(const lfs::core::Scene& scene,
+                                    std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                    std::unordered_map<int, int>* legacy_uids = nullptr);
 
     class Trainer {
     public:
@@ -182,6 +192,8 @@ namespace lfs::training {
 
         // Check if trainer is initialized
         bool isInitialized() const { return initialized_.load(); }
+        // The leading rows of the model that are its noise infill, cached for the row count the UI polls.
+        std::size_t noise_infill_row_count() const { return noise_infill_row_count_.load(std::memory_order_relaxed); }
 
         // Main training method with stop token support
         [[nodiscard]] lfs::Status train(std::stop_token stop_token = {});
@@ -234,6 +246,11 @@ namespace lfs::training {
 
         // Get current training state
         int get_current_iteration() const { return current_iteration_.load(); }
+        // A paused step has not run yet. Report the model's completed step,
+        // while retaining the executing iteration for hooks and schedules.
+        int get_progress_iteration() const {
+            return is_running() ? project_snapshot_iteration() : get_current_iteration();
+        }
         int get_total_iterations() const;
         std::filesystem::path get_output_path() const { return getParams().dataset.output_path; }
         float get_current_loss() const { return current_loss_.load(); }
@@ -283,7 +300,14 @@ namespace lfs::training {
         [[nodiscard]] lfs::Status
         setParams(
             const lfs::core::param::TrainingParameters& params);
-        void set_lpips_weights_path(std::optional<std::filesystem::path> path);
+
+        // The viewer publishes the training crop box from the thread that owns the scene, so the
+        // training thread never reads scene nodes while they are being edited. Without a
+        // publisher (headless) the trainer reads the scene itself at each step.
+        void setCropBoxSnapshot(std::optional<TrainingCropBoxGeometry> geometry);
+        // With crop_to_cropbox on, the training crop box that exports of the trained model are cropped to.
+        [[nodiscard]] std::optional<TrainingCropBoxGeometry> export_cropbox() const;
+        void set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer);
         void setSplatTensorAllocator(lfs::core::SplatTensorAllocator allocator) {
             splat_tensor_allocator_ = std::move(allocator);
         }
@@ -355,6 +379,7 @@ namespace lfs::training {
         }
 
         PPISPControllerPool* getPPISPControllerPool() const { return ppisp_controller_pool_.get(); }
+        const CalibrationCorrection* getCalibrationCorrection() const { return calibration_correction_.get(); }
         PPISP* getPPISP() const { return ppisp_.get(); }
         std::unique_ptr<PPISP> takePPISP() { return std::move(ppisp_); }
         std::unique_ptr<PPISPControllerPool> takePPISPControllerPool() { return std::move(ppisp_controller_pool_); }
@@ -447,7 +472,12 @@ namespace lfs::training {
         friend struct TrainerBilateralGridTestAccess;
         friend struct TrainerHoldoutAppearanceTestAccess;
         friend struct TrainerRetryTestAccess;
+        friend struct TrainerCameraErrorTestAccess;
         friend struct TrainerCropboxMaskTestAccess;
+        friend struct TrainerPausedProgressTestAccess;
+        friend struct TrainerCameraLossTestAccess;
+        friend struct TrainerDepthAnchorTestAccess;
+        friend struct TrainerViewIdTestAccess;
 
         // Helper for deferred event emission to prevent deadlocks
         struct DeferredEvents {
@@ -480,6 +510,10 @@ namespace lfs::training {
         };
         enum class RetryDecision : std::uint8_t { DoNotRetry,
                                                   RetryForwardOnce };
+        // What is left of a training step that ran out of memory.
+        enum class StepOomRecovery : std::uint8_t { Fail,
+                                                    RetryIteration,
+                                                    SkipRest };
 
         // epoch here is a trainer-lifetime persistent-commit counter
         // (mutation_epoch_), NOT a dataset/sampler epoch. The main training
@@ -489,6 +523,8 @@ namespace lfs::training {
             std::uint64_t epoch;
             StepPhase phase;
             bool persistent_commit;
+            // A refine that ran out of VRAM was cut back to the rows it started from.
+            bool refine_undone = false;
         };
 
         // Returns the background color to use at a given iteration
@@ -501,10 +537,13 @@ namespace lfs::training {
         lfs::core::Tensor get_edge_weight_map(int camera_uid, const lfs::core::Tensor& gt_image,
                                               const lfs::core::Tensor& photometric_mask);
         void clearEdgeWeightCache();
-        core::Tensor get_thin_structure_map(int camera_uid, const core::Tensor& image, float weight);
+        core::Tensor get_thin_structure_map(int camera_uid, const core::Tensor& image, float weight,
+                                            const core::Tensor& photometric_mask = {});
         void clear_thin_structure_cache();
         friend struct TrainerThinStructureTestAccess;
         friend struct TrainerGradientResidualTestAccess;
+        friend struct TrainerMaskSupervisionTestAccess;
+        friend struct TrainerBlurTolerantSsimTestAccess;
 
         // Release GPU state that is only needed while a train step is active.
         // The model, optimizer, and source background image remain resident so
@@ -523,7 +562,10 @@ namespace lfs::training {
 
         [[nodiscard]] static RetryDecision classify_forward_retry(
             const lfs::Error& forward_error, MutationStamp stamp, unsigned attempts) noexcept;
-        [[nodiscard]] lfs::Status recover_forward_oom(const lfs::Error& cause);
+        [[nodiscard]] static StepOomRecovery classify_step_oom(
+            const lfs::Error& step_error, MutationStamp failed) noexcept;
+        [[nodiscard]] lfs::Status recover_from_oom(const lfs::Error& cause);
+        void post_backward_or_undo(int iter, RenderOutput& render_output, bool& refine_undone);
 
         void setActiveImageLoader(std::shared_ptr<lfs::io::PipelinedImageLoader> loader);
         int get_regular_iterations() const;
@@ -531,6 +573,14 @@ namespace lfs::training {
         int get_sparsity_boundary_iteration() const;
         lfs::core::param::OptimizationParameters get_runtime_optimization_params() const;
         void sync_strategy_optimization_params();
+        [[nodiscard]] bool popspa_enabled() const;
+        [[nodiscard]] bool popspa_optimizing() const noexcept;
+        [[nodiscard]] lfs::Status advance_popspa_boundaries(int completed_iteration, std::stop_token stop_token);
+        void initialize_popspa_optimizer();
+        AdamOptimizer& active_gaussian_optimizer();
+        [[nodiscard]] lfs::core::param::OptimizationParameters popspa_step_parameters() const;
+        void preserve_active_popspa_parameters(lfs::core::param::TrainingParameters& update) const;
+        void consume_popspa_project_snapshot(int completed_iteration);
         std::expected<void, std::string> initialize_camera_loss_heatmap(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
         void update_camera_loss_heatmap(const lfs::core::Camera& camera,
@@ -553,6 +603,11 @@ namespace lfs::training {
             std::optional<RawGradientResidual> raw_residual;
         };
 
+        // MRNF trains with blur-tolerant SSIM (kernels::blur_tolerant_loss) at the blur sigma of the photo's size;
+        // sets blur_sigma_ for this step, 0 = plain SSIM, and logs each photo size's sigma once.
+        void select_blur_tolerant_ssim(const lfs::core::param::OptimizationParameters& params,
+                                       const lfs::core::Tensor& gt_image, bool in_popspa);
+
         // Compute photometric loss AND gradient manually (no autograd)
         // Returns GPU tensors for loss and gradients (avoid sync!)
         std::expected<PhotometricLossResult, std::string> compute_photometric_loss_with_gradient(
@@ -560,7 +615,7 @@ namespace lfs::training {
             const lfs::core::Tensor& gt_image,
             const lfs::core::param::OptimizationParameters& opt_params,
             const lfs::core::Tensor& raw_rendered,
-            int iteration = 0);
+            int iteration = 0, CalibrationCorrection* fit = nullptr);
 
         void add_gradient_residual(
             const core::Tensor& corrected, const core::Tensor& target,
@@ -575,6 +630,8 @@ namespace lfs::training {
             std::optional<RawGradientResidual> raw_residual;
             lfs::core::Tensor grad_alpha;
             lfs::core::Tensor normal_pixel_weight;
+            // Already included in loss; retain it when replacing only the image terms for ROI reporting.
+            lfs::core::Tensor mask_regularization_loss;
         };
 
         // Masked photometric loss with optional alpha gradient
@@ -587,7 +644,8 @@ namespace lfs::training {
             const lfs::core::param::OptimizationParameters& opt_params,
             const lfs::core::Tensor& raw_rendered,
             const lfs::core::Tensor& structure_map = {},
-            int iteration = 0);
+            int iteration = 0,
+            const lfs::core::Camera* structure_camera = nullptr, CalibrationCorrection* fit = nullptr);
 
         // Validate masks exist for all cameras when mask mode is enabled
         std::expected<void, std::string> validate_masks();
@@ -604,15 +662,26 @@ namespace lfs::training {
             AdamOptimizer& optimizer,
             const lfs::core::param::OptimizationParameters& opt_params);
 
-        // Sparsity optimization - returns GPU tensor (no CPU sync)
-        std::expected<std::pair<lfs::core::Tensor, SparsityLossContext>, std::string> compute_sparsity_loss_forward(
-            const int iter, const lfs::core::SplatData& splat_data);
-
-        std::expected<void, std::string> handle_sparsity_update(const int iter, lfs::core::SplatData& splat_data);
-        std::expected<void, std::string> apply_sparsity_pruning(const int iter, lfs::core::SplatData& splat_data);
-        void install_cropbox_step_damping(
+        // The crop box from the published snapshot or the scene.
+        [[nodiscard]] std::optional<TrainingCropBoxGeometry> current_cropbox() const;
+        // Crop box for this step, from the published snapshot or the scene.
+        void refresh_cropbox_snapshot();
+        // Adam steps of splats that this view does not see inside, in front of or behind the
+        // crop box are scaled by cropbox_lr_scale.
+        void install_cropbox_view_damping(
+            lfs::core::SplatData& model,
+            AdamOptimizer& optimizer,
+            const lfs::core::Camera& camera);
+        // Refine, sampling and keep scores of splats that no training camera sees inside, in
+        // front of or behind the crop box are scaled by cropbox_lr_scale, and new splats are
+        // split between the ROI and the rest by cropbox_growth_inside.
+        void install_cropbox_score_damping(
             lfs::core::SplatData& model,
             AdamOptimizer& optimizer);
+        // Removes the splats outside the training crop box (inside it when inverse).
+        void crop_to_training_cropbox();
+        // Whether the camera stands inside the crop box (host pose, no device read).
+        [[nodiscard]] bool cropbox_contains_camera(const lfs::core::Camera& camera) const;
         [[nodiscard]] bool morton_reorder_due(int iter) const;
         void maybe_morton_reorder(int iter);
         [[nodiscard]] bool normal_supervision_active(int iter) const {
@@ -622,6 +691,11 @@ namespace lfs::training {
         // Cleanup method for re-initialization
         void cleanup();
 
+        lfs::Result<int> camera_slot_count() const;
+        // After a checkpoint load: per-camera state that indexes views by the ids of earlier versions is renamed
+        // (PPISP) or restarted with a warning (bilateral grid).
+        void adopt_legacy_view_uids();
+        lfs::Status initialize_calibration_correction();
         std::expected<void, std::string> initialize_bilateral_grid();
         std::expected<void, std::string> initialize_ppisp();
         std::expected<void, std::string> initialize_ppisp_controller();
@@ -649,10 +723,16 @@ namespace lfs::training {
         }
         [[nodiscard]] PPISPControllerPool* controller_pool_for_save(int iteration) const;
         lfs::core::Tensor applyPPISPForEval(const lfs::core::Tensor& rgb, const lfs::core::Camera& cam) const;
+        // PPISP camera index of a view: its training frame's camera, else its own camera when PPISP knows it, else 0.
+        [[nodiscard]] int ppisp_camera_index(int camera_uid, int camera_id) const;
         void log_eval_appearance() const;
-        void evaluate_at(int iteration);
+        void evaluate_at(int iteration, std::stop_token stop_token = {});
+        // With --pose-opt each held-out camera is refitted to the model first (RefittedCameraPoses).
+        EvalMetrics evaluate_model(int iteration, lfs::io::PipelinedImageLoader* image_loader,
+                                   std::function<bool()> on_view_boundary);
+        bool service_evaluation_controls(int iteration, std::stop_token stop_token);
         [[nodiscard]] lfs::core::param::TrainingParameters params_for_project_snapshot() const;
-        [[nodiscard]] std::function<std::uint64_t(std::uint64_t)> release_image_cache_for_snapshot() const;
+        [[nodiscard]] std::function<void(std::uint64_t)> release_image_cache_for_snapshot() const;
         [[nodiscard]] TrainingProgress::Phase get_progress_phase(
             int iter,
             bool in_controller_phase = false) const;
@@ -677,6 +757,20 @@ namespace lfs::training {
         initialize_project_snapshot_service();
         void capture_project_snapshot_at_safe_point(int iteration);
         void consume_requested_project_snapshot(int iteration);
+        // Several --save-project-at-iter iterations with --save-project-path
+        // write one standalone project each; a single one keeps saving through
+        // the regular snapshot path.
+        [[nodiscard]] bool saves_standalone_projects() const {
+            return params_.save_project_at_iteration.size() > 1 && !params_.save_project_path.empty();
+        }
+        [[nodiscard]] std::filesystem::path standalone_project_path(int iteration) const;
+        // Starts writing <stem>_<iteration>.licht, holding only this iteration's
+        // checkpoint. Failures are kept in project_at_iteration_error_.
+        void save_standalone_project(int iteration);
+        // Requires project_snapshot_mutex_.
+        void record_project_at_iteration_failure_locked(
+            int iteration, const std::filesystem::path& path, std::string_view reason,
+            lfs::ErrorCode code = lfs::ErrorCode::Internal);
         [[nodiscard]] int project_snapshot_iteration() const;
         void attach_live_document_context(
             std::optional<ProjectSnapshotDocumentContext>&
@@ -705,6 +799,9 @@ namespace lfs::training {
         struct CameraLossHeatmapState {
             std::vector<int> camera_uids;
             std::unordered_map<int, std::size_t> uid_to_slot;
+            // Colours are per photograph: the views of one share its entry, any other camera has its own.
+            std::vector<std::size_t> slot_entry;
+            std::unordered_map<int, std::size_t> photograph_to_entry;
             lfs::core::Tensor latest_loss_gpu;
             lfs::core::Tensor ema_loss_gpu;
             lfs::core::Tensor ema_loss_stage_cpu;
@@ -767,12 +864,22 @@ namespace lfs::training {
         lfs::core::Tensor pipelined_mask_;
         lfs::core::Tensor pipelined_depth_;
         lfs::core::Tensor pipelined_normal_;
+        // Whether the pipelined depth and normals travelled at their own size, and the size their
+        // request named, which the loss fits them to.
+        int pipelined_prior_target_width_ = 0;
+        int pipelined_prior_target_height_ = 0;
+        bool pipelined_depth_own_size_ = false;
+        bool pipelined_normal_own_size_ = false;
 
         // Bilateral grid for appearance modeling (optional)
         std::unique_ptr<BilateralGrid> bilateral_grid_;
 
         // PPISP for physically-plausible ISP appearance modeling (optional)
         std::unique_ptr<PPISP> ppisp_;
+        // --pose-opt; null when off.
+        std::unique_ptr<CalibrationCorrection> calibration_correction_;
+        std::unique_ptr<CameraPoseRefinement> pose_refinement_;
+        std::vector<core::CameraViewGroup> held_out_pose_groups_;
         // Train-set EXIF EV mean used by seed_exposure (0.5 * (ev - mean)). Unset
         // when the seed was skipped or disabled; eval then uses exposure 0.
         std::optional<float> ppisp_exif_exposure_mean_;
@@ -784,7 +891,10 @@ namespace lfs::training {
         // Shared CNN and per-camera FC weights for memory efficiency
         std::unique_ptr<PPISPControllerPool> ppisp_controller_pool_;
 
-        std::unique_ptr<ISparsityOptimizer> sparsity_optimizer_;
+        POPSpaController popspa_controller_;
+        std::unique_ptr<AdamOptimizer> popspa_optimizer_;
+        bool popspa_dataset_validated_ = false;
+        std::atomic<int> popspa_completed_iteration_{-1};
 
         std::unique_ptr<TrainingSnapshotService>
             project_snapshot_service_;
@@ -794,6 +904,11 @@ namespace lfs::training {
             prepared_project_snapshot_;
         std::shared_ptr<ProjectSnapshotChapters>
             prestaged_project_chapters_;
+        // Independent of coalesced explicit requests; reserved before the
+        // target POPSpa step, or by a standalone save, and consumed only by
+        // its CLI capture.
+        std::shared_ptr<ProjectSnapshotChapters>
+            popspa_cli_project_chapters_;
         std::uint64_t
             prestaged_project_request_id_ = 0;
         std::filesystem::path prepared_project_path_;
@@ -853,6 +968,7 @@ namespace lfs::training {
             live_project_path_;
         // Used only to seed a fresh headless destination; never a GUI context.
         std::optional<std::filesystem::path> headless_project_source_path_;
+        std::shared_ptr<lfs::io::project::ProjectReader> retained_project_source_;
         TrainerProjectSavePolicy trainer_project_save_policy_{};
         std::function<std::optional<
             ProjectSnapshotDocumentContext>()>
@@ -876,6 +992,12 @@ namespace lfs::training {
         lfs::core::Tensor photo_grad_raw_;
         void bind_training_ops();
         void prepare_evaluation_workspaces();
+        // Bound between a FastGS forward and its backward: scratch the loss reads only before the
+        // backward, taken from the frame's phase slice. Empty otherwise.
+        gpu_ops::StepScratchAllocator loss_step_scratch_;
+        // This step's blur-tolerant SSIM sigma (select_blur_tolerant_ssim), 0 = plain SSIM.
+        float blur_sigma_ = 0.0f;
+        std::vector<std::pair<int, int>> blur_sigma_logged_sizes_; // width, height
 
         // Cached GPU scalar to avoid per-iteration allocation
         core::Tensor loss_accumulator_;
@@ -885,14 +1007,17 @@ namespace lfs::training {
         core::Tensor fused_erank_reg_loss_;
         core::Tensor fused_dc_reg_loss_;
         core::Tensor fused_sh_rest_reg_loss_;
+        core::Tensor color_variance_loss_;
         float train_frame_scale_ = 1.0f;
-        // cropbox damping mask cache (rebuild on cropbox/topology change only)
-        core::Tensor cropbox_damping_cached_mask_;
-        size_t cropbox_damping_cached_n_ = 0;
-        size_t cropbox_damping_geom_fp_ = 0;
-        float cropbox_damping_cached_scale_ = 1.0f;
-        bool cropbox_damping_cache_valid_ = false;
-        std::uint64_t cropbox_damping_rebuild_count_ = 0;
+        // Crop box (ROI) state: the snapshot for this step, the published one, and per-step masks.
+        std::optional<TrainingCropBoxGeometry> cropbox_;
+        mutable std::mutex cropbox_publish_mutex_;
+        std::optional<TrainingCropBoxGeometry> cropbox_published_;
+        std::atomic<bool> cropbox_published_mode_{false};
+        core::Tensor cropbox_view_reject_;
+        core::Tensor cropbox_score_reject_;
+        core::Tensor cropbox_roi_rows_;
+        core::Tensor cropbox_camera_centres_;
         core::Tensor depth_loss_scalar_;
         core::Tensor depth_loss_grad_;
         core::Tensor depth_loss_grad_alpha_;
@@ -904,6 +1029,18 @@ namespace lfs::training {
         core::Tensor normal_consistency_partials_;
         core::Tensor normal_prior_depth_scalar_;
         core::Tensor roi_weight_map_;
+        // The reported loss measures the image inside the crop box: its weight map (outside 0)
+        // and the forward-only L1/D-SSIM over it, on loss readback iterations.
+        core::Tensor roi_report_weight_map_;
+        lfs::gpu_ops::PhotoSaved roi_report_photo_{};
+        core::Tensor roi_report_region_sum_;
+        core::Tensor roi_report_unused_gradient_;
+        kernels::GradientResidualWorkspace roi_report_residual_;
+        losses::MaskPreprocessWorkspace roi_report_mask_;
+        core::Tensor roi_report_structure_weight_;
+        // A crop polygon region's outline on the device, re-uploaded when it changes.
+        core::Tensor cropbox_polygon_device_;
+        std::vector<glm::vec2> cropbox_polygon_uploaded_;
         // Dataset-level normal-prior convention, resolved once at startup
         bool normal_prior_flip_yz_ = false;
         bool normal_prior_world_space_ = false;
@@ -913,6 +1050,8 @@ namespace lfs::training {
         // for camera-space priors.
         std::array<float, 9> normal_prior_world_rotation_{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
         std::unordered_map<int, lfs::training::kernels::DepthAnchor> depth_anchors_;
+        // View uid -> the uid earlier versions gave that view, for views whose uid changed.
+        std::unordered_map<int, int> legacy_view_uids_;
         bool depth_anchor_fit_attempted_ = false;
         lfs::training::kernels::DepthPriorType resolved_depth_prior_ =
             lfs::training::kernels::DepthPriorType::Auto;
@@ -920,6 +1059,7 @@ namespace lfs::training {
         // Mask preprocess workspace: photometric weight / opacity penalty / alpha-consistent
         // (fused kernels; grow-only for allocation-free steady state when masks/ROI on).
         lfs::training::losses::MaskPreprocessWorkspace mask_preprocess_workspace_;
+        bool empty_ignore_mask_warned_ = false;
 
         // Pre-allocated error map buffer for densification (avoids per-iteration allocation)
         core::Tensor densification_error_map_;
@@ -949,9 +1089,32 @@ namespace lfs::training {
             size_t height;
             size_t width;
             uint64_t preprocessing_generation;
+            const void* mask_data;
+            kernels::MaskPhotoMode mask_mode;
+            float mask_threshold;
+            bool invert_masks;
             bool operator==(const ThinStructureMapKey&) const = default;
         };
         std::optional<ThinStructureMapKey> thin_structure_map_key_;
+        // What a camera's base photometric weight, and so its thin-structure denominator, is made from: its mask,
+        // the mask settings and, while the camera is outside the crop box, the crop box and its loss weight. Inside
+        // the box the crop box weight follows the rendered surface, so those steps are not cached.
+        struct StructureWeightInputs {
+            std::uint64_t mask_revision = 0;
+            std::uint64_t calibration_revision = 0;
+            bool undistorted = false;
+            bool masked = false;
+            lfs::core::param::MaskMode mask_mode{};
+            bool use_alpha_as_mask = false;
+            float mask_threshold = 0.0f;
+            bool invert_masks = false;
+            bool require_float = false;
+            std::optional<float> region_weight;
+            std::optional<TrainingCropBoxGeometry> cropbox;
+            bool operator==(const StructureWeightInputs&) const = default;
+        };
+        kernels::StructureDenominatorCache<StructureWeightInputs> structure_denominators_;
+        kernels::StructureDenominatorCache<StructureWeightInputs> report_structure_denominators_;
         kernels::RidgeWorkspace thin_structure_workspace_;
         kernels::GradientResidualWorkspace gradient_residual_workspace_;
         core::Tensor thin_structure_map_buffer_;
@@ -959,8 +1122,11 @@ namespace lfs::training {
 
         // Metrics evaluator - handles all evaluation logic
         std::unique_ptr<lfs::training::MetricsEvaluator> evaluator_;
-        std::optional<std::filesystem::path> lpips_weights_path_;
+        std::function<std::optional<core::nn::WeightFile>()> lpips_weights_preparer_;
         std::optional<lfs::Error> deferred_evaluation_error_;
+        // Failed standalone --save-project-at-iter saves; they fail the run at
+        // its end. Guarded by project_snapshot_mutex_: writers record their own.
+        std::optional<lfs::Error> project_at_iteration_error_;
 
         // Single mutex that protects the model during training
         mutable std::shared_mutex render_mutex_;
@@ -980,6 +1146,8 @@ namespace lfs::training {
         std::atomic<bool> stop_requested_{false};
         std::atomic<bool> is_paused_{false};
         std::atomic<bool> is_running_{false};
+        std::atomic<bool> evaluation_active_{false};
+        std::atomic<std::size_t> noise_infill_row_count_{0};
         std::atomic<bool> training_complete_{false};
         std::atomic<bool> saving_model_{false};
         std::atomic<bool> ready_to_start_{false};
@@ -993,6 +1161,8 @@ namespace lfs::training {
         // Monotonic, never rolls back. Incremented at the frozen persistent
         // commit boundaries and embedded in terminal MutationStamp context.
         std::uint64_t mutation_epoch_ = 0;
+        // Where the last failed train_step stopped.
+        MutationStamp failed_step_{};
 
         // Async callback system
         std::function<void()> callback_;
@@ -1045,9 +1215,15 @@ namespace lfs::training {
         // Async loss readback: periodic samples are polled on later iterations.
         // NaN/Inf detection lags by at most LOSS_RING * LOSS_SYNC_INTERVAL iterations.
         static constexpr size_t LOSS_RING = 4;
+        static constexpr int LOSS_SYNC_INTERVAL = 10;
+        [[nodiscard]] static bool is_loss_readback_iteration(const int iter) {
+            return iter % LOSS_SYNC_INTERVAL == 0 || iter == 1;
+        }
         struct LossReadbackSlot {
             lfs::core::TensorReadback readback;
-            std::array<float, 1> value{};
+            // [loss, pixel weight of the reported crop box region]; value_count is read back.
+            std::array<float, 2> value{};
+            size_t value_count = 1;
             int iter = 0;
             bool in_flight = false;
         };
@@ -1057,7 +1233,21 @@ namespace lfs::training {
         // Fault-injection seam used only by OOM recovery tests.
         std::function<void()> recovery_sync_for_testing_;
 
-        void submitLossReadback(const lfs::core::Tensor& total_loss, int iter);
+        // `region_weight` is the pixel weight behind a crop box loss; a sample whose view
+        // misses the box is not reported.
+        core::Tensor report_region_image_loss(const core::Tensor& corrected, const core::Tensor& raw,
+                                              const core::Tensor& target, const core::Tensor& mask,
+                                              const core::Tensor& region, const core::Tensor& structure_map,
+                                              const core::param::OptimizationParameters& params, int iteration,
+                                              const core::Tensor& mask_regularization_loss = {},
+                                              const core::Camera* structure_camera = nullptr);
+        // What camera's base photometric weight is made from, for the thin-structure denominator caches.
+        [[nodiscard]] StructureWeightInputs structure_weight_inputs(const core::Camera& camera, bool masked,
+                                                                    std::optional<float> region_weight,
+                                                                    bool require_float,
+                                                                    const core::param::OptimizationParameters& params) const;
+        void submitLossReadback(const lfs::core::Tensor& total_loss, int iter,
+                                const lfs::core::Tensor& region_weight = {});
         std::expected<void, std::string> harvestLossReadbacks(bool drain, bool in_controller_phase);
 
         // Rasterizers cull non-finite primitives, so a NaN model renders nothing and
@@ -1102,19 +1292,24 @@ namespace lfs::training {
         const std::filesystem::path& destination,
         const lfs::Error& cause);
 
-    // test hook for cropbox damping mask cache.
+    // Test hooks for the crop box damping masks.
     struct TrainerCropboxMaskTestAccess {
-        static void install(Trainer& t, core::SplatData& model, AdamOptimizer& optimizer) {
-            t.install_cropbox_step_damping(model, optimizer);
+        static void refresh(Trainer& t) { t.refresh_cropbox_snapshot(); }
+        static void install_view(Trainer& t, core::SplatData& model, AdamOptimizer& optimizer,
+                                 const core::Camera& camera) {
+            t.install_cropbox_view_damping(model, optimizer, camera);
+        }
+        static void install_score(Trainer& t, core::SplatData& model, AdamOptimizer& optimizer) {
+            t.install_cropbox_score_damping(model, optimizer);
         }
         static void set_cropbox_lr_scale(Trainer& t, float scale) {
             t.params_.optimization.cropbox_lr_scale = scale;
         }
-        [[nodiscard]] static std::uint64_t rebuild_count(const Trainer& t) noexcept {
-            return t.cropbox_damping_rebuild_count_;
+        [[nodiscard]] static bool contains_camera(const Trainer& t, const core::Camera& camera) {
+            return t.cropbox_contains_camera(camera);
         }
-        static void reset_rebuild_count(Trainer& t) noexcept {
-            t.cropbox_damping_rebuild_count_ = 0;
+        [[nodiscard]] static const std::optional<TrainingCropBoxGeometry>& snapshot(const Trainer& t) {
+            return t.cropbox_;
         }
     };
 } // namespace lfs::training

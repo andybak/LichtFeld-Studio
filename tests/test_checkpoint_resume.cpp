@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -11,13 +12,17 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <set>
 #include <sstream>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -32,11 +37,13 @@
 #include "core/event_bridge/control_boundary.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor_serialization.hpp"
 #include "core/uuid.hpp"
 #include "cuda_backend_test.hpp"
 #include "io/embedded_dataset.hpp"
@@ -49,11 +56,13 @@
 #include "lfs/training/sh_value_storage.hpp"
 #include "licht_test_support.hpp"
 #include "training/checkpoint.hpp"
-#include "training/components/sparsity_optimizer.hpp"
+#include "training/components/calibration_correction.hpp"
+#include "training/components/popspa_controller.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fastgs/rasterization/include/rasterization_api.h"
 #include "training/strategies/mcmc.hpp"
 #include "training/strategies/strategy_factory.hpp"
+#include "training/strategies/strategy_utils.hpp"
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
 
@@ -65,6 +74,10 @@ namespace lfs::training {
     };
 
     struct TrainerRetryTestAccess {
+        static lfs::core::param::OptimizationParameters runtime_optimization_params(const Trainer& trainer) {
+            return trainer.get_runtime_optimization_params();
+        }
+
         static bool should_retry(const lfs::Error& error, const unsigned attempts) {
             const Trainer::MutationStamp stamp{
                 .iteration = 1,
@@ -76,13 +89,22 @@ namespace lfs::training {
                    Trainer::RetryDecision::RetryForwardOnce;
         }
 
+        using Phase = Trainer::StepPhase;
+        using Recovery = Trainer::StepOomRecovery;
+
+        static Recovery step_oom(const lfs::Error& error, const Phase phase, const bool committed,
+                                 const bool refine_undone = false) {
+            return Trainer::classify_step_oom(
+                error, Trainer::MutationStamp{.iteration = 7, .epoch = 3, .phase = phase, .persistent_commit = committed, .refine_undone = refine_undone});
+        }
+
         static lfs::Status recover_with_sync_status(
             Trainer& trainer, const lfs::Error& cause, const cudaError_t sync_status) {
             trainer.recovery_sync_for_testing_ = [sync_status] {
                 if (sync_status != cudaSuccess)
                     throw std::runtime_error("injected device barrier failure");
             };
-            auto result = trainer.recover_forward_oom(cause);
+            auto result = trainer.recover_from_oom(cause);
             trainer.recovery_sync_for_testing_ = {};
             return result;
         }
@@ -96,6 +118,8 @@ TEST(PerfBenchCollectorTest, ConfigureHonorsZeroWarmup) {
 }
 
 namespace {
+
+    void add_checkpoint_test_camera(lfs::core::Scene& scene);
 
     lfs::Error make_retry_test_error(const lfs::ErrorCode code) {
         return lfs::make_error(lfs::ErrorInit{
@@ -125,7 +149,44 @@ namespace {
         EXPECT_FALSE(lfs::training::TrainerRetryTestAccess::should_retry(invalid, 1));
     }
 
+    TEST(TrainerRetrySemantics, StepOomRetriesBeforeCommitAndDropsOnlyWorkAfterIt) {
+        using Access = lfs::training::TrainerRetryTestAccess;
+        using Phase = Access::Phase;
+        using Recovery = Access::Recovery;
+        const auto exhausted = make_retry_test_error(lfs::ErrorCode::ResourceExhausted);
+        for (const auto phase : {Phase::Forward, Phase::Loss, Phase::Backward})
+            EXPECT_EQ(Access::step_oom(exhausted, phase, false), Recovery::RetryIteration);
+        // FastGS refines at the start of a step, so its forward can follow a commit.
+        for (const auto phase : {Phase::Forward, Phase::Backward, Phase::Publish, Phase::TerminalCleanup})
+            EXPECT_EQ(Access::step_oom(exhausted, phase, true), Recovery::SkipRest);
+        EXPECT_EQ(Access::step_oom(exhausted, Phase::OptimizerCommit, true), Recovery::Fail);
+        EXPECT_EQ(Access::step_oom(exhausted, Phase::RefinementCommit, true), Recovery::Fail);
+        EXPECT_EQ(Access::step_oom(exhausted, Phase::RefinementCommit, false), Recovery::Fail);
+        // A refine cut back to the rows it started from leaves the model whole.
+        EXPECT_EQ(Access::step_oom(exhausted, Phase::RefinementCommit, true, true), Recovery::SkipRest);
+        EXPECT_EQ(Access::step_oom(make_retry_test_error(lfs::ErrorCode::Internal), Phase::Backward, false),
+                  Recovery::Fail);
+        EXPECT_EQ(Access::step_oom(make_retry_test_error(lfs::ErrorCode::Internal), Phase::RefinementCommit, true, true),
+                  Recovery::Fail);
+    }
+
     class TrainerRetryCudaTest : public lfs::test::CudaBackendTest {};
+
+    TEST_F(TrainerRetryCudaTest, POPSpaKeepsRegularStrategyHorizon) {
+        lfs::core::Scene scene;
+        add_checkpoint_test_camera(scene);
+        lfs::training::Trainer trainer(scene);
+        auto params = trainer.getParams();
+        params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        params.optimization.iterations = 30000;
+        params.optimization.enable_sparsity = true;
+        params.optimization.popspa_sparsify_steps = 5000;
+        params.optimization.popspa_refine_steps = 5000;
+        ASSERT_TRUE(params.validate().empty()) << params.validate();
+        ASSERT_TRUE(trainer.setParams(params).has_value());
+        EXPECT_EQ(trainer.get_total_iterations(), 40000);
+        EXPECT_EQ(lfs::training::TrainerRetryTestAccess::runtime_optimization_params(trainer).iterations, 30000);
+    }
 
     TEST_F(TrainerRetryCudaTest, InvalidDimensionsAreNotResourceExhaustion) {
         const auto context = fast_lfs::rasterization::forward_raw(
@@ -195,13 +256,18 @@ namespace {
         auto& manager = lfs::core::GlobalArenaManager::instance();
         manager.reconfigure_for_testing(config);
 
+        // The 4 KiB inputs are never read: the first FastGS allocation, the
+        // visibility buffers, holds at least 4 bytes per primitive and must
+        // already exceed the 64 MiB arena.
+        constexpr int primitives = 40'000'000;
+        static_assert(std::size_t{primitives} * sizeof(std::uint32_t) > 2 * (64ULL << 20));
         const auto attempt = [storage] {
             auto* ptr = static_cast<float*>(storage);
             return fast_lfs::rasterization::forward_raw(
                 ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr,
                 ptr, ptr, ptr, nullptr,
                 /*bg_color_ptr=*/nullptr, /*bg_image_ptr=*/nullptr,
-                10'000'000, 1, 1, 1, 1,
+                primitives, 1, 1, 1, 1,
                 1.0f, 1.0f, 0.5f, 0.5f, 0.01f, 100.0f, false, nullptr);
         };
 
@@ -455,7 +521,7 @@ namespace {
         auto source_model = make_checkpoint_test_splat(3);
         lfs::training::MCMC source_strategy(*source_model);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 4, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 4, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
@@ -467,7 +533,7 @@ namespace {
         auto target_model = make_checkpoint_test_splat(1);
         lfs::training::MCMC target_strategy(*target_model);
         const auto loaded = lfs::training::load_checkpoint(
-            checkpoint, target_strategy, params, nullptr, nullptr, nullptr, nullptr);
+            checkpoint, target_strategy, params, nullptr, nullptr, nullptr);
         ASSERT_TRUE(loaded.has_value()) << loaded.error();
         EXPECT_EQ(*loaded, 4);
         EXPECT_EQ(target_strategy.get_model().size(), 3);
@@ -494,6 +560,17 @@ namespace {
         EXPECT_NE(
             result.error().find("Unsupported version: " + std::to_string(header.version)),
             std::string::npos);
+    }
+
+    TEST(CheckpointVersionTest, POPSpaRequiresVersionFourAndExcludesLegacySparsity) {
+        lfs::core::CheckpointHeader header;
+        header.version = 3;
+        header.flags = lfs::core::CheckpointFlags::HAS_POPSPA;
+        EXPECT_FALSE(lfs::core::validate_checkpoint_header(header, sizeof(header)).has_value());
+        header.version = 4;
+        EXPECT_TRUE(lfs::core::validate_checkpoint_header(header, sizeof(header)).has_value());
+        header.flags = header.flags | lfs::core::CheckpointFlags::HAS_SPARSITY;
+        EXPECT_FALSE(lfs::core::validate_checkpoint_header(header, sizeof(header)).has_value());
     }
 
     TEST(CheckpointVersionTest, UnknownFlagsAreRejectedForCurrentVersion) {
@@ -720,7 +797,7 @@ namespace {
 
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
                         temp_dir, 42, source_strategy, params,
-                        nullptr, nullptr, nullptr, nullptr)
+                        nullptr, nullptr, nullptr)
                         .has_value());
 
         auto target_model = make_checkpoint_test_splat(1, lfs::core::Device::GPU, sh_degree);
@@ -730,7 +807,7 @@ namespace {
         const auto load_result = lfs::training::load_checkpoint(
             lfs::test::checkpoint_fixture_path(temp_dir),
             target_strategy, load_params,
-            nullptr, nullptr, nullptr, nullptr);
+            nullptr, nullptr, nullptr);
         ASSERT_TRUE(load_result.has_value()) << load_result.error();
         EXPECT_EQ(*load_result, 42);
         EXPECT_EQ(static_cast<size_t>(target_strategy.get_model().size()), count);
@@ -791,7 +868,7 @@ namespace {
         auto source_model = make_checkpoint_test_splat(count);
         lfs::training::MCMC source_strategy(*source_model);
         auto save_result = lfs::test::write_checkpoint_fixture(
-            temp_dir, 7, source_strategy, params, nullptr, nullptr, nullptr, nullptr);
+            temp_dir, 7, source_strategy, params, nullptr, nullptr, nullptr);
         ASSERT_TRUE(save_result.has_value()) << save_result.error();
 
         struct AllocationCall {
@@ -816,7 +893,7 @@ namespace {
         auto load_params = params;
         const auto checkpoint_path = lfs::test::checkpoint_fixture_path(temp_dir);
         auto load_result = lfs::training::load_checkpoint(
-            checkpoint_path, target_strategy, load_params, nullptr, nullptr, nullptr, nullptr, allocator);
+            checkpoint_path, target_strategy, load_params, nullptr, nullptr, nullptr, allocator);
         ASSERT_TRUE(load_result.has_value()) << load_result.error();
 
         EXPECT_EQ(*load_result, 7);
@@ -827,6 +904,72 @@ namespace {
             EXPECT_GE(call.capacity, max_cap) << call.name;
         }
 
+        std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    // Catches a project resume that adopted the scene's model copy in plain CUDA memory: until the trainer moved it
+    // back, the viewer drew from tensors outside its storage and dropped frames. The copy carries quantized SH, whose
+    // codes and bounds must keep matching capacities when they move.
+    TEST(CheckpointAllocatorRegressionTest, LoadCheckpointMovesAPreloadedModelIntoTheAllocator) {
+        if (!lfs::core::gpu_backend_available(lfs::core::GpuBackend::CUDA))
+            GTEST_SKIP() << "CUDA device unavailable";
+        const lfs::test::DefaultGpuBackendForTesting cuda(lfs::core::GpuBackend::CUDA);
+        ASSERT_TRUE(cuda.switched());
+        namespace sh_value = lfs::training::sh_value;
+        sh_value::set_sh_value_quant_enabled_for_testing(true);
+        constexpr size_t count = 4;
+        constexpr size_t max_cap = 16;
+        constexpr int sh_degree = 1;
+
+        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_preloaded_allocator";
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        std::filesystem::create_directories(temp_dir / "checkpoints");
+
+        lfs::core::param::TrainingParameters params;
+        params.dataset.output_path = temp_dir;
+        params.optimization.strategy = "mcmc";
+        params.optimization.max_cap = max_cap;
+
+        auto source_model = make_checkpoint_test_splat(count, lfs::core::Device::CUDA, sh_degree);
+        ASSERT_TRUE(sh_value::apply_shN_value_quant(*source_model));
+        lfs::training::MCMC source_strategy(*source_model);
+        ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
+                        temp_dir, 7, source_strategy, params, nullptr, nullptr, nullptr)
+                        .has_value());
+
+        std::vector<std::string> allocated;
+        lfs::core::SplatTensorAllocator allocator =
+            [&allocated](lfs::core::TensorShape shape,
+                         const size_t capacity,
+                         const lfs::core::DataType dtype,
+                         const std::string_view name) -> lfs::core::Tensor {
+            allocated.emplace_back(name);
+            auto tensor = lfs::core::Tensor::zeros_direct(std::move(shape), capacity, lfs::core::Device::CUDA, dtype);
+            tensor.set_name(std::string{name});
+            return tensor;
+        };
+
+        auto preloaded = source_model->clone();
+        auto target_model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA, sh_degree);
+        lfs::training::MCMC target_strategy(*target_model);
+        auto load_params = params;
+        const auto checkpoint_path = lfs::test::checkpoint_fixture_path(temp_dir);
+        std::ifstream source(checkpoint_path, std::ios::binary);
+        const auto load_result = lfs::training::load_checkpoint(
+            source, std::filesystem::file_size(checkpoint_path), target_strategy, load_params, nullptr, nullptr,
+            nullptr, allocator, "preloaded", &preloaded);
+        ASSERT_TRUE(load_result.has_value()) << load_result.error();
+
+        const auto& model = target_strategy.get_model();
+        EXPECT_EQ(*load_result, 7);
+        EXPECT_EQ(static_cast<size_t>(model.size()), count);
+        EXPECT_GE(model.means_raw().capacity(), max_cap);
+        EXPECT_GE(allocated.size(), 5u);
+        EXPECT_TRUE(model.shN_value_quantized());
+        EXPECT_NO_THROW(target_strategy.get_model().set_active_sh_degree(sh_degree));
+
+        sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt);
         std::filesystem::remove_all(temp_dir, ec);
     }
 
@@ -846,7 +989,7 @@ namespace {
         auto source_model = make_checkpoint_test_splat(4);
         lfs::training::MCMC source_strategy(*source_model);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 7, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 7, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
@@ -862,7 +1005,7 @@ namespace {
         lfs::training::MCMC target_strategy(*target_model);
         auto loaded_params = params;
         const auto result = lfs::training::load_checkpoint(
-            checkpoint, target_strategy, loaded_params, nullptr, nullptr, nullptr, nullptr);
+            checkpoint, target_strategy, loaded_params, nullptr, nullptr, nullptr);
 
         ASSERT_FALSE(result.has_value());
         EXPECT_NE(result.error().find("unsupported dtype"), std::string::npos);
@@ -889,7 +1032,7 @@ namespace {
         lfs::training::MCMC source_strategy(*source_model);
         source_strategy.initialize(params.optimization);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 9, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 9, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
@@ -909,7 +1052,7 @@ namespace {
         auto loaded_params = params;
 
         const auto result = lfs::training::load_checkpoint(
-            checkpoint, target_strategy, loaded_params, nullptr, nullptr, nullptr, nullptr);
+            checkpoint, target_strategy, loaded_params, nullptr, nullptr, nullptr);
 
         ASSERT_FALSE(result.has_value());
         EXPECT_NE(result.error().find("invalid parameter id"), std::string::npos);
@@ -932,7 +1075,7 @@ namespace {
         auto source_model = make_checkpoint_test_splat(2);
         lfs::training::MCMC source_strategy(*source_model);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 3, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 3, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
@@ -1034,7 +1177,7 @@ namespace {
         source->get_optimizer().set_lr(0.0123f);
 
         auto save_result = lfs::test::write_checkpoint_fixture(
-            temp_dir, 11, *source, params, nullptr, nullptr, nullptr, nullptr);
+            temp_dir, 11, *source, params, nullptr, nullptr, nullptr);
         ASSERT_TRUE(save_result.has_value()) << save_result.error();
 
         auto target_model = make_checkpoint_test_splat(1, model_device);
@@ -1046,7 +1189,7 @@ namespace {
         auto loaded_params = params;
         const auto load_result = lfs::training::load_checkpoint(
             lfs::test::checkpoint_fixture_path(temp_dir),
-            *target, loaded_params, nullptr, nullptr, nullptr, nullptr);
+            *target, loaded_params, nullptr, nullptr, nullptr);
 
         ASSERT_TRUE(load_result.has_value()) << load_result.error();
         EXPECT_EQ(*load_result, 11);
@@ -1060,6 +1203,46 @@ namespace {
         std::filesystem::remove_all(temp_dir, ec);
     }
 
+    // Catches a resume with a lower row cap than the checkpoint holds failing to load the strategy state, which was saved for
+    // the larger cap; the trainer cuts the rows only after the load.
+    TEST_P(CheckpointStrategyStateRoundTripTest, LoadsUnderALowerRowCap) {
+        const auto& strategy_name = GetParam();
+        const auto temp_dir = std::filesystem::temp_directory_path() /
+                              std::format("lfs_checkpoint_lower_cap_{}", strategy_name);
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        std::filesystem::create_directories(temp_dir / "checkpoints");
+
+        lfs::core::param::TrainingParameters params;
+        params.dataset.output_path = temp_dir;
+        params.optimization.strategy = strategy_name;
+        params.optimization.iterations = 20;
+        params.optimization.sh_degree = 0;
+        params.optimization.max_cap = 16;
+
+        const auto model_device = strategy_name == "igs+"
+                                      ? lfs::core::Device::CUDA
+                                      : lfs::core::Device::CPU;
+        auto source_model = make_checkpoint_test_splat(8, model_device);
+        auto source = std::move(*lfs::training::StrategyFactory::instance().create(strategy_name, *source_model));
+        source->initialize(params.optimization);
+        ASSERT_TRUE(lfs::test::write_checkpoint_fixture(temp_dir, 11, *source, params, nullptr, nullptr, nullptr).has_value());
+
+        auto target_model = make_checkpoint_test_splat(1, model_device);
+        auto target = std::move(*lfs::training::StrategyFactory::instance().create(strategy_name, *target_model));
+        target->initialize(params.optimization);
+        auto loaded_params = params;
+        loaded_params.optimization.max_cap = 4;
+        loaded_params.overrides.optimization_json = R"({"max_cap": 4})";
+        const auto load_result = lfs::training::load_checkpoint(
+            lfs::test::checkpoint_fixture_path(temp_dir), *target, loaded_params, nullptr, nullptr, nullptr);
+
+        ASSERT_TRUE(load_result.has_value()) << load_result.error();
+        EXPECT_EQ(target->get_model().size(), 8);
+        EXPECT_EQ(loaded_params.optimization.max_cap, 4);
+        std::filesystem::remove_all(temp_dir, ec);
+    }
+
     INSTANTIATE_TEST_SUITE_P(
         CheckpointStrategies,
         CheckpointStrategyStateRoundTripTest,
@@ -1070,6 +1253,106 @@ namespace {
                 name.begin(), name.end(), [](const unsigned char c) { return !std::isalnum(c); }, '_');
             return name;
         });
+
+    // Catches a cut that removes frozen or deleted rows, or leaves more live rows than the cap.
+    TEST(RowsOverCapTest, CutsOnlyLiveTrainingRowsDownToTheCap) {
+        auto model = make_checkpoint_test_splat(10, lfs::core::Device::CUDA);
+        model->set_frozen_ranges({{0, 2}});
+        std::vector<bool> deleted(10, false);
+        deleted[9] = true;
+        model->deleted() = lfs::core::Tensor::from_vector(deleted, lfs::core::TensorShape({10}), lfs::core::Device::CUDA);
+        model->refresh_deleted_count();
+        EXPECT_FALSE(lfs::training::rows_over_cap(*model, 9)) << "nine live rows fit";
+        EXPECT_FALSE(lfs::training::rows_over_cap(*model, 0)) << "no cap";
+        const auto over = lfs::training::rows_over_cap(*model, 5);
+        ASSERT_TRUE(over);
+        const auto removed = over->cpu().to_vector_bool();
+        ASSERT_EQ(removed.size(), 10u);
+        EXPECT_FALSE(removed[0] || removed[1]) << "frozen rows stay";
+        EXPECT_FALSE(removed[9]) << "a deleted row is no live row to cut";
+        EXPECT_EQ(std::count(removed.begin(), removed.end(), true), 4);
+    }
+
+    TEST(SplatDataDeletedCountTest, DeserializePublishesDeletedCountAndPreservesPayload) {
+        for (const size_t deleted_count : {0u, 3u, 6u}) {
+            SCOPED_TRACE(deleted_count);
+            auto model = make_checkpoint_test_splat(6, lfs::core::Device::GPU);
+            std::vector<bool> mask(6, false);
+            std::fill_n(mask.begin(), deleted_count, true);
+            model->soft_delete(lfs::core::Tensor::from_vector(mask, {6}, lfs::core::Device::GPU));
+            model->refresh_deleted_count();
+            std::stringstream stream;
+            model->serialize(stream);
+
+            lfs::core::SplatData loaded;
+            loaded.deserialize(stream, {});
+
+            EXPECT_EQ(loaded.size(), model->size());
+            EXPECT_EQ(loaded.visible_count(), 6u - deleted_count);
+            EXPECT_EQ(loaded.deleted_count(), deleted_count);
+            EXPECT_EQ(loaded.means().cpu().to_vector(), model->means().cpu().to_vector());
+            EXPECT_EQ(loaded.opacity_raw().cpu().to_vector(), model->opacity_raw().cpu().to_vector());
+            if (deleted_count > 0) {
+                EXPECT_EQ(loaded.deleted().cpu().to_vector_bool(), mask);
+            } else {
+                EXPECT_FALSE(loaded.has_deleted_mask());
+            }
+        }
+    }
+
+    TEST(SplatDataDeletedCountTest, DeserializeReplacesStaleCountAndPreservesStateOnFailure) {
+        auto loaded = make_checkpoint_test_splat(6, lfs::core::Device::GPU);
+        loaded->soft_delete(lfs::core::Tensor::ones_bool({6}, lfs::core::Device::GPU));
+        loaded->refresh_deleted_count();
+        ASSERT_EQ(loaded->deleted_count(), 6u);
+
+        auto source = make_checkpoint_test_splat(4, lfs::core::Device::GPU);
+        std::stringstream stream;
+        source->serialize(stream);
+        const auto bytes = stream.str();
+        std::stringstream truncated(bytes.substr(0, bytes.size() - 1));
+        EXPECT_THROW(loaded->deserialize(truncated, {}), std::runtime_error);
+        EXPECT_EQ(loaded->deleted_count(), 6u);
+        EXPECT_EQ(loaded->visible_count(), 0u);
+        EXPECT_EQ(loaded->size(), 6u);
+
+        loaded->deserialize(stream, {});
+        EXPECT_EQ(loaded->deleted_count(), 0u);
+        EXPECT_EQ(loaded->visible_count(), 4u);
+        EXPECT_FALSE(loaded->has_deleted_mask());
+    }
+
+    TEST(SplatDataDeletedCountTest, AllocatorMigrationPreservesDeletedCount) {
+        const lfs::core::SplatTensorAllocator allocator =
+            [](const lfs::core::TensorShape shape, const size_t capacity,
+               const lfs::core::DataType dtype, std::string_view) {
+                return lfs::core::Tensor::zeros_direct(shape, capacity, lfs::core::Device::GPU, dtype);
+            };
+        for (const bool training : {false, true}) {
+            for (const size_t deleted_count : {0u, 3u}) {
+                SCOPED_TRACE(training);
+                SCOPED_TRACE(deleted_count);
+                auto model = make_checkpoint_test_splat(6, lfs::core::Device::GPU);
+                std::vector<bool> mask(6, false);
+                std::fill_n(mask.begin(), deleted_count, true);
+                model->soft_delete(lfs::core::Tensor::from_vector(mask, {6}, lfs::core::Device::GPU));
+                model->refresh_deleted_count();
+                const auto means = model->means().cpu().to_vector();
+                if (training) {
+                    lfs::core::param::TrainingParameters params;
+                    params.optimization.max_cap = 16;
+                    ASSERT_TRUE(lfs::training::migrateTrainingModelToAllocator(params, *model, allocator, true));
+                } else {
+                    ASSERT_TRUE(lfs::io::migrateSplatTensorsToAllocator(*model, allocator));
+                }
+                EXPECT_EQ(model->deleted_count(), deleted_count);
+                EXPECT_EQ(model->visible_count(), 6u - deleted_count);
+                EXPECT_EQ(model->size(), 6u);
+                EXPECT_EQ(model->deleted().cpu().to_vector_bool(), mask);
+                EXPECT_EQ(model->means().cpu().to_vector(), means);
+            }
+        }
+    }
 
     TEST(SplatDataFrozenRangesTest, FrozenRangesSurviveSerializeRoundTrip) {
         auto model = make_checkpoint_test_splat(6);
@@ -1268,7 +1551,7 @@ namespace {
         source_model->set_frozen_ranges({{1, 2}, {4, 1}});
         lfs::training::MCMC source_strategy(*source_model);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         auto target_model = make_checkpoint_test_splat(1);
@@ -1277,7 +1560,6 @@ namespace {
             lfs::test::checkpoint_fixture_path(temp_dir),
             target_strategy,
             params,
-            nullptr,
             nullptr,
             nullptr,
             nullptr);
@@ -1309,7 +1591,7 @@ namespace {
         lfs::training::MCMC source_strategy(*source_model);
         source_strategy.initialize(params.optimization);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         lfs::core::Scene scene;
@@ -1350,7 +1632,7 @@ namespace {
         lfs::training::MCMC source_strategy(*source_model);
         source_strategy.initialize(params.optimization);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         lfs::core::Scene scene;
@@ -1386,7 +1668,7 @@ namespace {
         lfs::training::MCMC source_strategy(*source_model);
 
         const auto saved = lfs::test::write_checkpoint_fixture(
-            temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr, nullptr);
+            temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr);
         ASSERT_FALSE(saved.has_value());
         EXPECT_NE(saved.error().find("add_splat_freeze count"), std::string::npos);
 
@@ -1419,7 +1701,7 @@ namespace {
         auto source_model = make_checkpoint_test_splat(2);
         lfs::training::MCMC source_strategy(*source_model);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
@@ -1436,7 +1718,7 @@ namespace {
         lfs::training::MCMC target_strategy(*target_model);
         auto resumed_params = make_params_json_test_params(temp_dir);
         const auto load_result = lfs::training::load_checkpoint(
-            checkpoint, target_strategy, resumed_params, nullptr, nullptr, nullptr, nullptr);
+            checkpoint, target_strategy, resumed_params, nullptr, nullptr, nullptr);
         ASSERT_TRUE(load_result.has_value()) << load_result.error();
         EXPECT_EQ(resumed_params.view_paths, params.view_paths);
         ASSERT_TRUE(resumed_params.import_cameras_path.has_value());
@@ -1460,7 +1742,7 @@ namespace {
         auto source_model = make_checkpoint_test_splat(2);
         lfs::training::MCMC source_strategy(*source_model);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
@@ -1494,7 +1776,7 @@ namespace {
         auto source_model = make_checkpoint_test_splat(2);
         lfs::training::MCMC source_strategy(*source_model);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
+                        temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr)
                         .has_value());
 
         auto loaded = lfs::core::load_checkpoint_params(
@@ -1526,7 +1808,7 @@ namespace {
         lfs::training::MCMC source_strategy(*source_model);
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
                         temp_dir, 5, source_strategy, params,
-                        nullptr, nullptr, nullptr, nullptr)
+                        nullptr, nullptr, nullptr)
                         .has_value());
 
         auto loaded = lfs::core::load_checkpoint_params(
@@ -1539,158 +1821,202 @@ namespace {
         std::filesystem::remove_all(temp_dir, ec);
     }
 
-    constexpr lfs::training::ADMMSparsityOptimizer::Config kAdmmTestConfig{
-        .sparsify_steps = 100,
-        .init_rho = 0.001f,
-        .prune_ratio = 0.25f,
-        .update_every = 50,
-        .start_iteration = 20};
+    // Opacity ADMM state as older builds wrote it: magic "LFAS", version 1 and
+    // the z, u and sigmoid(opacity) tensors, each float32 [N, 1].
+    std::string legacy_admm_payload(const size_t rows) {
+        std::ostringstream payload(std::ios::binary);
+        constexpr uint32_t magic = 0x4C464153;
+        constexpr uint32_t version = 1;
+        payload.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+        payload.write(reinterpret_cast<const char*>(&version), sizeof(version));
+        const auto state = lfs::core::Tensor::full({rows, size_t{1}}, 0.25f, lfs::core::Device::CPU);
+        payload << state << state << state;
+        return payload.str();
+    }
 
-    TEST(CheckpointSparsityRoundTripTest, AdmmStateRoundTripsThroughCheckpoint) {
-        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_sparsity_roundtrip";
+    // Rewrites a fixture checkpoint into the layout an ADMM-era build produced:
+    // ADMM parameter keys and, when rows > 0, HAS_SPARSITY with the ADMM block
+    // right before the parameter JSON.
+    // sparsity_method == nullptr emulates a build before POPSpa unless
+    // keep_popspa_settings marks the file as written by a current build.
+    void make_legacy_admm_checkpoint(const std::filesystem::path& path, const size_t rows,
+                                     const int iteration, const char* sparsity_method,
+                                     const bool keep_popspa_settings = false) {
+        std::ifstream input(path, std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        input.close();
+        lfs::core::CheckpointHeader header;
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        auto params = nlohmann::json::parse(bytes.substr(header.params_json_offset, header.params_json_size));
+        auto& optimization = params["optimization"];
+        optimization["enable_sparsity"] = true;
+        if (sparsity_method) {
+            optimization["sparsity_method"] = sparsity_method;
+        } else if (!keep_popspa_settings) {
+            for (auto it = optimization.begin(); it != optimization.end();)
+                it = it.key().starts_with("popspa_") ? optimization.erase(it) : std::next(it);
+        }
+        optimization["sparsify_steps"] = 15000;
+        optimization["init_rho"] = 0.0005f;
+        optimization["prune_ratio"] = 0.6f;
+        const auto params_text = params.dump();
+
+        std::string out = bytes.substr(0, header.params_json_offset);
+        if (rows > 0) {
+            out += legacy_admm_payload(rows);
+            header.flags = header.flags | lfs::core::CheckpointFlags::HAS_SPARSITY;
+        }
+        header.iteration = iteration;
+        header.params_json_offset = out.size();
+        header.params_json_size = params_text.size();
+        out += params_text;
+        std::memcpy(out.data(), &header, sizeof(header));
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output.write(out.data(), static_cast<std::streamsize>(out.size()));
+    }
+
+    TEST(CheckpointLegacySparsityTest, AdmmStateFromOlderBuildsIsConsumedAndDropped) {
+        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_legacy_admm";
         std::error_code ec;
         std::filesystem::remove_all(temp_dir, ec);
-        std::filesystem::create_directories(temp_dir / "checkpoints");
-
-        auto params = make_params_json_test_params(temp_dir);
-        params.optimization.enable_sparsity = true;
-        params.optimization.sparsify_steps = kAdmmTestConfig.sparsify_steps;
-        params.optimization.init_rho = kAdmmTestConfig.init_rho;
-        params.optimization.prune_ratio = kAdmmTestConfig.prune_ratio;
+        const auto params = make_params_json_test_params(temp_dir);
         auto source_model = make_checkpoint_test_splat(4);
         lfs::training::MCMC source_strategy(*source_model);
-
-        lfs::training::ADMMSparsityOptimizer source_admm(kAdmmTestConfig);
-        const auto opacities = lfs::core::Tensor::from_vector(
-            std::vector<float>{-1.0f, 0.5f, 2.0f, -0.25f},
-            {size_t{4}, size_t{1}}, lfs::core::Device::GPU);
-        ASSERT_TRUE(source_admm.initialize(opacities).has_value());
-        ASSERT_TRUE(source_admm.update_state(opacities).has_value());
-
         ASSERT_TRUE(lfs::test::write_checkpoint_fixture(temp_dir, 7, source_strategy, params,
-                                                        nullptr, nullptr, nullptr, &source_admm)
+                                                        nullptr, nullptr, nullptr)
                         .has_value());
-        const auto header = lfs::core::load_checkpoint_header(
-            lfs::test::checkpoint_fixture_path(temp_dir));
-        ASSERT_TRUE(header.has_value()) << header.error();
-        EXPECT_EQ(header->version, lfs::core::CHECKPOINT_VERSION);
-        EXPECT_TRUE(lfs::core::has_flag(header->flags, lfs::core::CheckpointFlags::HAS_SPARSITY));
+        const auto path = lfs::test::checkpoint_fixture_path(temp_dir);
+        make_legacy_admm_checkpoint(path, 4, 7, nullptr);
 
         auto target_model = make_checkpoint_test_splat(1);
         lfs::training::MCMC target_strategy(*target_model);
-        lfs::training::ADMMSparsityOptimizer target_admm({
-            .sparsify_steps = 1,
-            .init_rho = 0.5f,
-            .prune_ratio = 0.9f,
-            .update_every = 1,
-            .start_iteration = 0,
-        });
         auto loaded_params = params;
-        const auto load_result = lfs::training::load_checkpoint(
-            lfs::test::checkpoint_fixture_path(temp_dir), target_strategy, loaded_params,
-            nullptr, nullptr, nullptr, &target_admm);
-        ASSERT_TRUE(load_result.has_value()) << load_result.error();
-
-        ASSERT_TRUE(target_admm.is_initialized());
-        EXPECT_EQ(target_admm.state_size(), 4u);
-        EXPECT_EQ(target_admm.config().sparsify_steps, kAdmmTestConfig.sparsify_steps);
-        EXPECT_FLOAT_EQ(target_admm.config().init_rho, kAdmmTestConfig.init_rho);
-        EXPECT_FLOAT_EQ(target_admm.config().prune_ratio, kAdmmTestConfig.prune_ratio);
-        EXPECT_EQ(target_admm.config().update_every, kAdmmTestConfig.update_every);
-        EXPECT_EQ(target_admm.config().start_iteration, kAdmmTestConfig.start_iteration);
-        std::ostringstream source_bytes, target_bytes;
-        source_admm.serialize(source_bytes);
-        target_admm.serialize(target_bytes);
-        EXPECT_EQ(source_bytes.str(), target_bytes.str());
-
-        std::filesystem::remove_all(temp_dir, ec);
-    }
-
-    TEST(CheckpointSparsityRoundTripTest, CheckpointWithoutSparsityClearsInitializedOptimizer) {
-        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_sparsity_absent";
-        std::error_code ec;
-        std::filesystem::remove_all(temp_dir, ec);
-        std::filesystem::create_directories(temp_dir / "checkpoints");
-
-        const auto params = make_params_json_test_params(temp_dir);
-        auto source_model = make_checkpoint_test_splat(4);
-        lfs::training::MCMC source_strategy(*source_model);
-        ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 7, source_strategy, params, nullptr, nullptr, nullptr, nullptr)
-                        .has_value());
-
-        auto target_model = make_checkpoint_test_splat(1);
-        lfs::training::MCMC target_strategy(*target_model);
-        lfs::training::ADMMSparsityOptimizer target_admm(kAdmmTestConfig);
-        const auto target_opacity = lfs::core::Tensor::zeros(
-            {size_t{1}, size_t{1}}, lfs::core::Device::GPU, lfs::core::DataType::Float32);
-        ASSERT_TRUE(target_admm.initialize(target_opacity).has_value());
-        ASSERT_TRUE(target_admm.is_initialized());
-        auto loaded_params = params;
-        const auto load_result = lfs::training::load_checkpoint(
-            lfs::test::checkpoint_fixture_path(temp_dir), target_strategy, loaded_params,
-            nullptr, nullptr, nullptr, &target_admm);
-        ASSERT_TRUE(load_result.has_value()) << load_result.error();
-        EXPECT_FALSE(target_admm.is_initialized());
-
-        std::filesystem::remove_all(temp_dir, ec);
-    }
-
-    TEST(CheckpointSparsityRoundTripTest, SparsityBlobIsConsumedWhenNoOptimizerIsProvided) {
-        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_sparsity_consume";
-        std::error_code ec;
-        std::filesystem::remove_all(temp_dir, ec);
-        std::filesystem::create_directories(temp_dir / "checkpoints");
-
-        auto params = make_params_json_test_params(temp_dir);
-        params.optimization.enable_sparsity = true;
-        params.optimization.sparsify_steps = kAdmmTestConfig.sparsify_steps;
-        params.optimization.init_rho = kAdmmTestConfig.init_rho;
-        params.optimization.prune_ratio = kAdmmTestConfig.prune_ratio;
-        auto source_model = make_checkpoint_test_splat(4);
-        lfs::training::MCMC source_strategy(*source_model);
-        lfs::training::ADMMSparsityOptimizer source_admm(kAdmmTestConfig);
-        const auto opacities = lfs::core::Tensor::zeros(
-            {size_t{4}, size_t{1}}, lfs::core::Device::GPU, lfs::core::DataType::Float32);
-        ASSERT_TRUE(source_admm.initialize(opacities).has_value());
-        ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
-                        temp_dir, 7, source_strategy, params, nullptr, nullptr, nullptr, &source_admm)
-                        .has_value());
-
-        auto target_model = make_checkpoint_test_splat(1);
-        lfs::training::MCMC target_strategy(*target_model);
-        const auto loaded = lfs::training::load_checkpoint(
-            lfs::test::checkpoint_fixture_path(temp_dir),
-            target_strategy,
-            params,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr);
+        const auto loaded = lfs::training::load_checkpoint(path, target_strategy, loaded_params,
+                                                           nullptr, nullptr, nullptr);
         ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        EXPECT_EQ(*loaded, 7);
         EXPECT_EQ(target_strategy.get_model().size(), 4);
+        // ADMM state exists only inside its tail, which no longer exists.
+        EXPECT_FALSE(loaded_params.optimization.enable_sparsity);
 
+        // New checkpoints never carry the legacy block.
+        ASSERT_TRUE(lfs::test::write_checkpoint_fixture(temp_dir, 7, target_strategy, loaded_params,
+                                                        nullptr, nullptr, nullptr)
+                        .has_value());
+        const auto header = lfs::core::load_checkpoint_header(path);
+        ASSERT_TRUE(header.has_value()) << header.error();
+        EXPECT_FALSE(lfs::core::has_flag(header->flags, lfs::core::CheckpointFlags::HAS_SPARSITY));
+        EXPECT_EQ(header->version, lfs::core::CHECKPOINT_VERSION_FIELDWISE_CONFIGS);
         std::filesystem::remove_all(temp_dir, ec);
     }
 
-    TEST(CheckpointSparsityRoundTripTest, RejectsSparsityStateWithWrongModelRowCount) {
-        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_sparsity_row_mismatch";
+    TEST(CheckpointLegacySparsityTest, AdmmSettingsBeforeTheTailNowRunPOPSpa) {
+        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_legacy_admm_settings";
         std::error_code ec;
         std::filesystem::remove_all(temp_dir, ec);
-
         const auto params = make_params_json_test_params(temp_dir);
         auto source_model = make_checkpoint_test_splat(4);
         lfs::training::MCMC source_strategy(*source_model);
-        lfs::training::ADMMSparsityOptimizer source_admm(kAdmmTestConfig);
-        const auto wrong_size_opacities = lfs::core::Tensor::zeros(
-            {size_t{3}, size_t{1}}, lfs::core::Device::GPU, lfs::core::DataType::Float32);
-        ASSERT_TRUE(source_admm.initialize(wrong_size_opacities).has_value());
+        ASSERT_TRUE(lfs::test::write_checkpoint_fixture(temp_dir, 7, source_strategy, params,
+                                                        nullptr, nullptr, nullptr)
+                        .has_value());
+        const auto path = lfs::test::checkpoint_fixture_path(temp_dir);
+        make_legacy_admm_checkpoint(path, 0, 7, "opacity_admm");
 
-        const auto saved = lfs::test::write_checkpoint_fixture(
-            temp_dir, 7, source_strategy, params, nullptr, nullptr, nullptr, &source_admm);
-        ASSERT_FALSE(saved.has_value());
-        EXPECT_NE(saved.error().find("does not match model count"), std::string::npos);
+        auto target_model = make_checkpoint_test_splat(1);
+        lfs::training::MCMC target_strategy(*target_model);
+        auto loaded_params = params;
+        const auto loaded = lfs::training::load_checkpoint(path, target_strategy, loaded_params,
+                                                           nullptr, nullptr, nullptr);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        EXPECT_EQ(*loaded, 7);
+        EXPECT_TRUE(loaded_params.optimization.enable_sparsity);
+        EXPECT_EQ(loaded_params.optimization.resolved_total_iterations(), 20 + 10000);
+        std::filesystem::remove_all(temp_dir, ec);
+    }
 
+    TEST(CheckpointLegacySparsityTest, RejectsAdmmStateWithWrongModelRowCount) {
+        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_legacy_admm_rows";
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        const auto params = make_params_json_test_params(temp_dir);
+        auto source_model = make_checkpoint_test_splat(4);
+        lfs::training::MCMC source_strategy(*source_model);
+        ASSERT_TRUE(lfs::test::write_checkpoint_fixture(temp_dir, 7, source_strategy, params,
+                                                        nullptr, nullptr, nullptr)
+                        .has_value());
+        const auto path = lfs::test::checkpoint_fixture_path(temp_dir);
+        make_legacy_admm_checkpoint(path, 3, 7, "opacity_admm");
+
+        auto target_model = make_checkpoint_test_splat(1);
+        lfs::training::MCMC target_strategy(*target_model);
+        auto loaded_params = params;
+        const auto loaded = lfs::training::load_checkpoint(path, target_strategy, loaded_params,
+                                                           nullptr, nullptr, nullptr);
+        ASSERT_FALSE(loaded.has_value());
+        EXPECT_NE(loaded.error().find("does not match model count"), std::string::npos) << loaded.error();
+        EXPECT_EQ(target_strategy.get_model().size(), 1);
+        std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    TEST(CheckpointLegacySparsityTest, CheckpointSavedDuringAdmmResumesWithoutSparsification) {
+        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_legacy_admm_tail";
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        const auto params = make_params_json_test_params(temp_dir);
+        for (const char* method : {static_cast<const char*>(nullptr), "opacity_admm"}) {
+            SCOPED_TRACE(method ? method : "pre-POPSpa build");
+            auto source_model = make_checkpoint_test_splat(4);
+            lfs::training::MCMC source_strategy(*source_model);
+            ASSERT_TRUE(lfs::test::write_checkpoint_fixture(temp_dir, 7, source_strategy, params,
+                                                            nullptr, nullptr, nullptr)
+                            .has_value());
+            const auto path = lfs::test::checkpoint_fixture_path(temp_dir);
+            // Iteration 25 lies inside the ADMM tail after 20 regular steps.
+            make_legacy_admm_checkpoint(path, 4, 25, method);
+
+            auto target_model = make_checkpoint_test_splat(1);
+            lfs::training::MCMC target_strategy(*target_model);
+            auto loaded_params = params;
+            const auto loaded = lfs::training::load_checkpoint(path, target_strategy, loaded_params,
+                                                               nullptr, nullptr, nullptr);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error();
+            EXPECT_EQ(*loaded, 25);
+            EXPECT_EQ(target_strategy.get_model().size(), 4);
+            EXPECT_FALSE(loaded_params.optimization.enable_sparsity);
+            EXPECT_EQ(loaded_params.optimization.resolved_total_iterations(), 20);
+        }
+        std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    TEST(CheckpointLegacySparsityTest, POPSpaCheckpointWithoutControllerStateStillFails) {
+        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_popspa_missing_state";
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        const auto params = make_params_json_test_params(temp_dir);
+        // A build with both methods that chose POPSpa, and a current build that
+        // only writes popspa_* settings: neither may fall back to the ADMM path.
+        for (const bool current_build : {false, true}) {
+            SCOPED_TRACE(current_build ? "current build" : "both-method build");
+            auto source_model = make_checkpoint_test_splat(4);
+            lfs::training::MCMC source_strategy(*source_model);
+            ASSERT_TRUE(lfs::test::write_checkpoint_fixture(temp_dir, 7, source_strategy, params,
+                                                            nullptr, nullptr, nullptr)
+                            .has_value());
+            const auto path = lfs::test::checkpoint_fixture_path(temp_dir);
+            if (current_build)
+                make_legacy_admm_checkpoint(path, 0, 25, nullptr, true);
+            else
+                make_legacy_admm_checkpoint(path, 4, 25, "popspa");
+
+            auto target_model = make_checkpoint_test_splat(1);
+            lfs::training::MCMC target_strategy(*target_model);
+            auto loaded_params = params;
+            const auto loaded = lfs::training::load_checkpoint(path, target_strategy, loaded_params,
+                                                               nullptr, nullptr, nullptr);
+            ASSERT_FALSE(loaded.has_value());
+            EXPECT_NE(loaded.error().find("missing controller state"), std::string::npos) << loaded.error();
+        }
         std::filesystem::remove_all(temp_dir, ec);
     }
 
@@ -1729,6 +2055,8 @@ namespace {
             const size_t stop_refine = static_cast<size_t>(iterations);
             params.optimization.start_refine = std::min<size_t>(500, stop_refine);
             params.optimization.stop_refine = stop_refine;
+            // Phase two resumes from a checkpoint the final save superseded.
+            params.optimization.keep_all_checkpoints = true;
             return params;
         }
 
@@ -1751,6 +2079,8 @@ namespace {
             params.optimization.save_steps = {
                 static_cast<size_t>(std::max(1, checkpoint_iter / 2)),
                 static_cast<size_t>(checkpoint_iter)};
+            // Each save would otherwise replace the checkpoint it supersedes.
+            params.optimization.keep_all_checkpoints = true;
             lfs::core::Scene scene;
 
             auto load_result = lfs::training::loadTrainingDataIntoScene(params, scene);
@@ -2240,6 +2570,157 @@ namespace {
         }
     };
 
+    TEST_F(ProjectCheckpointTrainerInstall, POPSpaMidPhaseSnapshotSurvivesRegularPhaseSave) {
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer snapshot contract";
+        const auto output = std::filesystem::temp_directory_path() /
+                            std::format("lfs_popspa_mid_snapshot_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(output);
+        const auto mid_path = output / "mid.licht";
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.dataset.images = TEST_IMAGES;
+        params.dataset.max_width = 64;
+        params.dataset.output_path = output;
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.iterations = 2;
+        params.optimization.sh_degree = 0;
+        params.optimization.headless = true;
+        params.optimization.max_cap = 1000;
+        params.optimization.start_refine = 0;
+        params.optimization.stop_refine = 0;
+        params.optimization.enable_sparsity = true;
+        params.optimization.popspa_first_prune_count = 800;
+        params.optimization.popspa_target_count = 600;
+        params.optimization.popspa_sparsify_steps = 2;
+        params.optimization.popspa_refine_steps = 2;
+        params.optimization.save_steps = {6};
+        params.save_project_at_iteration = {3};
+        params.save_project_path = mid_path;
+        {
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            const auto initialized = trainer.initialize(params);
+            ASSERT_TRUE(initialized) << initialized.error();
+            lfs::training::grant_headless_project_saves(trainer, params);
+            const auto trained = trainer.train();
+            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+            EXPECT_EQ(trainer.get_current_iteration(), 6);
+            trainer.shutdown();
+        }
+        ASSERT_TRUE(std::filesystem::is_regular_file(mid_path));
+        auto document = lfs::io::project::ProjectDocument::open(mid_path);
+        ASSERT_TRUE(document) << lfs::format_for_developer(document.error());
+        const auto ids = document->checkpoint_uuids();
+        ASSERT_EQ(ids.size(), 1u);
+        const auto* checkpoint = document->find_checkpoint(ids.front());
+        ASSERT_NE(checkpoint, nullptr);
+        std::optional<int> captured_iteration;
+        ASSERT_TRUE(checkpoint->visit_stream([&](std::istream& stream, uint64_t bytes) -> lfs::Result<void> {
+            auto header = lfs::core::load_checkpoint_header(stream, bytes);
+            EXPECT_TRUE(header.has_value());
+            if (header)
+                captured_iteration = header->iteration;
+            return {};
+        }));
+        EXPECT_EQ(captured_iteration, 3);
+        std::error_code ignored;
+        std::filesystem::remove_all(output, ignored);
+    }
+
+    TEST_F(ProjectCheckpointTrainerInstall, POPSpaExplicitRequestAndCLISnapshotBothCaptureTargetIteration) {
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer snapshot contract";
+        const auto output = std::filesystem::temp_directory_path() /
+                            std::format("lfs_popspa_interleaved_snapshot_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(output);
+        const auto mid_path = output / "mid.licht";
+        const auto explicit_path = output / "explicit.licht";
+        std::uint64_t explicit_request_id = 0;
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.dataset.images = TEST_IMAGES;
+        params.dataset.max_width = 64;
+        params.dataset.output_path = output;
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.iterations = 2;
+        params.optimization.sh_degree = 0;
+        params.optimization.headless = true;
+        params.optimization.max_cap = 1000;
+        params.optimization.start_refine = 0;
+        params.optimization.stop_refine = 0;
+        params.optimization.enable_sparsity = true;
+        params.optimization.popspa_first_prune_count = 800;
+        params.optimization.popspa_target_count = 600;
+        params.optimization.popspa_sparsify_steps = 2;
+        params.optimization.popspa_refine_steps = 2;
+        params.optimization.save_steps = {6};
+        params.save_project_at_iteration = {3};
+        params.save_project_path = mid_path;
+        {
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            const auto initialized = trainer.initialize(params);
+            ASSERT_TRUE(initialized) << initialized.error();
+            lfs::training::grant_headless_project_saves(trainer, params);
+            auto& boundary = lfs::training::ControlBoundary::instance();
+            const auto callback_id = boundary.register_callback(
+                lfs::training::ControlHook::PostStep,
+                [&](const lfs::training::HookContext& ctx) {
+                    if (ctx.trainer == &trainer && ctx.iteration == 2 && explicit_request_id == 0)
+                        explicit_request_id = trainer.request_project_save(explicit_path);
+                });
+            struct CallbackGuard {
+                std::size_t id;
+                ~CallbackGuard() {
+                    lfs::training::ControlBoundary::instance().unregister_callback(
+                        lfs::training::ControlHook::PostStep, id);
+                }
+            } callback_guard{callback_id};
+            ASSERT_NE(callback_id, 0u);
+            const auto trained = trainer.train();
+            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+            EXPECT_EQ(trainer.get_current_iteration(), 6);
+            trainer.shutdown();
+        }
+        ASSERT_NE(explicit_request_id, 0u);
+        std::vector<std::string> captured_uuids;
+        for (const auto& path : {explicit_path, mid_path}) {
+            ASSERT_TRUE(std::filesystem::is_regular_file(path)) << path;
+            auto document = lfs::io::project::ProjectDocument::open(path);
+            ASSERT_TRUE(document) << lfs::format_for_developer(document.error());
+            bool found_target = false;
+            for (const auto& id : document->checkpoint_uuids()) {
+                const auto* checkpoint = document->find_checkpoint(id);
+                ASSERT_NE(checkpoint, nullptr);
+                std::optional<int> captured_iteration;
+                ASSERT_TRUE(checkpoint->visit_stream([&](std::istream& stream, uint64_t bytes) -> lfs::Result<void> {
+                    auto header = lfs::core::load_checkpoint_header(stream, bytes);
+                    EXPECT_TRUE(header.has_value());
+                    if (header)
+                        captured_iteration = header->iteration;
+                    return {};
+                }));
+                if (captured_iteration == 3) {
+                    found_target = true;
+                    captured_uuids.push_back(id.to_string());
+                    break;
+                }
+            }
+            EXPECT_TRUE(found_target) << path;
+        }
+        ASSERT_EQ(captured_uuids.size(), 2u);
+        EXPECT_NE(captured_uuids[0], captured_uuids[1]);
+        std::error_code ignored;
+        std::filesystem::remove_all(output, ignored);
+    }
+
     TEST_F(ProjectCheckpointTrainerInstall,
            SharedHelperRestoresTrainerAndGaussianCount) {
         const auto output_path =
@@ -2344,6 +2825,7 @@ namespace {
             "bicycle";
         ckpt_params.dataset.output_path = output_path;
 
+        ckpt_params.dataset.images = "images/relocated";
         size_t display_count = 0;
         uint64_t display_means = 0;
         uint64_t display_sh0 = 0;
@@ -2382,6 +2864,7 @@ namespace {
                 << installed.error();
             ASSERT_NE(installed->trainer, nullptr);
             EXPECT_EQ(installed->iteration, expected_iteration);
+            EXPECT_EQ(installed->trainer->getParams().dataset.images, ckpt_params.dataset.images);
             EXPECT_EQ(
                 installed->trainer->get_current_iteration(),
                 expected_iteration);
@@ -2630,8 +3113,9 @@ namespace {
         params.optimization.start_refine = 500;
         params.optimization.stop_refine = 15000;
         params.optimization.enable_sparsity = true;
-        params.optimization.sparsify_steps = 1;
-        params.optimization.prune_ratio = 0.25f;
+        params.optimization.popspa_target_count = 1;
+        params.optimization.popspa_sparsify_steps = 1;
+        params.optimization.popspa_refine_steps = 0;
 
         lfs::core::Scene scene;
         ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
@@ -2650,6 +3134,52 @@ namespace {
         EXPECT_FALSE(document->checkpoint_uuids().empty());
 
         std::filesystem::remove_all(output_path, ec);
+    }
+
+    TEST_F(ProjectCheckpointTrainerInstall,
+           FailedSnapshotPreparationDoesNotReusePreviousSaveSuccess) {
+        using namespace lfs::io::project;
+        using namespace lfs::test::licht;
+        TemporaryDirectory temporary;
+        auto params = make_tiny_headless_params(temporary.path, 1);
+        params.optimization.enable_eval = false;
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        lfs::training::grant_headless_project_saves(trainer, params);
+        const auto path = temporary.path / "project.licht";
+        ASSERT_TRUE(trainer.save_project_to(path, 0));
+        const auto before = require_result(ProjectReader::open(path)).commit().generation;
+        const auto before_hash = require_result(hash_dataset_file(path));
+
+        // An empty model fails during preparation, before the writer starts.
+        auto& means = trainer.get_strategy_mutable().get_model().means();
+        auto original_means = std::move(means);
+        means = lfs::core::Tensor::zeros({0, 3}, lfs::core::Device::GPU);
+        for (const auto& destination : {path, temporary.path / "new.licht"}) {
+            const auto saved = trainer.save_project_to(destination, 1);
+            EXPECT_FALSE(saved);
+            if (!saved) {
+                EXPECT_NE(saved.error().find("Gaussian count is out of bounds"), std::string::npos)
+                    << saved.error();
+            }
+            EXPECT_NE(trainer.get_project_snapshot_metrics().last_writer_error.find(
+                          "Gaussian count is out of bounds"),
+                      std::string::npos);
+            EXPECT_EQ(trainer.get_project_snapshot_metrics().last_failed_request_id, 0u);
+        }
+        EXPECT_EQ(require_result(hash_dataset_file(path)), before_hash);
+        EXPECT_FALSE(std::filesystem::exists(temporary.path / "new.licht"));
+
+        means = std::move(original_means);
+        ASSERT_TRUE(trainer.save_project_to(path, 1));
+        EXPECT_TRUE(trainer.get_project_snapshot_metrics().last_writer_error.empty());
+        EXPECT_GT(require_result(ProjectReader::open(path)).commit().generation, before);
+        trainer.shutdown();
+        EXPECT_TRUE(trainer.get_project_snapshot_metrics().last_writer_error.empty());
     }
 
     TEST_F(ProjectCheckpointTrainerInstall,
@@ -2689,6 +3219,206 @@ namespace {
         std::filesystem::remove_all(output_path, ec);
     }
 
+    // A box over the lower half of the training model along x: cropping to it keeps some splats and removes others.
+    void add_half_training_cropbox(lfs::core::Scene& scene) {
+        const auto* const node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
+        ASSERT_NE(node, nullptr);
+        const auto means = node->model->means().to(lfs::core::Device::CPU).to_vector();
+        ASSERT_GE(means.size(), size_t{6});
+        glm::vec3 lo(std::numeric_limits<float>::max());
+        glm::vec3 hi(std::numeric_limits<float>::lowest());
+        std::vector<float> xs;
+        for (size_t i = 0; i + 2 < means.size(); i += 3) {
+            const glm::vec3 mean(means[i], means[i + 1], means[i + 2]);
+            lo = glm::min(lo, mean);
+            hi = glm::max(hi, mean);
+            xs.push_back(mean.x);
+        }
+        std::ranges::nth_element(xs, xs.begin() + xs.size() / 2);
+        const auto cropbox_id = scene.addCropBox("Model_cropbox", node->id);
+        ASSERT_NE(cropbox_id, lfs::core::NULL_NODE);
+        lfs::core::CropBoxData box;
+        box.min = lo - 1.0f;
+        box.max = {xs[xs.size() / 2], hi.y + 1.0f, hi.z + 1.0f};
+        box.enabled = true;
+        scene.setCropBoxData(cropbox_id, box);
+        scene.setNodeTransform(cropbox_id, glm::mat4{1.0f});
+    }
+
+    // A crop polygon on the training model over half of add_half_training_cropbox's box: the triangle under its
+    // diagonal, centred on its node like a drawn polygon, so cropping to its bounds would keep too much.
+    void add_half_training_crop_polygon(lfs::core::Scene& scene) {
+        const auto* node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
+        ASSERT_NE(node, nullptr);
+        ASSERT_NE(node->model, nullptr);
+        const auto means = node->model->means().to(lfs::core::Device::CPU).to_vector();
+        glm::vec3 lo(std::numeric_limits<float>::max());
+        glm::vec3 hi(std::numeric_limits<float>::lowest());
+        std::vector<float> xs;
+        for (size_t i = 0; i + 2 < means.size(); i += 3) {
+            const glm::vec3 mean(means[i], means[i + 1], means[i + 2]);
+            lo = glm::min(lo, mean);
+            hi = glm::max(hi, mean);
+            xs.push_back(mean.x);
+        }
+        std::ranges::nth_element(xs, xs.begin() + xs.size() / 2);
+        const glm::vec3 min = lo - 1.0f;
+        const glm::vec3 max{xs[xs.size() / 2], hi.y + 1.0f, hi.z + 1.0f};
+        const glm::vec3 centre = (min + max) * 0.5f;
+        const glm::vec2 half = glm::vec2(max - min) * 0.5f;
+        lfs::core::CropPolygonData polygon{
+            .vertices = {{-half.x, -half.y}, {half.x, -half.y}, {-half.x, half.y}},
+            .half_depth = (max.z - min.z) * 0.5f};
+        ASSERT_NE(scene.addCropPolygon("Model_crop_polygon", node->id, std::move(polygon),
+                                       glm::translate(glm::mat4{1.0f}, centre)),
+                  lfs::core::NULL_NODE);
+    }
+
+    size_t ply_vertex_count(const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        constexpr std::string_view prefix = "element vertex ";
+        for (std::string line; std::getline(in, line) && line != "end_header";) {
+            if (line.starts_with(prefix))
+                return std::stoull(line.substr(prefix.size()));
+        }
+        return 0;
+    }
+
+    // Catches --crop cropping a stopped run, which then resumes without the splats outside the box, or no longer
+    // cropping a completed run.
+    TEST_F(ProjectCheckpointTrainerInstall, CropToCropBoxCropsOnlyACompletedRun) {
+        for (const bool stopped : {false, true}) {
+            SCOPED_TRACE(stopped ? "stopped" : "completed");
+            const auto output_path = std::filesystem::temp_directory_path() / "lfs_test_crop_on_completion";
+            std::error_code ec;
+            std::filesystem::remove_all(output_path, ec);
+            std::filesystem::create_directories(output_path);
+
+            auto params = make_tiny_headless_params(output_path, 4);
+            params.optimization.crop_to_cropbox = true;
+
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            ASSERT_NO_FATAL_FAILURE(add_half_training_cropbox(scene));
+            const size_t initial = scene.getTrainingModel()->visible_count();
+            auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+            ASSERT_TRUE(trainer->initialize(params));
+            lfs::training::grant_headless_project_saves(*trainer, params);
+            std::stop_source stop;
+            if (stopped) {
+                trainer->setOnIterationStart([&] {
+                    if (trainer->get_current_iteration() >= 2)
+                        stop.request_stop();
+                });
+            }
+            auto train = trainer->train(stop.get_token());
+            ASSERT_TRUE(train) << lfs::format_for_developer(train.error());
+
+            // MCMC removes splats by soft-deleting them, so count the live ones.
+            const auto& model = trainer->get_strategy().get_model();
+            const size_t trained = model.visible_count();
+            const auto outside = lfs::training::compute_training_cropbox_remove_mask(scene, model);
+            ASSERT_TRUE(outside);
+            if (stopped) {
+                EXPECT_EQ(trained, initial);
+                EXPECT_GT(outside->sum_scalar(), 0);
+            } else {
+                EXPECT_LT(trained, initial);
+                EXPECT_EQ(outside->sum_scalar(), 0);
+            }
+            trainer->shutdown();
+
+            // The terminal save holds the model as the run left it.
+            auto document = lfs::io::project::ProjectDocument::open(output_path / "project.licht");
+            ASSERT_TRUE(document) << lfs::format_for_developer(document.error());
+            lfs::core::Scene restored;
+            const auto hydration = document->hydrate(restored);
+            ASSERT_TRUE(hydration) << lfs::format_for_developer(hydration.error());
+            ASSERT_NE(restored.getTrainingModel(), nullptr);
+            EXPECT_EQ(static_cast<size_t>(restored.getTrainingModel()->visible_count()), trained);
+
+            std::filesystem::remove_all(output_path, ec);
+        }
+    }
+
+    // Catches a --crop export of a stopped run holding the splats outside the crop box, or cropping the model itself.
+    TEST_F(ProjectCheckpointTrainerInstall, CropExportOfAStoppedRunHoldsOnlyTheCropBox) {
+        for (const bool crop : {true, false}) {
+            SCOPED_TRACE(crop ? "--crop" : "without --crop");
+            const auto output_path = std::filesystem::temp_directory_path() / "lfs_test_crop_export";
+            std::error_code ec;
+            std::filesystem::remove_all(output_path, ec);
+            std::filesystem::create_directories(output_path);
+
+            auto params = make_tiny_headless_params(output_path, 4);
+            params.optimization.crop_to_cropbox = crop;
+            params.dataset.output_name = "scene";
+            params.export_formats = {lfs::core::param::OutputFormat::PLY};
+
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            ASSERT_NO_FATAL_FAILURE(add_half_training_cropbox(scene));
+            auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+            ASSERT_TRUE(trainer->initialize(params));
+            lfs::training::grant_headless_project_saves(*trainer, params);
+            std::stop_source stop;
+            trainer->setOnIterationStart([&] {
+                if (trainer->get_current_iteration() >= 2)
+                    stop.request_stop();
+            });
+            auto train = trainer->train(stop.get_token());
+            ASSERT_TRUE(train) << lfs::format_for_developer(train.error());
+
+            const auto& model = trainer->get_strategy().get_model();
+            const size_t trained = model.visible_count();
+            const auto outside = lfs::training::compute_training_cropbox_remove_mask(scene, model);
+            ASSERT_TRUE(outside);
+            const auto removed = static_cast<size_t>(outside->sum_scalar());
+            ASSERT_GT(removed, size_t{0});
+            ASSERT_LT(removed, trained);
+
+            auto exported = lfs::training::export_final_splats(*trainer, params);
+            ASSERT_TRUE(exported) << lfs::format_for_developer(exported.error());
+            EXPECT_EQ(static_cast<size_t>(model.visible_count()), trained);
+            EXPECT_EQ(ply_vertex_count(output_path / "scene.ply"), crop ? trained - removed : trained);
+            trainer->shutdown();
+
+            std::filesystem::remove_all(output_path, ec);
+        }
+    }
+
+    // Catches --crop ignoring a crop polygon on the training model: a completed run keeps only the splats in it.
+    TEST_F(ProjectCheckpointTrainerInstall, CropToCropPolygonCropsACompletedRun) {
+        const auto output_path = std::filesystem::temp_directory_path() / "lfs_test_crop_polygon_on_completion";
+        std::error_code ec;
+        std::filesystem::remove_all(output_path, ec);
+        std::filesystem::create_directories(output_path);
+
+        auto params = make_tiny_headless_params(output_path, 4);
+        params.optimization.crop_to_cropbox = true;
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+        ASSERT_NO_FATAL_FAILURE(add_half_training_crop_polygon(scene));
+        const size_t initial = scene.getTrainingModel()->visible_count();
+        auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+        ASSERT_TRUE(trainer->initialize(params));
+        lfs::training::grant_headless_project_saves(*trainer, params);
+        auto train = trainer->train();
+        ASSERT_TRUE(train) << lfs::format_for_developer(train.error());
+
+        const auto& model = trainer->get_strategy().get_model();
+        const auto outside = lfs::training::compute_training_cropbox_remove_mask(scene, model);
+        ASSERT_TRUE(outside);
+        EXPECT_LT(static_cast<size_t>(model.visible_count()), initial);
+        EXPECT_EQ(outside->sum_scalar(), 0);
+        trainer->shutdown();
+        std::filesystem::remove_all(output_path, ec);
+    }
+
     TEST_F(ProjectCheckpointTrainerInstall,
            SparsityBoundaryRetainsPrePruneCheckpointAcrossSaveAs) {
         const auto output_path =
@@ -2700,9 +3430,11 @@ namespace {
 
         auto params = make_tiny_headless_params(output_path, 4);
         params.optimization.enable_sparsity = true;
-        params.optimization.sparsify_steps = 1;
-        params.optimization.prune_ratio = 0.25f;
+        params.optimization.popspa_target_count = 1;
+        params.optimization.popspa_sparsify_steps = 1;
+        params.optimization.popspa_refine_steps = 0;
         params.optimization.save_steps = {1};
+        params.optimization.keep_all_checkpoints = true;
 
         lfs::core::Scene scene;
         ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
@@ -2776,7 +3508,7 @@ namespace {
         std::filesystem::create_directories(output_path);
 
         auto params = make_tiny_headless_params(output_path, 2);
-        params.save_project_at_iteration = 1;
+        params.save_project_at_iteration = {1};
         params.save_project_path = output_path / "blocked.licht";
         std::filesystem::create_directory(params.save_project_path);
 
@@ -2894,7 +3626,7 @@ namespace {
 
         auto params = make_tiny_headless_params(output_path, 4);
         params.optimization.save_steps = {1};
-        params.save_project_at_iteration = 3;
+        params.save_project_at_iteration = {3};
         params.save_project_path = output_path / "at_iteration.licht";
 
         lfs::core::Scene scene;
@@ -2958,6 +3690,341 @@ namespace {
         std::filesystem::remove_all(output_path, ec);
     }
 
+    // The iterations of a project's checkpoints, sorted.
+    std::vector<int> checkpoint_iterations(const lfs::io::project::ProjectDocument& document) {
+        std::vector<int> iterations;
+        for (const auto& uuid : document.checkpoint_uuids())
+            lfs::test::licht::require_status(document.find_checkpoint(uuid)->visit_stream(
+                [&](std::istream& stream, const std::uint64_t bytes) -> lfs::Result<void> {
+                    const auto header = lfs::core::load_checkpoint_header(stream, bytes);
+                    iterations.push_back(header ? header->iteration : -1);
+                    return {};
+                }));
+        std::ranges::sort(iterations);
+        return iterations;
+    }
+
+    // Catches --save-project-at-iter files carrying earlier checkpoints or sharing a project ID, replacing a
+    // file that appeared during the run or not failing the run for it, skipping the iterations after it, or
+    // writing the final iteration before --crop.
+    TEST_F(ProjectCheckpointTrainerInstall, SaveProjectAtIterationsWriteOneCheckpointPerFile) {
+        lfs::test::licht::TemporaryDirectory temporary;
+        auto params = make_tiny_headless_params(temporary.path, 4);
+        params.optimization.save_steps = {1, 2};
+        params.optimization.keep_all_checkpoints = true;
+        params.optimization.crop_to_cropbox = true;
+        params.save_project_at_iteration = {1, 2, 3, 4};
+        const auto snapshots = temporary.path / "snapshots";
+        params.save_project_path = snapshots / "run.licht";
+        const auto appeared = snapshots / "run_2.licht";
+        std::filesystem::create_directories(snapshots);
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+        ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+        ASSERT_NO_FATAL_FAILURE(add_half_training_cropbox(scene));
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        lfs::training::grant_headless_project_saves(trainer, params);
+        auto& boundary = lfs::training::ControlBoundary::instance();
+        const auto handle = boundary.register_callback(
+            lfs::training::ControlHook::PostStep, [&](const lfs::training::HookContext& ctx) {
+                if (ctx.trainer == &trainer && ctx.iteration == 1)
+                    std::ofstream(appeared) << "keep";
+            });
+        const auto trained = trainer.train();
+        boundary.unregister_callback(lfs::training::ControlHook::PostStep, handle);
+        ASSERT_FALSE(trained);
+        EXPECT_NE(lfs::format_for_developer(trained.error()).find("run_2.licht"), std::string::npos);
+        const size_t cropped = trainer.get_strategy().get_model().visible_count();
+        trainer.shutdown();
+
+        const auto open = [](const std::filesystem::path& path) {
+            return lfs::test::licht::require_result(lfs::io::project::ProjectDocument::open(path));
+        };
+        EXPECT_EQ(lfs::test::licht::read_file_bytes(appeared), lfs::test::licht::byte_vector("keep"));
+        const auto project = open(temporary.path / "project.licht");
+        EXPECT_EQ(checkpoint_iterations(project), (std::vector<int>{1, 2, 4}));
+        std::vector<lfs::core::Uuid> project_ids{project.project_uuid()};
+        const auto new_project_id = [&](const lfs::core::Uuid& uuid) {
+            const bool unseen = std::ranges::find(project_ids, uuid) == project_ids.end();
+            project_ids.push_back(uuid);
+            return unseen;
+        };
+        for (const int iteration : {1, 3}) {
+            auto snapshot = open(snapshots / std::format("run_{}.licht", iteration));
+            EXPECT_EQ(checkpoint_iterations(snapshot), std::vector<int>{iteration});
+            EXPECT_FALSE(lfs::test::licht::require_result(snapshot.parameters().embedded_dataset()));
+            EXPECT_TRUE(new_project_id(snapshot.project_uuid()));
+        }
+
+        auto final_snapshot = open(snapshots / "run_4.licht");
+        EXPECT_EQ(checkpoint_iterations(final_snapshot), std::vector<int>{4});
+        EXPECT_TRUE(new_project_id(final_snapshot.project_uuid()));
+        lfs::core::Scene restored;
+        const auto hydration = final_snapshot.hydrate(restored);
+        ASSERT_TRUE(hydration) << lfs::format_for_developer(hydration.error());
+        ASSERT_NE(restored.getTrainingModel(), nullptr);
+        EXPECT_EQ(static_cast<size_t>(restored.getTrainingModel()->visible_count()), cropped);
+    }
+
+    // Catches an existing --save-project-at-iter file found only when its iteration is saved, at the end of
+    // the training it wasted, or a check that stops at the first iteration.
+    TEST_F(ProjectCheckpointTrainerInstall, SaveProjectAtIterationsFailBeforeTrainingOnAnExistingFile) {
+        lfs::test::licht::TemporaryDirectory temporary;
+        auto params = make_tiny_headless_params(temporary.path, 2);
+        params.optimization.save_steps.clear();
+        params.save_project_at_iteration = {1, 2};
+        const auto snapshots = temporary.path / "snapshots";
+        params.save_project_path = snapshots / "run.licht";
+        const auto first = snapshots / "run_1.licht";
+        const auto saved = snapshots / "run_2.licht";
+
+        for (const bool exists : {false, true}) {
+            SCOPED_TRACE(exists);
+            const auto before = exists ? lfs::test::licht::read_file_bytes(saved) : std::vector<std::byte>{};
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            lfs::training::grant_headless_project_saves(trainer, params);
+            const auto trained = trainer.train();
+            const int reached = trainer.get_current_iteration();
+            trainer.shutdown();
+            if (!exists) {
+                ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+                ASSERT_TRUE(std::filesystem::is_regular_file(saved));
+                ASSERT_TRUE(std::filesystem::remove(first));
+                continue;
+            }
+            ASSERT_FALSE(trained);
+            EXPECT_EQ(trained.error().code(), lfs::ErrorCode::AlreadyExists);
+            EXPECT_NE(lfs::format_for_developer(trained.error()).find("run_2.licht"), std::string::npos);
+            EXPECT_EQ(reached, 0);
+            EXPECT_FALSE(std::filesystem::exists(first));
+            EXPECT_EQ(lfs::test::licht::read_file_bytes(saved), before);
+        }
+    }
+
+    // Catches --save-project-at-iter files of a resumed project that drop its other nodes, keep its
+    // checkpoint or project ID, or fail the run for a file of an iteration before the resume point.
+    TEST_F(ProjectCheckpointTrainerInstall, SaveProjectAtIterationsKeepAResumedProjectsNodes) {
+        using namespace lfs::io::project;
+        using namespace lfs::test::licht;
+        TemporaryDirectory temporary;
+        const auto source_path = temporary.path / "source.licht";
+        const auto imported_ply = temporary.path / "imported.ply";
+        const auto imported = lfs::core::generate_uuid_v4();
+        std::size_t imported_rows = 0;
+        std::optional<SplatChapterPayload> imported_payload;
+        {
+            auto params = make_tiny_headless_params(temporary.path / "first", 1);
+            params.optimization.save_steps.clear();
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            lfs::training::grant_headless_project_saves(trainer, params, source_path);
+            const auto trained = trainer.train();
+            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+            const auto& model = trainer.get_strategy().get_model();
+            imported_rows = model.size();
+            ASSERT_TRUE(lfs::io::save_ply(model, {.output_path = imported_ply}).has_value());
+            imported_payload = require_result(SplatChapterPayload::capture(model, SplatSourceKind::ImportedPly, false));
+            trainer.shutdown();
+        }
+        {
+            auto source = require_result_ptr(ProjectDocument::open(source_path));
+            std::uint32_t child_order = 0;
+            for (const auto& node : require_result(source->scene_graph().nodes()))
+                if (!node.parent_uuid)
+                    child_order = std::max(child_order, node.child_order + 1);
+            require_status(source->edit_scene_graph().upsert_node(SceneNodeRecord{
+                .uuid = imported,
+                .type = "splat",
+                .name = "Imported",
+                .child_order = child_order,
+                .payload = PayloadBinding{.fourcc = "SPLT", .instance_uuid = imported, .source_kind = "ply"},
+            }));
+            require_status(source->set_splat(imported, std::move(*imported_payload)));
+            require_status(source->edit_project().upsert_embed_decision(EmbedDecision{
+                .uuid = imported,
+                .node_uuid = imported,
+                .payload_fourcc = "SPLT",
+                .decision = "embedded",
+                .reason = "imported splat",
+            }));
+            require_status(source->edit_project().upsert_embedded_payload_provenance(EmbeddedPayloadProvenance{
+                .uuid = imported,
+                .node_uuid = imported,
+                .fourcc = "SPLT",
+                .import_locator = {.preferred = "imported.ply", .base = LocatorBase::Project},
+                .import_fingerprint = require_result(fingerprint_path(imported_ply)),
+                .content_xxh3_128 = {},
+            }));
+            (void)require_result(source->save(source_path));
+        }
+
+        auto params = make_tiny_headless_params(temporary.path / "second", 3);
+        params.cli_iterations_set = true;
+        params.optimization.save_steps.clear();
+        params.save_project_at_iteration = {1, 2, 3};
+        const auto snapshots = temporary.path / "snapshots";
+        params.save_project_path = snapshots / "run.licht";
+        const auto before_resume = snapshots / "run_1.licht";
+        std::filesystem::create_directories(snapshots);
+        std::ofstream(before_resume) << "written by the first run";
+        const auto source_project = require_result(ProjectDocument::open(source_path)).project_uuid();
+        {
+            auto source = require_result_ptr(ProjectDocument::open(source_path));
+            lfs::core::Scene scene;
+            const auto hydration = require_result(source->hydrate(scene));
+            ASSERT_TRUE(hydration.checkpoint_uuid);
+            auto installed = lfs::training::installTrainerFromProjectCheckpoint(
+                scene, *source, *hydration.checkpoint_uuid, params, lfs::core::path_to_utf8(source_path), 1);
+            ASSERT_TRUE(installed) << installed.error();
+            lfs::training::grant_headless_project_saves(*installed->trainer, params,
+                                                        temporary.path / "second" / "project.licht", source_path);
+            const auto trained = installed->trainer->train();
+            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+            installed->trainer->shutdown();
+        }
+
+        EXPECT_EQ(read_file_bytes(before_resume), byte_vector("written by the first run"));
+        for (const int iteration : {2, 3}) {
+            SCOPED_TRACE(iteration);
+            auto snapshot = require_result(ProjectDocument::open(snapshots / std::format("run_{}.licht", iteration)));
+            EXPECT_EQ(checkpoint_iterations(snapshot), std::vector<int>{iteration});
+            EXPECT_NE(snapshot.project_uuid(), source_project);
+            lfs::core::Scene restored;
+            const auto hydration = snapshot.hydrate(restored);
+            ASSERT_TRUE(hydration) << lfs::format_for_developer(hydration.error());
+            const auto* node = restored.getNodeByUuid(imported);
+            ASSERT_NE(node, nullptr);
+            ASSERT_NE(node->model, nullptr);
+            EXPECT_EQ(node->model->size(), imported_rows);
+        }
+    }
+
+    // Catches POPSpa standalone saves captured at another iteration than requested, holding the checkpoint of
+    // an earlier phase, or skipped while a POPSpa phase runs.
+    TEST_F(ProjectCheckpointTrainerInstall, POPSpaSaveProjectAtIterationsCaptureEachPhase) {
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer snapshot contract";
+        lfs::test::licht::TemporaryDirectory temporary;
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.dataset.images = TEST_IMAGES;
+        params.dataset.max_width = 64;
+        params.dataset.output_path = temporary.path;
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.iterations = 2;
+        params.optimization.sh_degree = 0;
+        params.optimization.headless = true;
+        params.optimization.max_cap = 1000;
+        params.optimization.start_refine = 0;
+        params.optimization.stop_refine = 0;
+        params.optimization.enable_sparsity = true;
+        params.optimization.popspa_first_prune_count = 800;
+        params.optimization.popspa_target_count = 600;
+        params.optimization.popspa_sparsify_steps = 2;
+        params.optimization.popspa_refine_steps = 2;
+        params.optimization.save_steps = {6};
+        params.save_project_at_iteration = {2, 3, 5, 6};
+        params.save_project_path = temporary.path / "run.licht";
+        {
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            const auto initialized = trainer.initialize(params);
+            ASSERT_TRUE(initialized) << initialized.error();
+            lfs::training::grant_headless_project_saves(trainer, params);
+            const auto trained = trainer.train();
+            ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+            EXPECT_EQ(trainer.get_current_iteration(), 6);
+            trainer.shutdown();
+        }
+        for (const int iteration : {2, 3, 5, 6}) {
+            SCOPED_TRACE(iteration);
+            auto snapshot = lfs::test::licht::require_result(
+                lfs::io::project::ProjectDocument::open(temporary.path / std::format("run_{}.licht", iteration)));
+            EXPECT_EQ(checkpoint_iterations(snapshot), std::vector<int>{iteration});
+            lfs::core::Scene restored;
+            const auto hydration = snapshot.hydrate(restored);
+            ASSERT_TRUE(hydration) << lfs::format_for_developer(hydration.error());
+            ASSERT_NE(restored.getTrainingModel(), nullptr);
+            if (iteration == 6)
+                EXPECT_LE(restored.getTrainingModel()->size(),
+                          static_cast<size_t>(params.optimization.popspa_target_count));
+        }
+    }
+
+    TEST_F(ProjectCheckpointTrainerInstall, CheckpointRetentionRecreatesUnlinkedProjectAndRejectsConflict) {
+        for (const bool conflict : {false, true}) {
+            SCOPED_TRACE(conflict);
+            lfs::test::licht::TemporaryDirectory temporary;
+            const auto path = temporary.path / "project.licht";
+            auto params = make_tiny_headless_params(temporary.path, 6);
+            params.optimization.save_steps = {1, 3, 5};
+            params.optimization.enable_eval = false;
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            lfs::training::grant_headless_project_saves(trainer, params);
+            bool removed = false;
+            std::vector<std::byte> foreign_bytes;
+            auto& boundary = lfs::training::ControlBoundary::instance();
+            const auto handle = boundary.register_callback(lfs::training::ControlHook::PostStep,
+                                                           [&](const lfs::training::HookContext& context) {
+                                                               if (context.iteration != 2)
+                                                                   return;
+                                                               if (!waitUntil([&] {
+                                                                       const auto metrics = trainer.get_project_snapshot_metrics();
+                                                                       return metrics.last_path == path && !metrics.writer_in_flight;
+                                                                   },
+                                                                              std::chrono::seconds(30)))
+                                                                   return;
+                                                               removed = lfs::core::native_fs::remove(path);
+                                                               if (conflict && removed) {
+                                                                   auto foreign = lfs::test::licht::require_result(lfs::io::project::ProjectDocument::create(
+                                                                       lfs::core::generate_uuid_v4(), 100));
+                                                                   (void)lfs::test::licht::require_result(foreign.save(path));
+                                                                   foreign_bytes = lfs::test::licht::read_file_bytes(path);
+                                                               }
+                                                           });
+            const auto trained = trainer.train();
+            boundary.unregister_callback(lfs::training::ControlHook::PostStep, handle);
+            trainer.shutdown();
+            ASSERT_TRUE(removed);
+            if (conflict) {
+                EXPECT_FALSE(trainer.get_project_snapshot_metrics().last_writer_error.empty());
+                EXPECT_EQ(lfs::test::licht::read_file_bytes(path), foreign_bytes);
+            } else {
+                ASSERT_TRUE(trained) << lfs::format_for_developer(trained.error());
+                auto document = lfs::test::licht::require_result(lfs::io::project::ProjectDocument::open(path));
+                ASSERT_EQ(document.checkpoint_uuids().size(), 1u);
+                const auto bound = lfs::test::licht::require_result(document.bound_checkpoint_uuid());
+                ASSERT_TRUE(bound);
+                const auto* checkpoint = document.find_checkpoint(*bound);
+                ASSERT_NE(checkpoint, nullptr);
+                lfs::test::licht::require_status(checkpoint->visit_stream([](std::istream& stream, std::uint64_t bytes) -> lfs::Result<void> {
+                    const auto header = lfs::core::load_checkpoint_header(stream, bytes);
+                    EXPECT_TRUE(header);
+                    if (header)
+                        EXPECT_EQ(header->iteration, 6);
+                    return {};
+                }));
+                lfs::test::licht::require_status(document.source_reader()->verify_all());
+            }
+        }
+    }
+
     TEST_F(ProjectCheckpointTrainerInstall,
            ConfiguredStepSavesSurviveAnActiveWriter) {
         const auto output_path =
@@ -2969,6 +4036,7 @@ namespace {
 
         auto params = make_tiny_headless_params(output_path, 40);
         params.optimization.save_steps = {10, 20, 30};
+        params.optimization.keep_all_checkpoints = true;
 
         lfs::core::Scene scene;
         ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
@@ -3026,7 +4094,7 @@ namespace {
         auto params = make_tiny_headless_params(
             output_path, iterations);
         params.optimization.save_steps = {1, 2};
-        params.save_project_at_iteration = 2;
+        params.save_project_at_iteration = {2};
 
         lfs::core::Scene scene;
         ASSERT_TRUE(
@@ -3080,7 +4148,7 @@ namespace {
         auto params = make_tiny_headless_params(
             output_path, iterations);
         params.optimization.save_steps = {};
-        params.save_project_at_iteration = 2;
+        params.save_project_at_iteration = {2};
         ASSERT_TRUE(params.save_project_path.empty());
 
         lfs::core::Scene scene;
@@ -3533,6 +4601,406 @@ namespace {
         EXPECT_LT(s2, s1 + s1 / 2);
 
         std::filesystem::remove_all(output_path, ec);
+    }
+
+    lfs::training::AdamConfig popspa_test_adam_config(const lfs::core::param::OptimizationParameters& p, float scene_scale) {
+        lfs::training::AdamConfig config;
+        config.param_lrs = {{"means", p.popspa_means_lr * static_cast<double>(scene_scale)}, {"scaling", p.popspa_scales_lr}, {"rotation", p.popspa_quaternions_lr}, {"opacity", p.popspa_opacities_lr}, {"sh0", p.popspa_sh0_lr}, {"shN", p.popspa_shn_lr}};
+        return config;
+    }
+
+    TEST(CheckpointPOPSpaTest, EveryPhaseRoundTripsAndRejectsIncoherentIterationTransactionally) {
+        using namespace lfs::training;
+        lfs::core::param::TrainingParameters params;
+        auto& p = params.optimization;
+        p.strategy = "mcmc";
+        p.iterations = 2000;
+        p.max_cap = 4;
+        p.enable_sparsity = true;
+        p.popspa_target_count = 4;
+        p.popspa_first_prune_count = 4;
+        p.popspa_sparsify_steps = 2;
+        p.popspa_refine_steps = 2;
+        p.popspa_projection_interval = 1;
+        auto model = make_checkpoint_test_splat(4, lfs::core::Device::CUDA);
+        model->set_scene_scale(2.5f);
+        MCMC strategy(*model);
+        POPSpaController controller;
+        POPSpaController::Config config;
+        config.target_count = 4;
+        config.first_prune_count = 4;
+        config.sparsify_steps = 2;
+        config.refine_steps = 2;
+        config.projection_interval = 1;
+        ASSERT_TRUE(controller.initialize(config, model->opacity_raw(), 2).has_value());
+        auto optimizer = std::make_unique<AdamOptimizer>(*model, popspa_test_adam_config(p, model->get_scene_scale()));
+        optimizer->allocate_gradients();
+        int iteration = static_cast<int>(p.iterations);
+        std::set<POPSpaPhase> observed;
+        for (int guard = 0; guard < 20; ++guard) {
+            observed.insert(controller.phase());
+            std::ostringstream output(std::ios::binary);
+            auto serialized = serialize_checkpoint(output, iteration, strategy, params,
+                                                   nullptr, nullptr, nullptr, &controller, optimizer.get());
+            ASSERT_TRUE(serialized.has_value()) << lfs::format_for_developer(serialized.error());
+            EXPECT_TRUE(lfs::core::has_flag(serialized->header.flags, lfs::core::CheckpointFlags::HAS_POPSPA));
+            auto target_model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA);
+            MCMC target_strategy(*target_model);
+            POPSpaController target_controller;
+            AdamOptimizer target_optimizer(*target_model, AdamConfig{});
+            auto target_params = params;
+            std::istringstream input(output.str(), std::ios::binary);
+            const auto loaded = load_checkpoint(input, output.str().size(), target_strategy, target_params,
+                                                nullptr, nullptr, nullptr, {}, "POPSpa test", nullptr,
+                                                &target_controller, &target_optimizer);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error();
+            EXPECT_EQ(*loaded, iteration);
+            EXPECT_EQ(target_controller.phase(), controller.phase());
+            EXPECT_EQ(target_controller.phase_step(), controller.phase_step());
+            EXPECT_EQ(target_controller.score_view(), controller.score_view());
+            EXPECT_EQ(tensor_fingerprint(target_controller.proxy()), tensor_fingerprint(controller.proxy()));
+            EXPECT_EQ(tensor_fingerprint(target_controller.dual()), tensor_fingerprint(controller.dual()));
+            EXPECT_EQ(tensor_fingerprint(target_model->means()), tensor_fingerprint(model->means()));
+            EXPECT_EQ(tensor_fingerprint(target_model->opacity_raw()), tensor_fingerprint(model->opacity_raw()));
+            for (const auto type : AdamOptimizer::all_param_types()) {
+                EXPECT_EQ(target_optimizer.get_step_count(type), optimizer->get_step_count(type));
+                if (type == ParamType::ShN && model->max_sh_coeffs_rest() == 0)
+                    continue;
+                const auto* source_state = optimizer->get_state(type);
+                const auto* restored_state = target_optimizer.get_state(type);
+                ASSERT_NE(source_state, nullptr);
+                ASSERT_NE(restored_state, nullptr);
+                EXPECT_EQ(tensor_fingerprint(source_state->exp_avg), tensor_fingerprint(restored_state->exp_avg));
+                EXPECT_EQ(tensor_fingerprint(source_state->joint_bounds), tensor_fingerprint(restored_state->joint_bounds));
+            }
+
+            // A valid payload with an incoherent completed-iteration header must not
+            // alter the destination's model, params, controller, or optimizer.
+            std::string invalid = output.str();
+            auto bad_header = serialized->header;
+            ++bad_header.iteration;
+            std::memcpy(invalid.data(), &bad_header, sizeof(bad_header));
+            const auto before = tensor_fingerprint(target_model->means());
+            const auto old_phase = target_controller.phase();
+            const auto old_steps = target_optimizer.get_step_count(ParamType::Means);
+            std::istringstream corrupt(invalid, std::ios::binary);
+            EXPECT_FALSE(load_checkpoint(corrupt, invalid.size(), target_strategy, target_params,
+                                         nullptr, nullptr, nullptr, {}, "invalid POPSpa", nullptr,
+                                         &target_controller, &target_optimizer)
+                             .has_value());
+            EXPECT_EQ(tensor_fingerprint(target_model->means()), before);
+            EXPECT_EQ(target_controller.phase(), old_phase);
+            EXPECT_EQ(target_optimizer.get_step_count(ParamType::Means), old_steps);
+            EXPECT_EQ(target_params.optimization.iterations, p.iterations);
+
+            // Model-only readers still consume and validate both component blocks.
+            auto consume_model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA);
+            MCMC consume_strategy(*consume_model);
+            auto consume_params = params;
+            std::istringstream consume(output.str(), std::ios::binary);
+            EXPECT_TRUE(load_checkpoint(consume, output.str().size(), consume_strategy, consume_params,
+                                        nullptr, nullptr, nullptr)
+                            .has_value());
+            if (controller.phase() == POPSpaPhase::Complete)
+                break;
+            if (controller.phase() == POPSpaPhase::FirstScore || controller.phase() == POPSpaPhase::SecondScore) {
+                ASSERT_TRUE(controller.finish_score_view().has_value());
+            } else if (controller.phase() == POPSpaPhase::FirstPrune || controller.phase() == POPSpaPhase::FinalPrune) {
+                ASSERT_TRUE(controller.accept_prune(model->opacity_raw()).has_value());
+                optimizer = std::make_unique<AdamOptimizer>(*model, popspa_test_adam_config(p, model->get_scene_scale()));
+                optimizer->allocate_gradients();
+            } else {
+                optimizer->zero_grad(iteration + 1);
+                target_optimizer.zero_grad(iteration + 1);
+                for (const auto type : AdamOptimizer::all_param_types()) {
+                    if (type == ParamType::ShN && model->max_sh_coeffs_rest() == 0)
+                        continue;
+                    optimizer->get_grad(type).zero_();
+                }
+                // Alternate a visible and an empty view. The empty resume step
+                // must use restored momentum and advance every resident group,
+                // without backward requesting any gradient buffers.
+                if (controller.phase_step() == 0) {
+                    optimizer->get_grad(ParamType::Means).fill_(0.01f);
+                    target_optimizer.get_grad(ParamType::Means).fill_(0.01f);
+                    optimizer->get_grad(ParamType::Opacity).fill_(0.1f);
+                    target_optimizer.get_grad(ParamType::Opacity).fill_(0.1f);
+                }
+                ASSERT_TRUE(controller.after_backward(model->opacity_raw()).has_value());
+                ASSERT_TRUE(target_controller.after_backward(target_model->opacity_raw()).has_value());
+                optimizer->step(iteration + 1, false);
+                // Intentionally launch back-to-back: the native Adam batch table
+                // must retain each optimizer's entries until its GPU work finishes.
+                target_optimizer.step(iteration + 1, false);
+                ASSERT_TRUE(controller.finish_optimization_step().has_value());
+                ASSERT_TRUE(target_controller.finish_optimization_step().has_value());
+                EXPECT_EQ(tensor_fingerprint(model->means()), tensor_fingerprint(target_model->means()));
+                EXPECT_EQ(tensor_fingerprint(model->opacity_raw()), tensor_fingerprint(target_model->opacity_raw()));
+                EXPECT_EQ(tensor_fingerprint(controller.dual()), tensor_fingerprint(target_controller.dual()));
+                ++iteration;
+            }
+        }
+        EXPECT_EQ(observed.size(), 7u);
+    }
+
+    TEST(CheckpointPOPSpaTest, TensorV1HeaderPaddingIsDeterministic) {
+        const auto tensor = lfs::core::Tensor::zeros({size_t{2}, size_t{1}}, lfs::core::Device::CPU);
+        std::ostringstream first(std::ios::binary), second(std::ios::binary);
+        first << tensor;
+        second << tensor;
+        const auto bytes = first.str();
+        ASSERT_GE(bytes.size(), sizeof(lfs::core::TensorFileHeader));
+        EXPECT_EQ(bytes, second.str());
+        constexpr size_t padding_begin = offsetof(lfs::core::TensorFileHeader, rank) + sizeof(uint16_t);
+        constexpr size_t padding_end = offsetof(lfs::core::TensorFileHeader, numel);
+        for (size_t i = padding_begin; i < padding_end; ++i)
+            EXPECT_EQ(static_cast<unsigned char>(bytes[i]), 0u) << "header padding byte " << i;
+    }
+
+    // Feature bits 0 to 4: the set a build without calibration correction accepts.
+    constexpr uint32_t kFlagsKnownWithoutCalibrationCorrection = 0x1Fu;
+
+    struct CalibrationCorrectionCheckpoints {
+        lfs::core::param::TrainingParameters params;
+        std::unique_ptr<lfs::core::SplatData> model = make_checkpoint_test_splat(4, lfs::core::Device::CUDA);
+        lfs::training::MCMC strategy{*model};
+        lfs::training::CalibrationCorrection warp{5};
+        std::vector<float> values;
+
+        CalibrationCorrectionCheckpoints() {
+            params.optimization.strategy = "mcmc";
+            params.optimization.iterations = 2000;
+            params.optimization.max_cap = 4;
+            params.optimization.calibration_correction = true;
+            values.resize(warp.field().numel());
+            for (size_t i = 0; i < values.size(); ++i)
+                values[i] = 0.01f * static_cast<float>(static_cast<int>(i % 97) - 48);
+            warp.field() = lfs::core::Tensor::from_vector(values, warp.field().shape(), lfs::core::Device::CUDA);
+        }
+
+        std::string write(const bool correction) {
+            auto run = params;
+            run.optimization.calibration_correction = correction;
+            std::ostringstream out(std::ios::binary);
+            auto serialized = lfs::training::serialize_checkpoint(out, 1500, strategy, run, nullptr, nullptr, nullptr,
+                                                                  nullptr, nullptr, &warp);
+            EXPECT_TRUE(serialized.has_value()) << lfs::format_for_developer(serialized.error());
+            return out.str();
+        }
+
+        struct Loaded {
+            std::expected<int, std::string> iteration;
+            std::unique_ptr<lfs::core::SplatData> model;
+            lfs::core::param::TrainingParameters params;
+        };
+
+        Loaded load(const std::string& bytes, lfs::training::CalibrationCorrection* destination) {
+            Loaded loaded{.model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA), .params = params};
+            lfs::training::MCMC target_strategy(*loaded.model);
+            std::istringstream input(bytes, std::ios::binary);
+            loaded.iteration = lfs::training::load_checkpoint(
+                input, bytes.size(), target_strategy, loaded.params, nullptr, nullptr, nullptr, {},
+                "calibration correction test", nullptr, nullptr, nullptr, destination);
+            return loaded;
+        }
+    };
+
+    lfs::core::CheckpointHeader checkpoint_header_of(const std::string& bytes) {
+        lfs::core::CheckpointHeader header{};
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        return header;
+    }
+
+    nlohmann::json optimization_without_calibration_correction(nlohmann::json optimization) {
+        optimization.erase("calibration_correction");
+        return optimization;
+    }
+
+    void expect_same_model(const lfs::core::SplatData& a, const lfs::core::SplatData& b) {
+        ASSERT_EQ(a.size(), b.size());
+        EXPECT_EQ(a.means().to_vector(), b.means().to_vector());
+        EXPECT_EQ(a.sh0().to_vector(), b.sh0().to_vector());
+        EXPECT_EQ(a.scaling_raw().to_vector(), b.scaling_raw().to_vector());
+        EXPECT_EQ(a.rotation_raw().to_vector(), b.rotation_raw().to_vector());
+        EXPECT_EQ(a.opacity_raw().to_vector(), b.opacity_raw().to_vector());
+    }
+
+    TEST(CheckpointCalibrationCorrectionTest, FieldRoundTripsAndOldCheckpointsLoadAsZero) {
+        using namespace lfs::training;
+        lfs::core::param::TrainingParameters params;
+        params.optimization.strategy = "mcmc";
+        params.optimization.iterations = 2000;
+        params.optimization.max_cap = 4;
+        params.optimization.calibration_correction = true;
+        auto model = make_checkpoint_test_splat(4, lfs::core::Device::CUDA);
+        MCMC strategy(*model);
+
+        CalibrationCorrection warp(5);
+        std::vector<float> values(warp.field().numel());
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = 0.01f * static_cast<float>(static_cast<int>(i % 97) - 48);
+        warp.field() = lfs::core::Tensor::from_vector(values, warp.field().shape(), lfs::core::Device::CUDA);
+
+        const auto load = [&](const std::string& bytes, CalibrationCorrection* destination) {
+            auto target_model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA);
+            MCMC target_strategy(*target_model);
+            auto target_params = params;
+            std::istringstream input(bytes, std::ios::binary);
+            return load_checkpoint(input, bytes.size(), target_strategy, target_params, nullptr, nullptr, nullptr, {},
+                                   "calibration correction test", nullptr, nullptr, nullptr, destination);
+        };
+
+        std::ostringstream with_warp(std::ios::binary);
+        auto serialized = serialize_checkpoint(with_warp, 1500, strategy, params, nullptr, nullptr, nullptr, nullptr,
+                                               nullptr, &warp);
+        ASSERT_TRUE(serialized.has_value()) << lfs::format_for_developer(serialized.error());
+        EXPECT_EQ(static_cast<uint32_t>(serialized->header.flags) & ~kFlagsKnownWithoutCalibrationCorrection, 0u);
+
+        CalibrationCorrection restored(5);
+        const auto loaded = load(with_warp.str(), &restored);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        EXPECT_EQ(*loaded, 1500);
+        EXPECT_EQ(restored.field().to_vector(), values);
+
+        // A reader without a warp consumes the block; a different camera count keeps a fresh warp.
+        EXPECT_TRUE(load(with_warp.str(), nullptr).has_value());
+        CalibrationCorrection other_dataset(3);
+        ASSERT_TRUE(load(with_warp.str(), &other_dataset).has_value());
+        EXPECT_EQ(other_dataset.field().to_vector(), std::vector<float>(other_dataset.field().numel(), 0.0f));
+
+        warp.field() = lfs::core::Tensor::zeros({5, 7, 7, 2}, lfs::core::Device::CUDA);
+        std::ostringstream other_grid(std::ios::binary);
+        ASSERT_TRUE(serialize_checkpoint(other_grid, 1500, strategy, params, nullptr, nullptr, nullptr, nullptr,
+                                         nullptr, &warp));
+        ASSERT_TRUE(load(other_grid.str(), &restored));
+        EXPECT_EQ(restored.field().to_vector(), std::vector<float>(values.size(), 0.f));
+
+        // Without the option the checkpoint has no warp block, and loading it resets the field to zero.
+        restored.field().fill_(1.f);
+        params.optimization.calibration_correction = false;
+        std::ostringstream without_warp(std::ios::binary);
+        auto plain = serialize_checkpoint(without_warp, 1500, strategy, params, nullptr, nullptr, nullptr);
+        ASSERT_TRUE(plain.has_value()) << lfs::format_for_developer(plain.error());
+        EXPECT_FALSE(lfs::core::has_flag(plain->header.flags, lfs::core::CheckpointFlags::HAS_CALIBRATION_CORRECTION));
+        EXPECT_LT(without_warp.str().size(), with_warp.str().size());
+        ASSERT_TRUE(load(without_warp.str(), &restored).has_value());
+        EXPECT_EQ(restored.field().to_vector(), std::vector<float>(values.size(), 0.0f));
+    }
+
+    TEST(CheckpointCalibrationCorrectionTest, ReadersWithoutTheFieldSeeTheSameCheckpointAsAPlainRun) {
+        CalibrationCorrectionCheckpoints fixture;
+        const auto with_field = fixture.write(true);
+        const auto plain = fixture.write(false);
+        const auto header = checkpoint_header_of(with_field);
+        const auto plain_header = checkpoint_header_of(plain);
+        EXPECT_EQ(static_cast<uint32_t>(header.flags) & ~kFlagsKnownWithoutCalibrationCorrection, 0u);
+        EXPECT_EQ(header.flags, plain_header.flags);
+        EXPECT_EQ(header.version, plain_header.version);
+
+        // Everything a reader reaches through the header is the plain run's, apart from the option itself.
+        ASSERT_EQ(header.params_json_offset, plain_header.params_json_offset);
+        EXPECT_EQ(with_field.substr(sizeof(header), header.params_json_offset - sizeof(header)),
+                  plain.substr(sizeof(header), plain_header.params_json_offset - sizeof(header)));
+        EXPECT_EQ(plain_header.params_json_offset + plain_header.params_json_size, plain.size());
+        EXPECT_GT(with_field.size(), header.params_json_offset + header.params_json_size);
+        const auto json = nlohmann::json::parse(with_field.substr(header.params_json_offset, header.params_json_size));
+        const auto plain_json = nlohmann::json::parse(plain.substr(plain_header.params_json_offset, plain_header.params_json_size));
+        EXPECT_TRUE(json.at("optimization").at("calibration_correction").get<bool>());
+        EXPECT_EQ(optimization_without_calibration_correction(json.at("optimization")),
+                  optimization_without_calibration_correction(plain_json.at("optimization")));
+        EXPECT_EQ(json.at("dataset"), plain_json.at("dataset"));
+
+        const auto loaded = fixture.load(with_field, nullptr);
+        const auto loaded_plain = fixture.load(plain, nullptr);
+        ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
+        ASSERT_TRUE(loaded_plain.iteration.has_value()) << loaded_plain.iteration.error();
+        EXPECT_EQ(*loaded.iteration, *loaded_plain.iteration);
+        expect_same_model(*loaded.model, *loaded_plain.model);
+        EXPECT_EQ(optimization_without_calibration_correction(loaded.params.optimization.to_json()),
+                  optimization_without_calibration_correction(loaded_plain.params.optimization.to_json()));
+
+        // The model-only readers used to view and convert a project.
+        for (const auto* bytes : {&with_field, &plain}) {
+            std::istringstream input(*bytes, std::ios::binary);
+            auto splat = lfs::core::load_checkpoint_splat_data(input, bytes->size());
+            ASSERT_TRUE(splat.has_value()) << splat.error();
+            expect_same_model(*splat, *loaded_plain.model);
+            std::istringstream params_input(*bytes, std::ios::binary);
+            EXPECT_TRUE(lfs::core::load_checkpoint_params(params_input, bytes->size()).has_value());
+        }
+    }
+
+    TEST(CheckpointCalibrationCorrectionTest, FlaggedLayoutWithBareTensorStillRestoresTheField) {
+        CalibrationCorrectionCheckpoints fixture;
+        const auto with_field = fixture.write(true);
+        const auto current = checkpoint_header_of(with_field);
+
+        // The flagged layout: bit 5 set and the bare tensor between the last state block and the JSON.
+        std::ostringstream tensor(std::ios::binary);
+        tensor << fixture.warp.field();
+        auto header = current;
+        header.flags = header.flags | lfs::core::CheckpointFlags::HAS_CALIBRATION_CORRECTION;
+        std::string flagged = with_field.substr(0, current.params_json_offset) + tensor.str();
+        header.params_json_offset = flagged.size();
+        flagged += with_field.substr(current.params_json_offset, current.params_json_size);
+        std::memcpy(flagged.data(), &header, sizeof(header));
+
+        for (const std::string* bytes : std::array<const std::string*, 2>{&with_field, &flagged}) {
+            std::istringstream input(*bytes, std::ios::binary);
+            EXPECT_TRUE(lfs::training::checkpoint_has_calibration_correction(input, bytes->size(), checkpoint_header_of(*bytes)));
+            lfs::training::CalibrationCorrection restored(5);
+            const auto loaded = fixture.load(*bytes, &restored);
+            ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
+            EXPECT_EQ(restored.field().to_vector(), fixture.values);
+            EXPECT_TRUE(fixture.load(*bytes, nullptr).iteration.has_value());
+        }
+        const auto plain = fixture.write(false);
+        std::istringstream plain_input(plain, std::ios::binary);
+        EXPECT_FALSE(lfs::training::checkpoint_has_calibration_correction(plain_input, plain.size(), checkpoint_header_of(plain)));
+    }
+
+    TEST(CheckpointCalibrationCorrectionTest, DamagedBlockLoadsTheModelWithAZeroField) {
+        CalibrationCorrectionCheckpoints fixture;
+        const auto with_field = fixture.write(true);
+        const auto header = checkpoint_header_of(with_field);
+        const auto reference = fixture.load(fixture.write(false), nullptr);
+        ASSERT_TRUE(reference.iteration.has_value()) << reference.iteration.error();
+        const size_t length_at = header.params_json_offset + header.params_json_size + sizeof(uint32_t);
+        const size_t tensor_at = length_at + sizeof(uint64_t);
+
+        const auto with_length = [&](const uint64_t length) {
+            auto bytes = with_field;
+            std::memcpy(bytes.data() + length_at, &length, sizeof(length));
+            return bytes;
+        };
+        auto bad_tensor = with_field;
+        bad_tensor[tensor_at] ^= 0x5A;
+        const uint64_t tensor_bytes = with_field.size() - tensor_at;
+        const std::vector<std::pair<std::string, std::string>> cases = {
+            {"cut short", with_field.substr(0, with_field.size() - 64)},
+            {"length past the end", with_length(tensor_bytes + 1)},
+            {"length shorter than the tensor", with_length(tensor_bytes - 4)},
+            {"damaged tensor header", bad_tensor},
+        };
+        for (const auto& [name, bytes] : cases) {
+            SCOPED_TRACE(name);
+            std::vector<std::string> warnings;
+            const auto token = lfs::core::Logger::get().add_log_handler(
+                [&warnings](const lfs::core::LogLevel level, const lfs::core::SourceSite&, const std::string_view message) {
+                    if (level == lfs::core::LogLevel::Warn && message.find("Calibration correction") != std::string_view::npos)
+                        warnings.emplace_back(message);
+                });
+            lfs::training::CalibrationCorrection restored(5);
+            restored.field().fill_(1.f);
+            const auto loaded = fixture.load(bytes, &restored);
+            lfs::core::Logger::get().remove_log_handler(token);
+            ASSERT_TRUE(loaded.iteration.has_value()) << loaded.iteration.error();
+            EXPECT_EQ(*loaded.iteration, 1500);
+            expect_same_model(*loaded.model, *reference.model);
+            EXPECT_TRUE(loaded.params.optimization.calibration_correction);
+            EXPECT_EQ(restored.field().to_vector(), std::vector<float>(fixture.values.size(), 0.0f));
+            EXPECT_EQ(warnings.size(), 1u);
+        }
     }
 
 } // namespace

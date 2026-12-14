@@ -27,14 +27,22 @@ from . import (
     scene as scene,
     scripts as scripts,
     selection as selection,
+    shaders as shaders,
     ui as ui,
     undo as undo
+)
+from .scene import (
+    cancel_collision as cancel_collision,
+    export_collision as export_collision,
+    generate_collision as generate_collision,
+    get_collision_state as get_collision_state,
+    set_walk_settings as set_walk_settings
 )
 
 
 class Error(RuntimeError):
     """
-    Base class for every typed LichtFeld error crossing the Python boundary. Derives RuntimeError for backward compatibility. Carries .code, .domain, .user_message, .operation_id, .retryable, .details, and .context.
+    Base class for every typed LichtFeld error crossing the Python boundary. Derives RuntimeError for backward compatibility. Carries .code, .domain, .user_message, .operation_id, .retryable, .details, and .context. Presentation fields .message_key and .message_details are included when provided.
     """
 
 class InvalidArgumentError(Error, ValueError):
@@ -69,6 +77,8 @@ class OperatorResult(enum.Enum):
 
 class ProjectOpenOutcome(enum.Enum):
     OPENED = 0
+
+    DEFERRED = 2
 
     RECOVERY_PROMPT_PENDING = 1
 
@@ -245,6 +255,9 @@ def finish_reason() -> str | None:
 def trainer_error() -> str | None:
     """Get trainer error message"""
 
+def trainer_error_key() -> str | None:
+    """Get the optional localization key for the trainer error message"""
+
 def prepare_training_from_scene() -> None:
     """Initialize trainer from existing scene cameras and point cloud"""
 
@@ -331,6 +344,11 @@ def project_clean(destination: str = '', expected_commit: str = '') -> bool:
     Clean the active saved project in the background, preserving its current resume point
     """
 
+def project_write_training_copy(destination: str, progress: object | None = None, cancel: object | None = None) -> io.DatasetEmbedResult:
+    """
+    Write a new untrained project from the pending parameters with the loaded dataset embedded; it blocks, so call it off the UI thread
+    """
+
 def project_is_dirty() -> bool:
     """Return whether the active project has unsaved chapters"""
 
@@ -394,7 +412,7 @@ def switch_to_edit_mode() -> None:
 def apple_reframe_available() -> bool:
     """Whether Apple photo reconstruction is ready on this Mac"""
 
-def load_file(path: str, is_dataset: bool = False, output_path: str = '', init_path: str = '', centralize_dataset: str = 'off', max_width: int | None = None, apply_auto_crop: bool = False, min_track_length: int | None = None, stop_training: bool = False, discard_changes: bool = False, replace: bool = False) -> None:
+def load_file(path: str, is_dataset: bool = False, output_path: str = '', init_path: str = '', centralize_dataset: str = 'off', max_width: int | None = None, apply_auto_crop: bool = False, min_track_length: int | None = None, stop_training: bool = False, discard_changes: bool = False, replace: bool = False, images_folder: str = '') -> None:
     """Load a file (PLY, checkpoint) or dataset into the scene."""
 
 def load_files(paths: Sequence[str], stop_training: bool = False, discard_changes: bool = False, replace: bool = False, _user_batch: bool = False) -> None:
@@ -481,6 +499,11 @@ def trainer_is_gut_enabled() -> bool:
 def trainer_max_gaussians() -> int:
     """Get maximum number of gaussians"""
 
+def trainer_densification_vram() -> dict | None:
+    """
+    Gaussians that fit in VRAM and the VRAM each new one takes, as of the last refine (None before the first)
+    """
+
 def trainer_num_splats() -> int:
     """Get current number of splats"""
 
@@ -507,6 +530,22 @@ def set_node_visibility(name: str, visible: bool) -> None:
 
 def set_camera_training_enabled(name: str, enabled: bool) -> None:
     """Enable or disable a camera for training by name"""
+
+def remove_disabled_cameras(camera_group_id: int) -> int:
+    """Remove disabled direct camera children and return their count"""
+
+def camera_selection_start(operation: str, camera_group_id: int, percentage: float = 25.0, every_n: int = 2, overlap: float = 65.0, coverage: float = 40.0, cropbox_id: int = 0, sharpness_threshold: float = 10.0) -> dict:
+    """
+    Start a cancellable camera-group selection job. Blurry selects enabled cameras visually without changing training flags; other operations update training selection on completion.
+    """
+
+def camera_selection_status() -> dict:
+    """Return the camera-selection job status without changing the scene."""
+
+def camera_selection_cancel() -> bool:
+    """
+    Request cancellation. Returns true only when a running job accepted the request.
+    """
 
 def remove_node(name: str, keep_children: bool = False) -> None:
     """Remove a scene node by name"""
@@ -621,8 +660,30 @@ def free_icon(texture_id: int) -> None:
 def reset_camera() -> None:
     """Reset the active view's camera."""
 
+def set_vr_active(active: bool) -> None:
+    """
+    Enter or exit VR viewing; raises RuntimeError with the VR status when VR is unavailable
+    """
+
+def detect_vr() -> None:
+    """Look again for a VR headset that was connected after startup"""
+
+def recenter_vr() -> None:
+    """Put the VR view back at the desktop camera"""
+
 def focus_selection() -> bool:
     """Frame the selection or the whole scene in the active view."""
+
+def go_home() -> None:
+    """Move the active viewport to its home view"""
+
+def set_home() -> None:
+    """Make the active viewport's current view its home view"""
+
+def reset_home() -> None:
+    """
+    Restore the default home view of the active viewport and move the camera there
+    """
 
 def get_camera_navigation_mode() -> str:
     """
@@ -632,11 +693,38 @@ def get_camera_navigation_mode() -> str:
 def set_camera_navigation_mode(mode: str) -> None:
     """Set the active camera navigation mode"""
 
+def get_new_project_navigation_up_axis() -> str:
+    """Get the navigation vertical used only for new projects"""
+
+def get_new_project_align_grid() -> bool:
+    """
+    Get whether new projects start with a grid perpendicular to their navigation vertical
+    """
+
+def set_new_project_navigation_defaults(axis: str, align_grid: bool) -> None:
+    """Set new-project defaults without modifying the current project"""
+
+def get_navigation_up_axis() -> str:
+    """Get the project navigation vertical: legacy_y or data_z"""
+
+def set_navigation_up_axis(axis: str, align_grid: bool = False) -> None:
+    """
+    Set the project navigation vertical without transforming scene data or camera poses; optionally align both panel grids
+    """
+
 def get_camera_view_snap_enabled() -> bool:
     """Check whether camera axis-view snapping is enabled"""
 
 def set_camera_view_snap_enabled(enabled: bool) -> None:
     """Enable or disable camera axis-view snapping"""
+
+def get_zoom_toward_cursor_enabled() -> bool:
+    """Check whether camera zoom moves toward the point under the cursor"""
+
+def set_zoom_toward_cursor_enabled(enabled: bool) -> None:
+    """
+    Enable or disable zooming toward the point under the cursor instead of the view center
+    """
 
 def file_associations_status() -> list:
     """
@@ -659,6 +747,9 @@ def get_graphics_capabilities() -> dict:
 
 def get_vulkan_capabilities() -> dict:
     """Deprecated alias for get_graphics_capabilities"""
+
+def toggle_side_dock(side: str) -> None:
+    """Toggle the left or right side dock."""
 
 def toggle_ui() -> None:
     """Toggle UI overlay visibility"""
@@ -687,6 +778,18 @@ def set_render_mode(mode: RenderMode) -> None:
 
 def is_orthographic() -> bool:
     """Check if orthographic projection is active"""
+
+def get_viewport_display_mode() -> str:
+    """Get viewport display mode: rgb, depth, or normal"""
+
+def set_viewport_display_mode(mode: str) -> None:
+    """Set viewport display mode independently of the selector visibility"""
+
+def get_render_mode_controls_open() -> bool:
+    """Return whether the viewport render-mode selector is open."""
+
+def set_render_mode_controls_open(open: bool) -> None:
+    """Open or close the render-mode selector without changing the view"""
 
 def get_depth_view() -> bool:
     """Check if depth-map view is active"""
@@ -857,12 +960,12 @@ class Tensor:
 
     @overload
     @staticmethod
-    def arange(end: float) -> Tensor:
+    def arange(end: int | float, *, device: str = 'cuda', dtype: str = 'float32') -> Tensor:
         """Create 1D tensor with values from 0 to end"""
 
     @overload
     @staticmethod
-    def arange(start: float, end: float, step: float = 1.0, device: str = 'cuda', dtype: str = 'float32') -> Tensor:
+    def arange(start: int | float, end: int | float, step: int | float = 1, device: str = 'cuda', dtype: str = 'float32') -> Tensor:
         """Create 1D tensor with values from start to end"""
 
     @staticmethod
@@ -1673,6 +1776,29 @@ def render_view_u8(rotation: Tensor, translation: Tensor, width: int, height: in
         CPU uint8 Tensor [H, W, 3] RGB image, or None if no active visualizer scene is available
     """
 
+def render_lightfield_view_u8(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0, shift_x: float = 0.0, near_distance: float = 0.0, far_distance: float = 100000.0) -> Tensor | None:
+    """
+    Render a parallel off-axis perspective view for light-field quilts.
+
+    rotation is a [3, 3] camera-to-world rotation and translation is a [3] world
+    position, using the visualizer camera convention. fov is vertical degrees
+    (default: 60).
+    shift_x offsets the principal point horizontally in pixels; positive values
+    move the principal point right. near_distance and far_distance clip Gaussian
+    centers by camera-space forward distance, not the tails of individual splats.
+
+    Selection highlights are hidden. Projection, clipping, splat scale and editor
+    visualization overrides are local to this render; the viewport settings and
+    model are not changed. Other current render settings, such as background and
+    appearance, are retained. Rendering is dispatched to the viewer thread when
+    necessary.
+
+    Returns a CPU uint8 Tensor [H, W, 3] RGB image, or None when there is no renderable
+    scene, arguments are invalid, or rendering fails. Width and height must be
+    1-2048, fov must be 1-120, shift_x must be finite, and clipping distances must
+    be finite with 0 <= near_distance < far_distance.
+    """
+
 def compute_screen_positions(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0) -> Tensor | None:
     """
     Compute screen positions of all Gaussians for a given camera view.
@@ -1709,7 +1835,7 @@ def get_camera() -> CameraState | None:
     Get current viewport camera state (eye, target, up, fov) or None if unavailable.
     """
 
-def set_camera(eye: tuple[float, float, float], target: tuple[float, float, float], up: tuple[float, float, float] = (0.0, 1.0, 0.0)) -> None:
+def set_camera(eye: tuple[float, float, float], target: tuple[float, float, float], up: tuple[float, float, float] = (0.0, 1.0, 0.0), panel: str = 'main') -> None:
     """
     Move the viewport camera to look from eye toward target.
 
@@ -1717,6 +1843,8 @@ def set_camera(eye: tuple[float, float, float], target: tuple[float, float, floa
         eye: camera position (x, y, z).
         target: look-at target (x, y, z).
         up: world up vector (default (0, 1, 0)).
+        panel: 'main' (default), 'left', or 'right'. Every panel moves the active
+            view; use lf.ui.screen.set_view_camera for a specific screen view.
     """
 
 def set_camera_fov(fov: float) -> None:
@@ -2213,6 +2341,12 @@ class OptimizationParams:
     def get(self, name: str) -> object:
         """Get property value by name"""
 
+    def builtin_default(self, name: str) -> object:
+        """Get the built-in default for the active method and step scaling"""
+
+    def set_scaled_iterations(self, target: int) -> None:
+        """Set the iteration limit and rescale its schedule together"""
+
     def set(self, name: str, value: object) -> None:
         """Set property value by name"""
 
@@ -2326,11 +2460,34 @@ class OptimizationParams:
     def cropbox_loss_weight(self, arg: float, /) -> None: ...
 
     @property
+    def cropbox_growth_inside(self) -> float:
+        """Share of new splats placed inside the active crop box"""
+
+    @cropbox_growth_inside.setter
+    def cropbox_growth_inside(self, arg: float, /) -> None: ...
+
+    @property
     def lambda_dssim(self) -> float:
         """Weight for structural similarity loss"""
 
     @lambda_dssim.setter
     def lambda_dssim(self, arg: float, /) -> None: ...
+
+    @property
+    def color_variance_weight(self) -> float:
+        """
+        Reduces noise in stochastic rendering by aligning visible splat colors; 0 disables
+        """
+
+    @color_variance_weight.setter
+    def color_variance_weight(self, arg: float, /) -> None: ...
+
+    @property
+    def color_variance_warmup_iters(self) -> int:
+        """Completed training iterations before color variance starts"""
+
+    @color_variance_warmup_iters.setter
+    def color_variance_warmup_iters(self, arg: int, /) -> None: ...
 
     @property
     def sh_degree(self) -> int:
@@ -2381,6 +2538,15 @@ class OptimizationParams:
     def eval_flip(self, arg: bool, /) -> None: ...
 
     @property
+    def eval_green_infill(self) -> bool:
+        """
+        Also score with opaque green filling the inside of a mesh, so a see-through surface loses score
+        """
+
+    @eval_green_infill.setter
+    def eval_green_infill(self, arg: bool, /) -> None: ...
+
+    @property
     def eval_mask(self) -> str:
         """
         Scores only part of each evaluated image (a mesh, a box, the crop box, a mask folder, a depth range, points or a splat); training is not affected
@@ -2390,11 +2556,13 @@ class OptimizationParams:
     def eval_mask(self, arg: str, /) -> None: ...
 
     @property
-    def eval_mask_invert(self) -> bool:
-        """Scores the pixels outside the evaluation mask instead"""
+    def eval_mask_report(self) -> str:
+        """
+        Pixel sets scored with the evaluation mask, comma list of mask, unmasked and inverted; the first is the headline set, whose scores go to metrics.csv, the log and the training panel. Empty: the mask
+        """
 
-    @eval_mask_invert.setter
-    def eval_mask_invert(self, arg: bool, /) -> None: ...
+    @eval_mask_report.setter
+    def eval_mask_report(self, arg: str, /) -> None: ...
 
     @property
     def eval_mask_opacity(self) -> float:
@@ -2482,10 +2650,112 @@ class OptimizationParams:
 
     @property
     def enable_sparsity(self) -> bool:
-        """Enable sparsity optimization"""
+        """Run POPSpa sparsification after training"""
 
     @enable_sparsity.setter
     def enable_sparsity(self, arg: bool, /) -> None: ...
+
+    @property
+    def popspa_target_count(self) -> int: ...
+
+    @popspa_target_count.setter
+    def popspa_target_count(self, arg: int, /) -> None: ...
+
+    @property
+    def popspa_first_prune_count(self) -> int: ...
+
+    @popspa_first_prune_count.setter
+    def popspa_first_prune_count(self, arg: int, /) -> None: ...
+
+    @property
+    def popspa_sparsify_steps(self) -> int: ...
+
+    @popspa_sparsify_steps.setter
+    def popspa_sparsify_steps(self, arg: int, /) -> None: ...
+
+    @property
+    def popspa_refine_steps(self) -> int: ...
+
+    @popspa_refine_steps.setter
+    def popspa_refine_steps(self, arg: int, /) -> None: ...
+
+    @property
+    def popspa_projection_interval(self) -> int: ...
+
+    @popspa_projection_interval.setter
+    def popspa_projection_interval(self, arg: int, /) -> None: ...
+
+    @property
+    def popspa_seed(self) -> int: ...
+
+    @popspa_seed.setter
+    def popspa_seed(self, arg: int, /) -> None: ...
+
+    @property
+    def popspa_rho(self) -> float: ...
+
+    @popspa_rho.setter
+    def popspa_rho(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_erank_weight(self) -> float: ...
+
+    @popspa_erank_weight.setter
+    def popspa_erank_weight(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_thin_scale_weight(self) -> float: ...
+
+    @popspa_thin_scale_weight.setter
+    def popspa_thin_scale_weight(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_erank_epsilon(self) -> float: ...
+
+    @popspa_erank_epsilon.setter
+    def popspa_erank_epsilon(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_means_lr(self) -> float: ...
+
+    @popspa_means_lr.setter
+    def popspa_means_lr(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_scales_lr(self) -> float: ...
+
+    @popspa_scales_lr.setter
+    def popspa_scales_lr(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_opacities_lr(self) -> float: ...
+
+    @popspa_opacities_lr.setter
+    def popspa_opacities_lr(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_quaternions_lr(self) -> float: ...
+
+    @popspa_quaternions_lr.setter
+    def popspa_quaternions_lr(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_sh0_lr(self) -> float: ...
+
+    @popspa_sh0_lr.setter
+    def popspa_sh0_lr(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_shn_lr(self) -> float: ...
+
+    @popspa_shn_lr.setter
+    def popspa_shn_lr(self, arg: float, /) -> None: ...
+
+    @property
+    def popspa_ssim_weight(self) -> float: ...
+
+    @popspa_ssim_weight.setter
+    def popspa_ssim_weight(self, arg: float, /) -> None: ...
 
     @property
     def mip_filter(self) -> bool:
@@ -2493,6 +2763,24 @@ class OptimizationParams:
 
     @mip_filter.setter
     def mip_filter(self, arg: bool, /) -> None: ...
+
+    @property
+    def pose_opt(self) -> bool:
+        """
+        Refine the training camera poses during training; the refined poses replace the cameras' own
+        """
+
+    @pose_opt.setter
+    def pose_opt(self, arg: bool, /) -> None: ...
+
+    @property
+    def calibration_correction(self) -> bool:
+        """
+        Fits a small, smooth warp to every training photo that absorbs what the calibration missed (rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step count; evaluation scores each held-out view as rendered and, in addition, after aligning the render to the photo.
+        """
+
+    @calibration_correction.setter
+    def calibration_correction(self, arg: bool, /) -> None: ...
 
     @property
     def ppisp(self) -> bool:
@@ -2726,6 +3014,15 @@ class OptimizationParams:
     def save_steps(self) -> list[int]:
         """List of iterations at which to save the project (project.licht)"""
 
+    @property
+    def keep_all_checkpoints(self) -> bool:
+        """
+        Keep every training checkpoint; otherwise replace the superseded checkpoint and preserve existing history
+        """
+
+    @keep_all_checkpoints.setter
+    def keep_all_checkpoints(self, arg: bool, /) -> None: ...
+
     def add_save_step(self, step: int) -> None:
         """Add a save step (ignored if duplicate)"""
 
@@ -2792,6 +3089,12 @@ class DatasetParams:
         """Subfolder name containing images"""
 
     @property
+    def init_path(self) -> str:
+        """
+        Training initialization file; empty when training starts from the dataset's points
+        """
+
+    @property
     def test_every(self) -> int:
         """Use every Nth image for testing"""
 
@@ -2832,6 +3135,34 @@ class DatasetParams:
 
     @use_16bit_color.setter
     def use_16bit_color(self, arg: bool, /) -> None: ...
+
+    @property
+    def sharpen_kernel(self) -> str:
+        """Training image sharpening filter: 'usm', 'laplacian4' or 'laplacian8'"""
+
+    @sharpen_kernel.setter
+    def sharpen_kernel(self, arg: str, /) -> None: ...
+
+    @property
+    def sharpen_amount(self) -> float:
+        """Strength of training image sharpening, 0 to 5; 0 turns it off"""
+
+    @sharpen_amount.setter
+    def sharpen_amount(self, arg: float, /) -> None: ...
+
+    @property
+    def sharpen_radius(self) -> float:
+        """Blur sigma of the usm kernel in pixels of the resized image, 0.3 to 10"""
+
+    @sharpen_radius.setter
+    def sharpen_radius(self, arg: float, /) -> None: ...
+
+    @property
+    def sharpen_threshold(self) -> float:
+        """Luma differences below this value (0 to 1) stay unsharpened"""
+
+    @sharpen_threshold.setter
+    def sharpen_threshold(self, arg: float, /) -> None: ...
 
     @property
     def centralize_dataset(self) -> str:
@@ -2958,8 +3289,10 @@ def build_splat_lod_hierarchy(source: object | None = None, ratio: float = 0.5, 
     Build a script-side multi-level LOD hierarchy from SplatData or a scene node.
     """
 
-def detect_dataset_info(path: str) -> DatasetInfo:
-    """Detect dataset information from a directory path"""
+def detect_dataset_info(path: str, images_path: str | None = None) -> DatasetInfo:
+    """
+    Detect dataset information from a directory path; images_path replaces the detected images folder
+    """
 
 def is_dataset_path(path: str) -> bool:
     """Check whether a path can be treated as a dataset source"""
@@ -2995,4 +3328,14 @@ class CheckpointParams:
 def read_checkpoint_params(path: str) -> CheckpointParams | None:
     """Read training parameters from a checkpoint (None if failed)"""
 
-__all__: tuple = ('context', 'gaussians', 'session', 'get_scene', 'Tensor', 'Hook', 'ScopedHandler', 'SplatSimplifyResult', 'SplatSimplifyMergeTree', 'on_training_start', 'on_iteration_start', 'on_post_step', 'on_pre_optimizer_step', 'on_training_end', 'mesh_to_splat', 'is_mesh2splat_active', 'get_mesh2splat_progress', 'get_mesh2splat_stage', 'get_mesh2splat_error', 'simplify_splats', 'simplify_splat_data_with_history', 'build_splat_lod_hierarchy', 'cancel_splat_simplify', 'is_splat_simplify_active', 'get_splat_simplify_progress', 'get_splat_simplify_stage', 'get_splat_simplify_error', 'on_frame', 'stop_animation', 'on_scene_time', 'clear_scene_time', 'run', 'list_scene', 'mat4', 'colormap', 'help', 'scene', 'io', 'media', 'packages', 'mcp')
+def detect_scene_apriltags(family: str = 'tag36h11', min_views: int = 2, min_parallax_deg: float = 1.5, max_reprojection_error_px: float = 3.0, max_hamming: int = 1, min_decision_margin: float = 25.0, active_cameras_only: bool = False, max_image_width: int = 0) -> dict:
+    """
+    Detect and triangulate AprilTags from a background editor script; viewer-thread calls are rejected
+    """
+
+def scale_scene_by_apriltags(constraints: Sequence[tuple[int, int, float]], family: str = 'tag36h11', inlier_relative_threshold: float = 0.02, inlier_absolute_threshold: float = 0.0, min_inliers: int = 1, min_inlier_ratio: float = 0.5, min_views: int = 2, min_parallax_deg: float = 1.5, max_reprojection_error_px: float = 3.0, max_hamming: int = 1, min_decision_margin: float = 25.0, active_cameras_only: bool = False, max_image_width: int = 0, manifest_path: str = '', apply_to_scene: bool = True, targets: Sequence[str] = []) -> dict:
+    """
+    Calibrate the complete scene from a background editor script. Explicit targets allow partial scaling; viewer-thread calls are rejected
+    """
+
+__all__: tuple = ('context', 'gaussians', 'session', 'get_scene', 'Tensor', 'Hook', 'ScopedHandler', 'SplatSimplifyResult', 'SplatSimplifyMergeTree', 'on_training_start', 'on_iteration_start', 'on_post_step', 'on_pre_optimizer_step', 'on_training_end', 'mesh_to_splat', 'is_mesh2splat_active', 'get_mesh2splat_progress', 'get_mesh2splat_stage', 'get_mesh2splat_error', 'simplify_splats', 'simplify_splat_data_with_history', 'build_splat_lod_hierarchy', 'cancel_splat_simplify', 'is_splat_simplify_active', 'get_splat_simplify_progress', 'get_splat_simplify_stage', 'get_splat_simplify_error', 'on_frame', 'stop_animation', 'on_scene_time', 'clear_scene_time', 'run', 'list_scene', 'mat4', 'colormap', 'help', 'scene', 'io', 'media', 'packages', 'mcp', 'shaders')

@@ -8,7 +8,14 @@ target_link_libraries(lfs_geometry_camera PUBLIC lfs_core)
 set_target_properties(lfs_geometry_camera PROPERTIES POSITION_INDEPENDENT_CODE ON)
 lfs_add_gpu_program(lfs_geometry_camera geometry_camera_program SOURCE ops/geometry_camera.slang COMPUTE setup collect
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/shaders/gsplat_common.slangh"
-            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh")
+            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh"
+            "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")
+
+add_library(lfs_roi_masks STATIC ops/roi_masks.cpp)
+target_include_directories(lfs_roi_masks PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(lfs_roi_masks PUBLIC lfs_core glm::glm)
+set_target_properties(lfs_roi_masks PROPERTIES POSITION_INDEPENDENT_CODE ON)
+lfs_add_gpu_program(lfs_roi_masks roi_masks_program SOURCE ops/roi_masks.slang COMPUTE reject)
 
 if(LFS_HAS_CUDA)
 # Add fastlfs backend
@@ -28,6 +35,8 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/l1_loss.cu
     kernels/ssim_reduction.cu
     kernels/regularization.cu
+    kernels/effective_rank_regularization.cu
+    kernels/popspa.cu
     kernels/bilateral_grid_forward.cu
     kernels/bilateral_grid_backward.cu
     kernels/bilateral_grid_tv.cu
@@ -35,6 +44,8 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/pruning_kernels.cu
     kernels/mcmc_kernels.cu
     kernels/mrnf_kernels.cu
+    kernels/mrnf_growth_kernels.cu
+    kernels/mrnf_retire_kernels.cu
     kernels/densification_kernels.cu
     kernels/morton_reorder_kernels.cu
     kernels/grad_alpha.cu
@@ -46,7 +57,8 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/image_kernels.cu
     kernels/mesh_mask.cu
     kernels/mask_preprocess.cu
-    kernels/sparsity_optimizer_kernels.cu
+    kernels/camera_pose.cu
+    kernels/calibration_correction.cu
 )
 
 # Create CUDA kernels library
@@ -95,6 +107,7 @@ add_subdirectory(depth_anchor)
 
 # Optimizer sources
 set(TRAINING_NEW_SOURCES
+    ops/ray_depth.cpp
     optimizer/adam_optimizer.cpp
     sh_value_codec.cpp
     sh_value_storage.cpp
@@ -103,17 +116,29 @@ set(TRAINING_NEW_SOURCES
     optimizer/scheduler.cpp
     losses/regularization.cpp
     ops/blob.cpp
+    ops/mcmc_portable.cpp
+    ops/mrnf_portable.cpp
     ops/structure.cpp
     ops/registry.cpp
+    ops/table_hip.cpp
+    $<$<BOOL:${LFS_TENSOR_HIP}>:ops/extra_loss_hip.cpp>
     $<$<BOOL:${LFS_TENSOR_VULKAN}>:ops/table_vulkan.cpp>
     $<$<NOT:$<BOOL:${LFS_TENSOR_VULKAN}>>:ops/table_backend_unavailable.cpp>
     ops/requirements.cpp
     ops/fast_services.cpp
     ops/gsplat_services.cpp
+    losses/effective_rank_regularization.cpp
+    ops/popspa.cpp
+    ops/calibration_portable.cpp
+    ops/blur_ssim_portable.cpp
+    ops/mrnf_growth_portable.cpp
     losses/mask_loss.cpp
     strategies/strategy_utils.cpp
+    strategies/postprocess_compaction.cpp
     strategies/mcmc.cpp
     strategies/mrnf.cpp
+    strategies/mrnf_growth.cpp
+    strategies/mrnf_retire.cpp
     strategies/blob_seeding.cpp
     strategies/strategy_factory.cpp
     strategies/improved_gs_plus.cpp
@@ -121,9 +146,13 @@ set(TRAINING_NEW_SOURCES
     components/bilateral_grid.cpp
     components/ppisp.cpp
     components/ppisp_controller_pool.cpp
+    components/calibration_correction.cpp
+    components/camera_pose_refinement.cpp
     components/ppisp_file.cpp
-    components/sparsity_optimizer.cpp
+    components/popspa_controller.cpp
     control/command_api.cpp
+    metrics/compare_images.cpp
+    metrics/eval_image_labels.cpp
     metrics/eval_mask.cpp
     metrics/mesh_mask.cpp
     metrics/flip.cpp
@@ -134,6 +163,8 @@ set(TRAINING_NEW_SOURCES
         progress.cpp
         training_cropbox_mask.cpp
         trainer.cpp
+        trainer_popspa.cpp
+        noise_infill.cpp
         normal_auto_generate.cpp
         vram_ledger.cpp
         perf_bench.cpp
@@ -162,6 +193,8 @@ if(LFS_HAS_CUDA)
         ops/refine_cuda.cpp
         rasterization/fast_rasterizer_cuda.cpp
         rasterization/gsplat_rasterizer_cuda.cpp
+        rasterization/pop_scores_cuda.cpp
+        ops/popspa_cuda.cpp
         kernels/ppisp_controller.cu
     )
 else()
@@ -249,7 +282,19 @@ endif()
 
 # lfs_training - Training module with optimizer
 add_library(lfs_training STATIC ${TRAINING_NEW_SOURCES})
-target_link_libraries(lfs_training PRIVATE lfs_geometry_camera)
+target_link_libraries(lfs_training PRIVATE lfs_geometry_camera lfs_roi_masks)
+lfs_add_gpu_program(lfs_training ray_depth_program SOURCE ops/ray_depth.slang COMPUTE propose commit
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")
+lfs_add_gpu_program(lfs_training popspa_program SOURCE ops/popspa.slang COMPUTE fold split shifted proxy penalty effective_rank export_float64
+    DEPENDS "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")
+lfs_add_gpu_program(lfs_training calibration_program SOURCE ops/calibration.slang COMPUTE resample accumulate update clear_outside follow)
+# The blur-tolerant SSIM: one program per blur radius, so every tap loop has a fixed length.
+foreach(_blur_radius RANGE 1 5)
+    lfs_add_gpu_program(lfs_training blur_ssim_r${_blur_radius}_program SOURCE ops/blur_ssim.slang
+        COMPUTE blur_forward blur_forward_masked blur_reduce blur_branch blur_branch_masked blur_gradient blur_gradient_masked
+        DEFINES LFS_BLUR_RADIUS=${_blur_radius} RELAXED_MATH)
+endforeach()
+lfs_add_gpu_program(lfs_training mrnf_growth_program SOURCE ops/mrnf_growth.slang COMPUTE fold_view mean_view fold_need blend_peak covered_factor retire_key)
 
 target_include_directories(lfs_training
     PUBLIC
@@ -281,6 +326,7 @@ target_link_libraries(lfs_training
     PRIVATE
         lfs_preprocessing       # MoGe-2 normal auto-generate
         lfs_python_utils
+        lfs_rendering           # Mesh2Splat for mesh initialization
 )
 if(LFS_TENSOR_VULKAN)
     add_subdirectory(vulkan)

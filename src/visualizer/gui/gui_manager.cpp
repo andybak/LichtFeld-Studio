@@ -11,14 +11,18 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/resource_messages.hpp"
 #include "diagnostics/vram_ledger_model.hpp"
 #include "diagnostics/vram_profiler.hpp"
+#include "gui/assisted_masking.hpp"
 #include "gui/camera_thumbnail_policy.hpp"
 #include "gui/frustum_overlay_key.hpp"
+#include "gui/guide_segment_clipping.hpp"
 #include "gui/import_error.hpp"
 #include "gui/rmlui/elements/node_canvas_element.hpp"
+#include "gui/utils/native_drag_scheduler.hpp"
 #include "gui/viewport_gizmo_geometry.hpp"
 #include "gui/volume_guide_visibility.hpp"
 #include "ipc/view_context.hpp"
@@ -26,6 +30,8 @@
 #include "visualizer/nodes/modifier_manager.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include "core/legacy_settings_migration.hpp"
+#include "core/persisted_settings.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/user_paths.hpp"
@@ -67,9 +73,11 @@
 #include "input/sdl_key_mapping.hpp"
 #include "internal/resource_paths.hpp"
 #include "tools/align_tool.hpp"
+#include "tools/scale_distance_tool.hpp"
 
 #include "core/camera_metrics.hpp"
 #include "core/data_loading_service.hpp"
+#include "core/environment_math.hpp"
 #include "core/events.hpp"
 #include "core/parameters.hpp"
 #include "core/scene.hpp"
@@ -124,6 +132,8 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -134,6 +144,22 @@
 #endif
 
 namespace lfs::vis::gui {
+
+    PreviewTextureStatus GuiManager::previewTextureStatus(const std::string& source, Rml::Context* context) const {
+        const auto* renderer = rmlui_manager_.getUiRenderer(context);
+        return renderer ? renderer->previewTextureStatus(source) : PreviewTextureStatus::Unknown;
+    }
+    RmlUIManager::InputDispatchResult GuiManager::dispatchInputEvent(const SDL_Event& event) {
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
+            screen_host_.cancelInput();
+        if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_ESCAPE && screen_host_.gestureActive()) {
+            screen_host_.cancelInput();
+            return {.consumed = true};
+        }
+        if (auto* window = rmlui_manager_.mainWindow())
+            rml_menu_bar_.onWindowPointerEvent(event, SDL_GetWindowID(window));
+        return rmlui_manager_.dispatchInputEvent(event);
+    }
 
     namespace {
         std::mutex g_preferences_section_mutex;
@@ -169,6 +195,8 @@ namespace lfs::vis::gui {
         constexpr auto kInteractiveTrainingToggleMinInterval = std::chrono::milliseconds(3000);
 
         void setCursorIfChanged(SDL_Cursor* const cursor) {
+            if (NativeDragScheduler::ownsNativeCursor())
+                return;
             if (SDL_GetCursor() != cursor)
                 SDL_SetCursor(cursor);
         }
@@ -371,11 +399,8 @@ namespace lfs::vis::gui {
             const int mods = input::sdlModsToAppMods(input.key_mods);
             for (const SDL_Scancode scancode : input.keys_pressed) {
                 const int physical_key = input::sdlScancodeToAppKey(scancode);
-                int logical_key = input::sdlKeycodeToAppKey(
-                    SDL_GetKeyFromScancode(scancode, SDL_KMOD_NONE, false));
-                if (logical_key == input::KEY_UNKNOWN) {
-                    logical_key = physical_key;
-                }
+                const int logical_key = input::sdlShortcutKeyToAppKey(
+                    scancode, SDL_GetKeyFromScancode(scancode, SDL_KMOD_NONE, false));
 
                 bindings.captureKey(physical_key, logical_key, mods);
                 if (!bindings.isCapturing())
@@ -399,6 +424,7 @@ namespace lfs::vis::gui {
             glm::vec2 pos{0.0f};
             glm::vec2 size{0.0f};
             glm::ivec2 render_size{0};
+            std::optional<GTRenderCamera> camera_override{};
 
             [[nodiscard]] bool valid() const {
                 return viewport != nullptr && size.x > 0.0f && size.y > 0.0f &&
@@ -1176,10 +1202,11 @@ namespace lfs::vis::gui {
             const glm::vec3& world_a,
             const glm::vec3& world_b) {
             const float ortho_scale = settings.ortho_scale;
-            if (settings.equirectangular) {
-                const glm::mat3 rotation = guide_view.viewport->getRotationMatrix();
-                const glm::vec3 translation = guide_view.viewport->getTranslation();
-
+            const auto& camera = guide_view.camera_override;
+            const bool orthographic = !camera && settings.orthographic;
+            const glm::mat3 rotation = camera ? camera->rotation : guide_view.viewport->getRotationMatrix();
+            const glm::vec3 translation = camera ? camera->translation : guide_view.viewport->getTranslation();
+            if (camera ? camera->equirectangular : settings.equirectangular) {
                 struct EquirectProjected {
                     glm::vec2 screen;
                     float depth;
@@ -1191,9 +1218,10 @@ namespace lfs::vis::gui {
                         return std::nullopt;
                     }
                     const glm::vec3 dir = view / len;
-                    const float ndc_x = std::atan2(dir.x, -dir.z) / glm::pi<float>();
-                    const float ndc_y = -std::asin(std::clamp(dir.y, -1.0f, 1.0f)) /
-                                        (glm::pi<float>() * 0.5f);
+                    const auto uv = lfs::core::envmath::equirectUvForDirection(
+                        {dir.x, dir.y, dir.z});
+                    const float ndc_x = uv.u * 2.0f - 1.0f;
+                    const float ndc_y = uv.v * 2.0f - 1.0f;
                     if (!std::isfinite(ndc_x) || !std::isfinite(ndc_y)) {
                         return std::nullopt;
                     }
@@ -1213,62 +1241,45 @@ namespace lfs::vis::gui {
             }
 
             constexpr float kMinViewZ = -1e-4f;
-            const glm::mat3 rotation = guide_view.viewport->getRotationMatrix();
-            const glm::vec3 translation = guide_view.viewport->getTranslation();
             const glm::vec3 view_a = glm::transpose(rotation) * (world_a - translation);
             const glm::vec3 view_b = glm::transpose(rotation) * (world_b - translation);
 
-            const float cx = static_cast<float>(std::max(guide_view.render_size.x, 1)) * 0.5f;
-            const float cy = static_cast<float>(std::max(guide_view.render_size.y, 1)) * 0.5f;
-            const auto [fx, fy] = lfs::rendering::computePixelFocalLengths(
+            const auto [focal_x, focal_y] = lfs::rendering::computePixelFocalLengths(
                 guide_view.render_size, settings.focal_length_mm);
-            if (settings.orthographic && (!std::isfinite(ortho_scale) || ortho_scale <= 0.0f)) {
+            const auto [fx, fy, cx, cy] = camera && camera->intrinsics
+                                              ? *camera->intrinsics
+                                              : lfs::rendering::CameraIntrinsics{focal_x, focal_y,
+                                                                                 guide_view.render_size.x * 0.5f,
+                                                                                 guide_view.render_size.y * 0.5f};
+            if (orthographic && (!std::isfinite(ortho_scale) || ortho_scale <= 0.0f)) {
                 return std::nullopt;
             }
 
-            struct ViewClipPlane {
-                glm::vec3 normal;
-                float offset;
-            };
-            const std::array<ViewClipPlane, 5> clip_planes =
-                settings.orthographic
-                    ? std::array<ViewClipPlane, 5>{{
+            const std::array<GuideClipPlane, 5> clip_planes =
+                orthographic
+                    ? std::array<GuideClipPlane, 5>{{
                           {{0.0f, 0.0f, -1.0f}, kMinViewZ},
                           {{ortho_scale, 0.0f, 0.0f}, cx},
                           {{-ortho_scale, 0.0f, 0.0f}, cx},
                           {{0.0f, -ortho_scale, 0.0f}, cy},
                           {{0.0f, ortho_scale, 0.0f}, cy},
                       }}
-                    : std::array<ViewClipPlane, 5>{{
+                    : std::array<GuideClipPlane, 5>{{
                           {{0.0f, 0.0f, -1.0f}, kMinViewZ},
                           {{fx, 0.0f, -cx}, 0.0f},
-                          {{-fx, 0.0f, -cx}, 0.0f},
+                          {{-fx, 0.0f, cx - guide_view.render_size.x}, 0.0f},
                           {{0.0f, -fy, -cy}, 0.0f},
-                          {{0.0f, fy, -cy}, 0.0f},
+                          {{0.0f, fy, cy - guide_view.render_size.y}, 0.0f},
                       }};
 
-            float t_enter = 0.0f;
-            float t_exit = 1.0f;
-            for (const auto& plane : clip_planes) {
-                const float distance_a = glm::dot(plane.normal, view_a) + plane.offset;
-                const float distance_b = glm::dot(plane.normal, view_b) + plane.offset;
-                if (distance_a < 0.0f && distance_b < 0.0f) {
-                    return std::nullopt;
-                }
-                if (distance_a < 0.0f) {
-                    t_enter = std::max(t_enter, distance_a / (distance_a - distance_b));
-                } else if (distance_b < 0.0f) {
-                    t_exit = std::min(t_exit, distance_a / (distance_a - distance_b));
-                }
-            }
-            if (t_enter >= t_exit) {
+            const auto clipped = clipGuideSegment(view_a, view_b, clip_planes);
+            if (!clipped) {
                 return std::nullopt;
             }
-            const glm::vec3 clipped_a = glm::mix(view_a, view_b, t_enter);
-            const glm::vec3 clipped_b = glm::mix(view_a, view_b, t_exit);
+            const auto& [clipped_a, clipped_b] = *clipped;
 
             const auto project_view = [&](const glm::vec3& view) -> std::optional<glm::vec2> {
-                if (settings.orthographic) {
+                if (orthographic) {
                     return glm::vec2(cx + view.x * ortho_scale,
                                      cy - view.y * ortho_scale);
                 }
@@ -1356,37 +1367,11 @@ namespace lfs::vis::gui {
             out.push_back(overlay);
         }
 
-        struct VulkanViewportGizmoMarker {
-            int encoded_axis = -1;
-            int axis = 0;
-            bool negative = false;
-            glm::vec2 screen_pos{0.0f};
-            float radius = 0.0f;
-            float depth = 0.0f;
-            bool visible = false;
-        };
-
-        struct VulkanViewportGizmoLayout {
-            glm::vec2 top_left{0.0f};
-            glm::vec2 center{0.0f};
-            float size = 0.0f;
-            std::array<VulkanViewportGizmoMarker, 6> markers{};
-        };
-
         constexpr std::array<glm::vec3, 3> kViewportGizmoAxisColors = {
             glm::vec3{0.89f, 0.15f, 0.21f},
             glm::vec3{0.54f, 0.86f, 0.20f},
             glm::vec3{0.17f, 0.48f, 0.87f}};
-        constexpr float kViewportGizmoSize = 95.0f;
-        constexpr float kViewportGizmoMarginX = 10.0f;
-        constexpr float kViewportGizmoMarginY = 10.0f;
-        constexpr float kViewportGizmoDistance = 2.8f;
-        constexpr float kViewportGizmoFovDegrees = 38.0f;
-        constexpr float kViewportGizmoSphereRadius = 0.198f;
-        constexpr float kViewportGizmoLabelDistance = 0.63f;
-        constexpr float kViewportGizmoHoverScale = 1.2f;
         constexpr float kViewportGizmoHoverBrightness = 1.3f;
-        constexpr float kViewportGizmoHitRadiusScale = 2.5f;
         constexpr float kViewportGizmoRingInnerRadius = 0.55f;
 
         [[nodiscard]] glm::vec4 viewportGizmoAxisColor(const int axis,
@@ -1395,80 +1380,6 @@ namespace lfs::vis::gui {
             const glm::vec3 c = glm::clamp(kViewportGizmoAxisColors[static_cast<size_t>(axis)] * brightness,
                                            glm::vec3(0.0f), glm::vec3(1.0f));
             return {c.r, c.g, c.b, std::clamp(alpha, 0.0f, 1.0f)};
-        }
-
-        [[nodiscard]] std::optional<VulkanViewportGizmoLayout> buildViewportGizmoLayout(
-            const VulkanGuideView& guide_view,
-            const float size,
-            const float margin_x,
-            const float margin_y) {
-            if (!guide_view.valid() || size <= 0.0f ||
-                !viewportGizmoFits(guide_view.size.x, guide_view.size.y, size / kViewportGizmoSize)) {
-                return std::nullopt;
-            }
-
-            VulkanViewportGizmoLayout layout;
-            layout.size = size;
-            layout.top_left = {
-                guide_view.pos.x + guide_view.size.x - size - margin_x,
-                guide_view.pos.y + margin_y,
-            };
-            layout.center = layout.top_left + glm::vec2(size * 0.5f);
-
-            glm::mat4 view = lfs::rendering::makeViewMatrix(guide_view.viewport->getRotationMatrix(), glm::vec3(0.0f));
-            view[3][2] = -kViewportGizmoDistance;
-            const glm::mat4 proj =
-                glm::perspective(glm::radians(kViewportGizmoFovDegrees), 1.0f, 0.1f, 10.0f);
-            const float projected_marker_radius =
-                kViewportGizmoSphereRadius *
-                (1.0f / std::tan(glm::radians(kViewportGizmoFovDegrees) * 0.5f)) /
-                kViewportGizmoDistance *
-                size * 0.5f;
-
-            const auto project_marker = [&](const int axis, const bool negative) {
-                VulkanViewportGizmoMarker marker;
-                marker.axis = axis;
-                marker.negative = negative;
-                marker.encoded_axis = axis + (negative ? 3 : 0);
-
-                glm::vec3 position(0.0f);
-                position[axis] = negative ? -kViewportGizmoLabelDistance : kViewportGizmoLabelDistance;
-
-                const glm::vec4 clip = proj * view * glm::vec4(position, 1.0f);
-                if (clip.w <= 0.0f) {
-                    return marker;
-                }
-
-                const glm::vec3 ndc = glm::vec3(clip) / clip.w;
-                const float local_x = (ndc.x * 0.5f + 0.5f) * size;
-                const float local_y = (1.0f - (ndc.y * 0.5f + 0.5f)) * size;
-                marker.screen_pos = layout.top_left + glm::vec2(local_x, local_y);
-                marker.radius = projected_marker_radius;
-                marker.depth = clip.z / clip.w;
-                marker.visible = true;
-                return marker;
-            };
-
-            for (int axis = 0; axis < 3; ++axis) {
-                layout.markers[static_cast<size_t>(axis)] = project_marker(axis, false);
-                layout.markers[static_cast<size_t>(axis + 3)] = project_marker(axis, true);
-            }
-            return layout;
-        }
-
-        [[nodiscard]] int hitTestViewportGizmoLayout(const VulkanViewportGizmoLayout& layout,
-                                                     const glm::vec2& mouse_pos) {
-            for (const auto& marker : layout.markers) {
-                if (!marker.visible) {
-                    continue;
-                }
-                const glm::vec2 delta = mouse_pos - marker.screen_pos;
-                const float radius = marker.radius * kViewportGizmoHitRadiusScale;
-                if (glm::dot(delta, delta) <= radius * radius) {
-                    return marker.encoded_axis;
-                }
-            }
-            return -1;
         }
 
         void appendViewportGizmoLabel(std::vector<ViewportShapeOverlayVertex>& out,
@@ -1501,12 +1412,12 @@ namespace lfs::vis::gui {
 
         void appendViewportGizmoLayout(std::vector<ViewportShapeOverlayVertex>& out,
                                        const ViewportFrameDesc& params,
-                                       const VulkanViewportGizmoLayout& layout,
+                                       const ViewportGizmoLayout& layout,
                                        const int hovered_axis) {
             const auto& t = theme();
-            const float ui_scale = std::max(layout.size / kViewportGizmoSize, 0.01f);
+            const float ui_scale = std::max(layout.size / VIEWPORT_AXIS_WIDGET_SIZE, 0.01f);
 
-            std::vector<const VulkanViewportGizmoMarker*> draw_order;
+            std::vector<const ViewportGizmoMarker*> draw_order;
             draw_order.reserve(layout.markers.size());
             for (const auto& marker : layout.markers) {
                 if (marker.visible) {
@@ -1519,22 +1430,22 @@ namespace lfs::vis::gui {
                       });
 
             for (const auto& marker : layout.markers) {
-                if (!marker.visible || marker.negative) {
+                if (!marker.visible || marker.negative()) {
                     continue;
                 }
                 appendShapeOverlayLine(out, params, layout.center, marker.screen_pos,
-                                       viewportGizmoAxisColor(marker.axis, 0.72f), 3.0f * ui_scale);
+                                       viewportGizmoAxisColor(marker.axis(), 0.72f), 3.0f * ui_scale);
             }
 
             for (const auto* const marker_ptr : draw_order) {
                 const auto& marker = *marker_ptr;
                 const bool hovered = hovered_axis == marker.encoded_axis;
-                const float radius = marker.radius * (hovered ? kViewportGizmoHoverScale : 1.0f);
+                const float radius = marker.radius * (hovered ? VIEWPORT_AXIS_MARKER_HOVER_SCALE : 1.0f);
                 const float brightness = hovered ? kViewportGizmoHoverBrightness : 1.0f;
-                const glm::vec4 color = viewportGizmoAxisColor(marker.axis,
-                                                               marker.negative ? 0.88f : 1.0f,
+                const glm::vec4 color = viewportGizmoAxisColor(marker.axis(),
+                                                               marker.negative() ? 0.88f : 1.0f,
                                                                brightness);
-                if (marker.negative) {
+                if (marker.negative()) {
                     const float ring_center_radius =
                         radius * (1.0f + kViewportGizmoRingInnerRadius) * 0.5f;
                     const float ring_thickness =
@@ -1545,7 +1456,7 @@ namespace lfs::vis::gui {
                     appendShapeOverlayCircle(out, params, marker.screen_pos, radius, color);
                     appendShapeOverlayCircleOutline(out, params, marker.screen_pos, radius,
                                                     guideColor(t.palette.background, 0.55f), 1.0f * ui_scale);
-                    appendViewportGizmoLabel(out, params, marker.screen_pos, marker.axis, radius, ui_scale);
+                    appendViewportGizmoLabel(out, params, marker.screen_pos, marker.axis(), radius, ui_scale);
                 }
             }
         }
@@ -1555,62 +1466,47 @@ namespace lfs::vis::gui {
                                               const Viewport& camera,
                                               const ViewportLayout& viewport_layout,
                                               const float ui_scale,
-                                              const bool dragging) {
+                                              const std::optional<GizmoManager::ViewportGizmoPress>& press) {
             if (params.viewport_size.x <= 0.0f || params.viewport_size.y <= 0.0f) {
                 return;
             }
 
             const auto views = collectVulkanGuideViews(camera, viewport_layout);
-            if (views.empty()) {
-                return;
-            }
-            const float gizmo_scale = std::max(1.0f, ui_scale);
-            const float gizmo_size = kViewportGizmoSize * gizmo_scale;
-            const float gizmo_margin_x = kViewportGizmoMarginX * gizmo_scale;
-            const float gizmo_margin_y = kViewportGizmoMarginY * gizmo_scale;
-
-            int hovered_axis = -1;
-            bool has_hovered_view = false;
-            if (!guiFocusState().want_capture_mouse) {
+            std::optional<glm::vec2> mouse;
+            if (!press && !guiFocusState().want_capture_mouse) {
                 if (auto* const window_manager = viewer.getWindowManager()) {
                     const auto& frame_input = window_manager->frameInput();
-                    const glm::vec2 mouse(frame_input.mouse_x, frame_input.mouse_y);
-                    for (const auto& guide_view : views) {
-                        const float gizmo_x = guide_view.pos.x + guide_view.size.x -
-                                              gizmo_size - gizmo_margin_x;
-                        const float gizmo_y = guide_view.pos.y + gizmo_margin_y;
-                        const bool mouse_in_gizmo = mouse.x >= gizmo_x &&
-                                                    mouse.x <= gizmo_x + gizmo_size &&
-                                                    mouse.y >= gizmo_y &&
-                                                    mouse.y <= gizmo_y + gizmo_size;
-                        if (!mouse_in_gizmo) {
-                            continue;
-                        }
-                        if (const auto layout = buildViewportGizmoLayout(
-                                guide_view, gizmo_size, gizmo_margin_x, gizmo_margin_y)) {
-                            hovered_axis = hitTestViewportGizmoLayout(*layout, mouse);
-                        }
-                        has_hovered_view = true;
-                        break;
-                    }
+                    mouse = glm::vec2(frame_input.mouse_x, frame_input.mouse_y);
                 }
             }
 
+            bool hover_taken = false;
             for (const auto& guide_view : views) {
-                if (const auto layout = buildViewportGizmoLayout(
-                        guide_view, gizmo_size, gizmo_margin_x, gizmo_margin_y)) {
-                    appendViewportGizmoLayout(params.ui_shape_overlay_triangles,
-                                              params,
-                                              *layout,
-                                              has_hovered_view ? hovered_axis : -1);
-                    if (dragging) {
-                        appendShapeOverlayCircle(params.ui_shape_overlay_triangles,
-                                                 params,
-                                                 layout->center,
-                                                 layout->size * 0.46f,
-                                                 guideColor(theme().overlay.text_dim, 0.20f));
-                    }
+                if (!guide_view.valid()) {
+                    continue;
                 }
+                const auto layout = buildViewportGizmoLayout(guide_view.viewport->getRotationMatrix(),
+                                                             guide_view.pos, guide_view.size, ui_scale);
+                if (!layout) {
+                    continue;
+                }
+                // The sphere shows while the pointer is over it and while it is held,
+                // and a hovered or pressed marker lights up.
+                const bool held = press && press->view == viewport_layout.view;
+                const bool hovered = !hover_taken && mouse && layout->discContains(*mouse);
+                hover_taken = hover_taken || hovered;
+                if (held || hovered) {
+                    const auto& tone = theme().overlay.text_dim;
+                    appendShapeOverlayCircle(params.ui_shape_overlay_triangles, params, layout->center,
+                                             layout->discRadius(), guideColor(tone, held ? 0.24f : 0.16f));
+                    appendShapeOverlayCircleOutline(params.ui_shape_overlay_triangles, params, layout->center,
+                                                    layout->discRadius(), guideColor(tone, held ? 0.55f : 0.40f),
+                                                    std::max(ui_scale, 1.0f));
+                }
+                const int highlighted_axis = held      ? press->axis
+                                             : hovered ? hitTestViewportGizmoMarkers(layout->markers, *mouse)
+                                                       : -1;
+                appendViewportGizmoLayout(params.ui_shape_overlay_triangles, params, *layout, highlighted_axis);
             }
         }
 
@@ -2641,6 +2537,12 @@ namespace lfs::vis::gui {
             return *cache;
         }
 
+        enum class FrustumEmit : std::uint8_t {
+            None,
+            Instance,
+            Equirectangular,
+        };
+
         struct CachedFrustumOverlay {
             FrustumOverlayInputKey key{};
             bool valid = false;
@@ -2672,6 +2574,7 @@ namespace lfs::vis::gui {
             std::vector<glm::vec4> camera_colors;
             std::vector<std::uint32_t> instance_camera_indices;
             std::vector<std::uint32_t> textured_camera_indices;
+            std::vector<FrustumEmit> emitted;
             bool has_equirectangular_lines = false;
             std::shared_ptr<ViewportFrustumOverlayData> data =
                 std::make_shared<ViewportFrustumOverlayData>();
@@ -2718,6 +2621,7 @@ namespace lfs::vis::gui {
             std::uint64_t hash = 0;
             hashCombine(hash, settings.show_camera_frustums);
             hashCombine(hash, hashFloat(settings.camera_frustum_scale));
+            hashCombine(hash, settings.hide_disabled_camera_frustums);
             hashCombine(hash, hashFloat(settings.focal_length_mm));
             hashCombine(hash, settings.orthographic);
             hashCombine(hash, settings.equirectangular);
@@ -3053,15 +2957,17 @@ namespace lfs::vis::gui {
                         guide_view.render_size, settings.focal_length_mm);
                     const std::uint32_t first_instance =
                         static_cast<std::uint32_t>(cache.data->frustum_instances.size());
-                    for (size_t camera_index = 0; camera_index < camera_count; ++camera_index) {
+                    const auto project_camera = [&](const size_t camera_index) {
                         if (!cache.valid_cameras[camera_index])
-                            continue;
+                            return FrustumEmit::None;
                         const bool disabled = cache.disabled_cameras[camera_index] != 0;
+                        if (settings.hide_disabled_camera_frustums && disabled)
+                            return FrustumEmit::None;
                         const float alpha = cameraFrustumVisibilityAlpha(
                             cache.positions[camera_index], translation,
                             settings.camera_frustum_scale, disabled);
                         if (alpha <= 0.01f)
-                            continue;
+                            return FrustumEmit::None;
                         const bool emphasized = cache.emphasized_cameras[camera_index] != 0;
                         const bool focused = cache.uids[camera_index] == hovered_camera_id;
                         const glm::vec4 color = cachedCameraFrustumColor(
@@ -3074,15 +2980,11 @@ namespace lfs::vis::gui {
                             disabled,
                             emphasized);
                         if (color.a <= 0.01f)
-                            continue;
+                            return FrustumEmit::None;
                         const size_t projected_index = view_index * camera_count + camera_index;
                         cache.camera_colors[projected_index] = color;
-                        if (cache.equirectangular_cameras[camera_index]) {
-                            appendEquirectangularCameraFrustum(
-                                line_params, guide_view, settings, cache.models[camera_index], color);
-                            cache.has_equirectangular_lines = true;
-                            continue;
-                        }
+                        if (cache.equirectangular_cameras[camera_index])
+                            return FrustumEmit::Equirectangular;
 
                         constexpr std::array image_corners{
                             glm::vec3(-0.5f, -0.5f, -1.0f),
@@ -3101,7 +3003,7 @@ namespace lfs::vis::gui {
                                                         glm::dot(glm::vec3(cache.models[camera_index][2]), glm::vec3(cache.models[camera_index][2])));
                         const glm::vec3 center_view = world_to_panel_rotation * (center - translation);
                         if (!settings.equirectangular && center_view.z - radius >= -1e-4f) {
-                            continue;
+                            return FrustumEmit::None;
                         }
                         if (!settings.equirectangular && center_view.z + radius < -1e-4f) {
                             if (settings.orthographic &&
@@ -3113,7 +3015,7 @@ namespace lfs::vis::gui {
                                     projected_x - projected_radius > width ||
                                     projected_y + projected_radius < 0.0f ||
                                     projected_y - projected_radius > height) {
-                                    continue;
+                                    return FrustumEmit::None;
                                 }
                             } else if (!settings.orthographic && fx > 0.0f && fy > 0.0f) {
                                 const float depth = -center_view.z;
@@ -3125,7 +3027,7 @@ namespace lfs::vis::gui {
                                 const float vertical_limit = std::atan2(cy, fy);
                                 if (std::abs(horizontal_angle) - angular_radius > horizontal_limit ||
                                     std::abs(vertical_angle) - angular_radius > vertical_limit) {
-                                    continue;
+                                    return FrustumEmit::None;
                                 }
                             }
                         }
@@ -3140,12 +3042,10 @@ namespace lfs::vis::gui {
                                     break;
                                 }
                                 const glm::vec3 direction = view / len;
-                                const float ndc_x = std::atan2(direction.x, -direction.z) / glm::pi<float>();
-                                const float ndc_y = -std::asin(std::clamp(direction.y, -1.0f, 1.0f)) /
-                                                    (glm::pi<float>() * 0.5f);
+                                const auto uv = lfs::core::envmath::equirectUvForDirection(
+                                    {direction.x, direction.y, direction.z});
                                 screen_points[corner] = guide_view.pos + glm::vec2(
-                                                                             (ndc_x * 0.5f + 0.5f) * guide_view.size.x,
-                                                                             (ndc_y * 0.5f + 0.5f) * guide_view.size.y);
+                                                                             uv.u * guide_view.size.x, uv.v * guide_view.size.y);
                                 depths[corner] = len;
                             } else {
                                 if (view.z >= -1e-4f) {
@@ -3165,18 +3065,41 @@ namespace lfs::vis::gui {
                         cache.projected_points[projected_index] = screen_points;
                         cache.projected_depths[projected_index] = depths;
                         cache.projected_visible[projected_index] = quad_visible;
-                        if (quad_visible && cache.thumbnail_indices[camera_index] >= 0) {
+                        return FrustumEmit::Instance;
+                    };
+                    // Cameras are culled and projected in parallel, each into its own slots; appending runs in camera
+                    // order below, so the instances, thumbnails and lines are those of a sequential pass.
+                    cache.emitted.resize(camera_count);
+                    tbb::parallel_for(tbb::blocked_range<size_t>(0, camera_count, 512), [&](const tbb::blocked_range<size_t>& range) {
+                        for (size_t camera_index = range.begin(); camera_index != range.end(); ++camera_index)
+                            cache.emitted[camera_index] = project_camera(camera_index);
+                    });
+                    for (size_t camera_index = 0; camera_index < camera_count; ++camera_index) {
+                        const size_t projected_index = view_index * camera_count + camera_index;
+                        const glm::vec4 color = cache.camera_colors[projected_index];
+                        if (cache.emitted[camera_index] == FrustumEmit::Equirectangular) {
+                            appendEquirectangularCameraFrustum(
+                                line_params, guide_view, settings, cache.models[camera_index], color);
+                            cache.has_equirectangular_lines = true;
+                            continue;
+                        }
+                        if (cache.emitted[camera_index] != FrustumEmit::Instance)
+                            continue;
+                        if (cache.projected_visible[projected_index] && cache.thumbnail_indices[camera_index] >= 0) {
                             const auto& placement = cache.thumbnail_placements[camera_index];
                             appendTexturedOverlayQuad(
                                 params,
                                 cache.data->textured_overlays,
                                 placement.texture_id,
-                                screen_points,
+                                cache.projected_points[projected_index],
                                 placement.uv_min,
                                 placement.uv_max,
                                 {color.r, color.g, color.b, std::clamp(color.a * 0.8f, 0.0f, 0.8f)},
-                                {emphasized ? 0.18f : 0.0f, disabled ? 0.5f : 0.0f, 0.0f, 0.0f},
-                                depths);
+                                {cache.emphasized_cameras[camera_index] != 0 ? 0.18f : 0.0f,
+                                 cache.disabled_cameras[camera_index] != 0 ? 0.5f : 0.0f,
+                                 0.0f,
+                                 0.0f},
+                                cache.projected_depths[projected_index]);
                             cache.textured_camera_indices.push_back(
                                 static_cast<std::uint32_t>(projected_index));
                         }
@@ -3216,6 +3139,10 @@ namespace lfs::vis::gui {
                         if (!cache.valid_cameras[camera_index])
                             continue;
                         const bool disabled = cache.disabled_cameras[camera_index] != 0;
+                        if (settings.hide_disabled_camera_frustums && disabled) {
+                            cache.camera_colors[view_index * camera_count + camera_index] = glm::vec4(0.0f);
+                            continue;
+                        }
                         const float alpha = cameraFrustumVisibilityAlpha(
                             cache.positions[camera_index], view_position,
                             settings.camera_frustum_scale, disabled);
@@ -3393,6 +3320,27 @@ namespace lfs::vis::gui {
             append_rect(glm::vec4(1.0f, 1.0f, 1.0f, 1.0f), 4.5f);
         }
 
+        // Prism outline: the polygon at both caps plus one edge per vertex.
+        void appendProjectedCropPolygon(ViewportFrameDesc& params,
+                                        const VulkanGuideView& guide_view,
+                                        const RenderSettings& settings,
+                                        const std::vector<glm::vec2>& vertices,
+                                        const float half_depth,
+                                        const glm::mat4& polygon_to_world,
+                                        const glm::vec4& color,
+                                        const float thickness) {
+            const auto point = [&](const glm::vec2& vertex, const float z) {
+                return glm::vec3(polygon_to_world * glm::vec4(vertex, z, 1.0f));
+            };
+            for (size_t i = 0; i < vertices.size(); ++i) {
+                const glm::vec2& a = vertices[i];
+                const glm::vec2& b = vertices[(i + 1) % vertices.size()];
+                addProjectedOverlayLine(params, guide_view, settings, point(a, -half_depth), point(b, -half_depth), color, thickness);
+                addProjectedOverlayLine(params, guide_view, settings, point(a, half_depth), point(b, half_depth), color, thickness);
+                addProjectedOverlayLine(params, guide_view, settings, point(a, -half_depth), point(a, half_depth), color, thickness);
+            }
+        }
+
         void appendCropAndFilterOverlays(ViewportFrameDesc& params, ViewId view,
                                          const VulkanGuideView& guide_view,
                                          const RenderSettings& settings,
@@ -3561,6 +3509,30 @@ namespace lfs::vis::gui {
                                              glm::vec4(node_shape_color, 0.3f), 1.3f);
             }
 
+            const auto selected_polygon_id = scene_manager ? scene_manager->getSelectedNodeCropPolygonId()
+                                                           : core::NULL_NODE;
+            if (gizmo.crop_polygon_active &&
+                (!scene_state || activeVolumeGuideVisible(gizmo.crop_polygon_affects_render, selected_polygon_id,
+                                                          scene_state->crop_polygons))) {
+                appendProjectedCropPolygon(params, guide_view, settings,
+                                           gizmo.crop_polygon_vertices,
+                                           gizmo.crop_polygon_half_depth,
+                                           gizmo.crop_polygon_transform,
+                                           cropGuideColor(glm::vec3(1.0f, 1.0f, 0.0f), false, 0.0f),
+                                           2.0f);
+            }
+
+            // Outline being drawn: placed vertices and a rubber band to the cursor on the plane.
+            if (!gizmo.crop_polygon_draft.empty()) {
+                const glm::vec4 draft_color = cropGuideColor(glm::vec3(1.0f, 1.0f, 0.0f), false, 0.0f);
+                const auto& draft = gizmo.crop_polygon_draft;
+                for (size_t i = 0; i + 1 < draft.size(); ++i)
+                    addProjectedOverlayLine(params, guide_view, settings, draft[i], draft[i + 1], draft_color, 2.0f);
+                if (gizmo.crop_polygon_draft_cursor)
+                    addProjectedOverlayLine(params, guide_view, settings, draft.back(), *gizmo.crop_polygon_draft_cursor,
+                                            glm::vec4(glm::vec3(draft_color), 0.6f), 1.5f);
+            }
+
             if (!scene_state || !scene_manager) {
                 return;
             }
@@ -3597,6 +3569,20 @@ namespace lfs::vis::gui {
                                          world_transform,
                                          cropGuideColor(el.data->color, el.data->inverse, flash),
                                          el.data->line_width + flash * 4.0f);
+            }
+
+            for (const auto& polygon : scene_state->crop_polygons) {
+                if (!polygon.data || !polygon.effectively_visible || polygon.node_id != selected_polygon_id) {
+                    continue;
+                }
+                const float flash = std::clamp(polygon.data->flash_intensity, 0.0f, 1.0f);
+                appendProjectedCropPolygon(params, guide_view, settings,
+                                           polygon.data->vertices,
+                                           polygon.data->half_depth,
+                                           gizmo.crop_polygon_active ? gizmo.crop_polygon_transform
+                                                                     : polygon.world_transform,
+                                           cropGuideColor(polygon.data->color, polygon.data->inverse, flash),
+                                           polygon.data->line_width + flash * 4.0f);
             }
         }
 
@@ -3652,9 +3638,20 @@ namespace lfs::vis::gui {
                 return;
             }
 
-            const auto views = collectVulkanGuideViews(camera, viewport_layout);
-            if (views.empty()) {
+            auto views = collectVulkanGuideViews(camera, viewport_layout);
+            if (views.empty())
                 return;
+            const bool gt_compare = splitViewUsesGTComparison(settings.split_view_mode);
+            if (gt_compare) {
+                const auto gt = rendering_manager.getGTComparisonGuideCamera(viewport_layout.view);
+                if (!gt)
+                    return;
+                auto& panel = views.front();
+                const auto bounds = rendering_manager.getContentBounds(viewport_layout.view, panel.render_size);
+                panel.pos = viewport_layout.pos + glm::vec2(bounds.x, bounds.y);
+                panel.size = {bounds.width, bounds.height};
+                panel.render_size = gt->size;
+                panel.camera_override = gt->camera;
             }
 
             constexpr std::array axis_colors{
@@ -3700,6 +3697,10 @@ namespace lfs::vis::gui {
                     }
                 }
 
+                if (gt_compare) {
+                    continue;
+                }
+
                 constexpr float kPivotDurationSec = 0.5f;
                 const float time_since_set = guide_view.viewport->camera.getSecondsSincePivotSet();
                 const bool pivot_animation_active = time_since_set < kPivotDurationSec;
@@ -3716,7 +3717,8 @@ namespace lfs::vis::gui {
                     appendPivotShaderOverlay(params, guide_view, settings, guide_view.viewport->camera.getPivot(), opacity);
                 }
             }
-            if (scene_manager) {
+
+            if (scene_manager && !gt_compare) {
                 appendCameraFrustumOverlays(params,
                                             views,
                                             settings,
@@ -3910,7 +3912,7 @@ namespace lfs::vis::gui {
                 return std::nullopt;
             }
             std::error_code filesystem_error;
-            if (!std::filesystem::is_regular_file(paths->windowStateFile(), filesystem_error)) {
+            if (!lfs::core::native_fs::is_regular_file(paths->windowStateFile(), filesystem_error)) {
                 if (filesystem_error == std::make_error_code(std::errc::no_such_file_or_directory))
                     LOG_DEBUG("Unable to inspect window state: {}", filesystem_error.message());
                 else if (filesystem_error)
@@ -3918,16 +3920,22 @@ namespace lfs::vis::gui {
                 return std::nullopt;
             }
             try {
-                std::ifstream file(paths->windowStateFile());
-                const auto json = nlohmann::json::parse(file);
+                const auto json = lfs::core::persisted_settings::readObject(paths->windowStateFile());
                 WindowManager::PersistentWindowState state;
-                state.x = json.value("x", state.x);
-                state.y = json.value("y", state.y);
-                state.width = json.value("width", state.width);
-                state.height = json.value("height", state.height);
-                state.maximized = json.value("maximized", state.maximized);
-                if (state.width <= 0 || state.height <= 0)
-                    return std::nullopt;
+                const WindowManager::PersistentWindowState defaults;
+                state.x = lfs::core::persisted_settings::field(json, "x", state.x);
+                state.y = lfs::core::persisted_settings::field(json, "y", state.y);
+                state.width = lfs::core::persisted_settings::field(json, "width", state.width);
+                state.height = lfs::core::persisted_settings::field(json, "height", state.height);
+                state.maximized = lfs::core::persisted_settings::field(json, "maximized", state.maximized);
+                if (state.width <= 0) {
+                    LOG_WARN("Invalid saved window width; using its default");
+                    state.width = defaults.width;
+                }
+                if (state.height <= 0) {
+                    LOG_WARN("Invalid saved window height; using its default");
+                    state.height = defaults.height;
+                }
                 return state;
             } catch (const std::exception& error) {
                 LOG_WARN("Unable to load window state: {}", error.what());
@@ -3944,16 +3952,56 @@ namespace lfs::vis::gui {
                          lfs::format_for_developer(paths.error()));
                 return;
             }
-            const nlohmann::json json = {
+            const nlohmann::json updates = {
                 {"x", state.x},
                 {"y", state.y},
                 {"width", state.width},
                 {"height", state.height},
                 {"maximized", state.maximized},
             };
-            if (const auto result = paths->writeWindowStateAtomically(json.dump(2) + '\n'); !result)
-                LOG_WARN("Unable to save window state: {}",
-                         lfs::format_for_developer(result.error()));
+            try {
+                const auto path = paths->windowStateFile();
+                std::error_code error;
+                if (lfs::core::native_fs::exists(path, error)) {
+                    std::optional<nlohmann::json> old;
+                    try {
+                        old = lfs::core::persisted_settings::readObject(path);
+                    } catch (const std::exception&) {
+                        // LFS-CENSUS-OK(empty-catch): mergeForWrite backs up unreadable files.
+                    }
+                    if (old) {
+                        const auto invalid_range = [&old](const char* key, bool positive) {
+                            if (!old->contains(key) || !(*old)[key].is_number_integer())
+                                return false;
+                            try {
+                                if ((*old)[key].is_number_unsigned() &&
+                                    (*old)[key].get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+                                    return true;
+                                if (!(*old)[key].is_number_unsigned()) {
+                                    const auto number = (*old)[key].get<std::int64_t>();
+                                    if (number < std::numeric_limits<int>::min() ||
+                                        number > std::numeric_limits<int>::max())
+                                        return true;
+                                }
+                                return positive && (*old)[key].get<int>() <= 0;
+                            } catch (const std::exception&) {
+                                // LFS-CENSUS-OK(empty-catch): an out-of-range coordinate needs a backup.
+                                return true;
+                            }
+                        };
+                        if (invalid_range("x", false) || invalid_range("y", false) ||
+                            invalid_range("width", true) || invalid_range("height", true))
+                            lfs::core::persisted_settings::backupDamaged(path, paths->backupDir());
+                    }
+                }
+                const auto json = lfs::core::persisted_settings::mergeForWrite(
+                    path, updates, "schema_version", 1, nullptr, {}, paths->backupDir());
+                if (const auto result = paths->writeWindowStateAtomically(json.dump(2) + '\n'); !result)
+                    LOG_WARN("Unable to save window state: {}",
+                             lfs::format_for_developer(result.error()));
+            } catch (const std::exception& error) {
+                LOG_WARN("Unable to save window state: {}", error.what());
+            }
         }
     } // namespace
 
@@ -4021,6 +4069,7 @@ namespace lfs::vis::gui {
         state.load();
         if (state.file_association == "declined")
             return;
+        ensureProjectFileAssociation();
         if (areFileAssociationsRegistered())
             return;
 
@@ -4056,18 +4105,6 @@ namespace lfs::vis::gui {
 
     GuiManager::~GuiManager() {
         SDL_ShowCursor();
-    }
-
-    std::string GuiManager::scenePanelActiveTab() const {
-        return native_scene_panel_
-                   ? native_scene_panel_->projectActiveTab()
-                   : "scene";
-    }
-
-    void GuiManager::setScenePanelActiveTab(
-        const std::string_view tab) {
-        if (native_scene_panel_)
-            native_scene_panel_->setProjectActiveTab(tab);
     }
 
     void GuiManager::notifyCameraThumbnailReady(const bool defer) {
@@ -4724,8 +4761,8 @@ namespace lfs::vis::gui {
 #ifdef LFS_DEV_LOCALE_SOURCE_DIR
         {
             const auto source_locale_dir = lfs::core::utf8_to_path(LFS_DEV_LOCALE_SOURCE_DIR);
-            if (std::filesystem::exists(source_locale_dir) &&
-                std::filesystem::is_directory(source_locale_dir)) {
+            if (lfs::core::native_fs::exists(source_locale_dir) &&
+                lfs::core::native_fs::is_directory(source_locale_dir)) {
                 locale_dir = source_locale_dir;
             }
         }
@@ -4744,6 +4781,19 @@ namespace lfs::vis::gui {
                 }
             }
         }
+
+        if (LayoutState::takeLegacyLayoutBackupNotice())
+            enqueueToast(ToastRequest{
+                .title = LOC("preferences.ui_preferences_backup_title"),
+                .message = LOC("preferences.legacy_layout_backup_message"),
+                .level = ErrorNoticeLevel::Warning,
+            });
+        if (lfs::core::takeLegacySettingsMigrationNotice())
+            enqueueToast(ToastRequest{
+                .title = LOC("preferences.legacy_settings_conflict_title"),
+                .message = LOC("preferences.legacy_settings_conflict_message"),
+                .level = ErrorNoticeLevel::Warning,
+            });
 
         float saved_scale = lfs::vis::loadUiScalePreference();
         if (saved_scale <= 0.0f)
@@ -4772,13 +4822,6 @@ namespace lfs::vis::gui {
         }
 
         applyDefaultStyle();
-        if (auto* const input_controller = viewer_->getInputController()) {
-            if (const auto mode = InputController::cameraNavigationModeFromName(
-                    lfs::vis::loadCameraNavigationPreference())) {
-                input_controller->setCameraNavigationMode(*mode);
-            }
-            input_controller->setCameraViewSnapEnabled(lfs::vis::loadCameraViewSnapPreference());
-        }
         rebuildFonts(current_ui_scale_);
 
         initMenuBar();
@@ -4799,7 +4842,7 @@ namespace lfs::vis::gui {
             auto* const graphics = viewer_->getWindowManager()->getGraphicsContext();
             if (!graphics ||
                 !rmlui_manager_.initGraphics(viewer_->getWindow(), *graphics,
-                                             current_ui_scale_)) {
+                                             current_ui_scale_, viewer_->options_.safe_mode)) {
                 throw std::runtime_error("Failed to initialize RmlUI graphics backend");
             }
         }
@@ -4813,6 +4856,9 @@ namespace lfs::vis::gui {
             }
         });
         lfs::python::set_rml_manager(&rmlui_manager_);
+        rmlui_manager_.setPreviewMemoryProvider([this](std::string_view key) {
+            return async_tasks_.assistedMasking().sequencePreview(key);
+        });
         initDevResourceHotReload();
 
         startup_overlay_.init(&rmlui_manager_);
@@ -4854,6 +4900,7 @@ namespace lfs::vis::gui {
                                     std::string(name), std::string(rml),
                                     inline_rcss ? std::string(inline_rcss) : std::string{});
         };
+        ops.suspend_input = [](void* host) { static_cast<RmlPanelHost*>(host)->suspendInput(); };
         ops.destroy = [](void* host) {
             if (lfs::python::on_graphics_thread()) {
                 delete static_cast<RmlPanelHost*>(host);
@@ -4955,6 +5002,30 @@ namespace lfs::vis::gui {
         ops.set_floating = [](void* host, bool floating) {
             static_cast<RmlPanelHost*>(host)->setFloating(floating);
         };
+        ops.set_window_presentation = [](void* host, int state) {
+            static_cast<RmlPanelHost*>(host)->setWindowPresentation(state < 0 ? std::nullopt : std::optional(static_cast<FloatingWindowState>(state)));
+        };
+        ops.title_controls_bounds = [](void* host, float* bounds) {
+            const auto box = static_cast<RmlPanelHost*>(host)->titleControlsBounds();
+            if (!box)
+                return false;
+            bounds[0] = box->x;
+            bounds[1] = box->y;
+            bounds[2] = box->width;
+            bounds[3] = box->height;
+            return true;
+        };
+        ops.native_window = [](void* host) -> void* {
+            return static_cast<RmlPanelHost*>(host)->nativeWindow();
+        };
+        ops.native_graphics = [](void* host) -> void* {
+            return static_cast<RmlPanelHost*>(host)->nativeGraphics();
+        };
+        ops.external_allowed = [](void* host) { return static_cast<RmlPanelHost*>(host)->externalAllowed(); };
+        ops.restored_external_bounds = [](void* host, float* bounds) { return static_cast<RmlPanelHost*>(host)->restoredExternalBounds(bounds); };
+        ops.configure_external = [](void* host, float x, float y, float w, float h, bool desktop) {
+            return static_cast<RmlPanelHost*>(host)->configureExternal(x, y, w, h, desktop);
+        };
         ops.mark_content_dirty = [](void* host) {
             static_cast<RmlPanelHost*>(host)->markContentDirty();
         };
@@ -5001,14 +5072,14 @@ namespace lfs::vis::gui {
 #ifdef LFS_DEV_RMLUI_SOURCE_DIR
         {
             const auto dir = lfs::core::utf8_to_path(LFS_DEV_RMLUI_SOURCE_DIR);
-            if (std::filesystem::exists(dir) && std::filesystem::is_directory(dir))
+            if (lfs::core::native_fs::exists(dir) && lfs::core::native_fs::is_directory(dir))
                 dev_resource_watch_.rml_dir = dir;
         }
 #endif
 #ifdef LFS_DEV_LOCALE_SOURCE_DIR
         {
             const auto dir = lfs::core::utf8_to_path(LFS_DEV_LOCALE_SOURCE_DIR);
-            if (std::filesystem::exists(dir) && std::filesystem::is_directory(dir))
+            if (lfs::core::native_fs::exists(dir) && lfs::core::native_fs::is_directory(dir))
                 dev_resource_watch_.locale_dir = dir;
         }
 #endif
@@ -5040,16 +5111,15 @@ namespace lfs::vis::gui {
                     return;
 
                 std::error_code ec;
-                if (!std::filesystem::exists(dir, ec) || ec ||
-                    !std::filesystem::is_directory(dir, ec) || ec) {
+                if (!lfs::core::native_fs::exists(dir, ec) || ec ||
+                    !lfs::core::native_fs::is_directory(dir, ec) || ec) {
                     if (ec)
                         result.scan_failed = true;
                     return;
                 }
 
                 try {
-                    std::filesystem::recursive_directory_iterator it(
-                        dir, std::filesystem::directory_options::skip_permission_denied, ec);
+                    std::filesystem::recursive_directory_iterator it(lfs::core::native_fs::traversal_path(dir), std::filesystem::directory_options::skip_permission_denied, ec);
                     const std::filesystem::recursive_directory_iterator end;
                     if (ec) {
                         result.scan_failed = true;
@@ -5067,11 +5137,11 @@ namespace lfs::vis::gui {
                         if (!watched)
                             continue;
 
-                        const auto mtime = std::filesystem::last_write_time(it->path(), entry_ec);
+                        const auto mtime = lfs::core::native_fs::last_write_time(it->path(), entry_ec);
                         if (entry_ec)
                             continue;
 
-                        const std::string key = lfs::core::path_to_utf8(it->path().lexically_normal());
+                        const std::string key = lfs::core::path_to_utf8(lfs::core::native_fs::entry_path(dir, it->path()).lexically_normal());
                         next_times[key] = mtime;
 
                         if (!detect_changes)
@@ -5302,6 +5372,7 @@ namespace lfs::vis::gui {
         if (video_widget_)
             video_widget_->shutdown();
 
+        rmlui_manager_.setPreviewMemoryProvider({});
         async_tasks_.shutdown();
 
         const bool need_gil = lfs::python::get_main_thread_state() != nullptr;
@@ -5520,6 +5591,7 @@ namespace lfs::vis::gui {
                     grid.projection = proj;
                     grid.view_projection = proj * view;
                     grid.view_position = guide_view.viewport->getTranslation();
+                    grid.pivot = guide_view.viewport->camera.getPivot();
                     grid.plane = settings.grid_plane;
                     grid.opacity = params.grid_opacity;
                     grid.orthographic = settings.orthographic;
@@ -5532,6 +5604,7 @@ namespace lfs::vis::gui {
                     params.grid_projection = first_grid.projection;
                     params.grid_view_projection = first_grid.view_projection;
                     params.grid_view_position = first_grid.view_position;
+                    params.grid_pivot = first_grid.pivot;
                     params.grid_orthographic = first_grid.orthographic;
                 }
             }
@@ -5539,7 +5612,9 @@ namespace lfs::vis::gui {
             if (viewer_) {
                 SceneManager* const scene_manager = viewer_->getSceneManager();
                 std::optional<SceneRenderState> overlay_scene_state;
-                if (scene_manager && (settings.show_crop_box || settings.show_ellipsoid)) {
+                // Polygons have no render setting; their outline follows the selection.
+                if (scene_manager && (settings.show_crop_box || settings.show_ellipsoid ||
+                                      scene_manager->getSelectedNodeCropPolygonId() != core::NULL_NODE)) {
                     overlay_scene_state =
                         scene_manager->buildRenderState({.metadata_only = true});
                 }
@@ -5589,7 +5664,7 @@ namespace lfs::vis::gui {
                 appendVulkanViewportGizmoOverlay(params,
                                                  *viewer_, camera, layout,
                                                  current_ui_scale_,
-                                                 gizmo_manager_.viewportGizmoDragView() == id);
+                                                 gizmo_manager_.viewportGizmoPress());
             }
         }
 
@@ -5782,6 +5857,54 @@ namespace lfs::vis::gui {
         }
     }
 
+    void GuiManager::revealPanel(const std::string& id) {
+        if (!viewer_)
+            return;
+        if (!viewer_->isOnViewerThread()) {
+            viewer_->postWork(VisualizerImpl::WorkItem{.run = [this, id = std::string(id)] { revealPanel(id); }, .cancel = {}});
+            return;
+        }
+        const auto panel = PanelRegistry::instance().get_panel(id);
+        if (!panel || !panel->enabled)
+            return;
+        std::string editor = panel->id;
+        if (panel->space == PanelSpace::MainPanelTab) {
+            focus_panel_name_ = id;
+            editor = screen::editors::kProperties;
+        } else if (panel->space == PanelSpace::SceneHeader) {
+            editor = screen::editors::kScene;
+        } else if (!isPanelEditorSpace(panel->space)) {
+            return;
+        }
+        bool revealed = false;
+        viewer_->screens().edit([&](screen::Screen& screen) { revealed = screen.revealDockFor(screen.findEditor(editor)); });
+        if (revealed) {
+            screen_host_.refreshLayout();
+            if (auto* rendering = viewer_->getRenderingManager())
+                rendering->markDirty(DirtyFlag::VIEWPORT, FrameReason::ViewportResize);
+            viewer_->projectMarkSessionChapterCommitted("GUIL");
+        }
+        lfs::python::request_redraw();
+    }
+
+    void GuiManager::queueSideDockToggle(const lfs::core::SideDock side) {
+        if (!viewer_)
+            return;
+        const auto request = [this, side] {
+            const bool right = side == lfs::core::SideDock::Right;
+            viewer_->screens().edit([right](screen::Screen& screen) { screen.setDockCollapsed(right, !screen.dockCollapsed(right)); });
+            screen_host_.refreshLayout();
+            if (auto* rendering = viewer_->getRenderingManager())
+                rendering->markDirty(DirtyFlag::VIEWPORT, FrameReason::ViewportResize);
+            viewer_->projectMarkSessionChapterCommitted("GUIL");
+            lfs::python::request_redraw();
+        };
+        if (viewer_->isOnViewerThread())
+            request();
+        else
+            viewer_->postWork(VisualizerImpl::WorkItem{.run = request, .cancel = {}});
+    }
+
     void GuiManager::requestUiVisibilityToggle() {
         auto* const wm = viewer_ ? viewer_->getWindowManager() : nullptr;
         if (!wm) {
@@ -5856,6 +5979,7 @@ namespace lfs::vis::gui {
             // preserve, so commit directly and let the normal layout pass resolve it.
             ui_hidden_ = ui_visibility_target_hidden_;
             ui_visibility_layout_committed_ = true;
+            viewer_->projectMarkSessionChapterCommitted("GUIL");
         }
 
         LOG_DEBUG("UI visibility transition prepared: target_hidden={}, committed={}",
@@ -6221,6 +6345,7 @@ namespace lfs::vis::gui {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.async_poll", 0.25);
             async_tasks_.pollMesh2SplatCompletion();
             async_tasks_.pollSplatSimplifyCompletion();
+            async_tasks_.pollCameraSelectionCompletion();
         }
 
         // Poll UV package manager for async operations
@@ -6507,6 +6632,10 @@ namespace lfs::vis::gui {
         }
         const screen::Rect work_rect{screen.work_pos.x, screen.work_pos.y, screen.work_size.x, screen.work_size.y};
         syncEditorFlags();
+        const auto& layout_screen = viewer_->screens().screen();
+        rml_viewport_overlay_.setSideDocks(
+            !ui_hidden_ && layout_screen.dockColumns(false) != 0, layout_screen.dockCollapsed(false),
+            !ui_hidden_ && layout_screen.dockColumns(true) != 0, layout_screen.dockCollapsed(true));
         if (!focus_panel_name_.empty() && screen_host_.properties().focusTab(focus_panel_name_)) {
             viewer_->screens().edit([](screen::Screen& s) { s.openEditor(screen::editors::kProperties); });
             focus_panel_name_.clear();
@@ -6530,6 +6659,18 @@ namespace lfs::vis::gui {
             screen_generation != last_ui_layout_screen_generation_ ||
             reg.visibility_revision() != last_ui_layout_panel_visibility_revision_;
 
+        const bool layout_resize_active =
+            screen_host_.gestureActive();
+        if (ui_layout_changed && layout_resize_active) {
+            ui_layout_changed_during_resize_ = true;
+        } else if (!layout_resize_active &&
+                   ui_layout_changed_during_resize_) {
+            if (viewer_) {
+                viewer_->projectMarkSessionChapterCommitted("GUIL");
+            }
+            ui_layout_changed_during_resize_ = false;
+        }
+
         if (ui_layout_changed) {
             LOG_TIMER_THRESHOLD("gui_render.panel_setup.layout_state_update", 0.25);
             ui_layout_settle_frames_ = kUiLayoutSettleFrames;
@@ -6543,6 +6684,7 @@ namespace lfs::vis::gui {
             last_ui_layout_work_size_ = screen.work_size;
             last_ui_layout_ui_hidden_ = ui_hidden_;
             last_ui_layout_screen_generation_ = screen_generation;
+            rml_viewport_overlay_.setSplitViewLayout(viewer_->screens().screen().views().size() > 1);
             last_ui_layout_panel_visibility_revision_ = reg.visibility_revision();
         }
 
@@ -6556,6 +6698,16 @@ namespace lfs::vis::gui {
                 !screen_host_.gestureActive();
             const bool pointer_free = !block_underlay_input && !float_blocks_pointer && !viewport_pointer_captured;
             screen_host_.processInput(panel_input, pointer_free);
+            // Unload after the input dispatch returns: unloading unregisters the plugin's panels.
+            if (const auto id = screen_host_.properties().takeClosedTab(); !id.empty()) {
+                if (viewer_)
+                    viewer_->projectMarkSessionChapterCommitted("GUIL");
+                if (focus_panel_name_ == id)
+                    focus_panel_name_.clear();
+                const auto unload = python::bridge().unload_panel_plugin;
+                if (!unload || !unload(id.c_str()))
+                    LOG_WARN("Closing panel tab '{}' did not unload its plugin", id);
+            }
             screen_host_.draw(ctx, draw_ctx, panel_input, ui_layout_changed || block_underlay_input,
                               panel_animation_demand);
             viewport_layout_ = activeViewportLayout(screen);
@@ -6584,7 +6736,30 @@ namespace lfs::vis::gui {
         rml_viewport_overlay_.setViewportBounds(
             viewport_layout_.pos, viewport_layout_.size,
             {panel_input.screen_x, panel_input.screen_y});
-        rml_viewport_overlay_.setSplitDividerOverlay({});
+        // Each view draws its split divider as a shape overlay; the active view's
+        // RML overlay only labels the two comparison panels.
+        RmlViewportOverlay::SplitDividerOverlayState split_divider_state;
+        if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr;
+            rendering && splitViewUsesPLYComparison(rendering->settingsForView(viewport_layout_.view).split_view_mode)) {
+            const auto view = viewport_layout_.view;
+            const auto divider_x = rendering->getSplitDividerScreenX(view, viewport_layout_.pos, viewport_layout_.size);
+            const auto content_bounds = rendering->getContentBounds(view, glm::ivec2(
+                                                                              std::max(static_cast<int>(viewport_layout_.size.x), 0),
+                                                                              std::max(static_cast<int>(viewport_layout_.size.y), 0)));
+            if (divider_x && content_bounds.width > 0.0f && content_bounds.height > 0.0f) {
+                const auto info = rendering->viewState(view).split_view_service_.getInfo();
+                const float inset = 10.0f * current_ui_scale_;
+                split_divider_state.left_name = info.left_name;
+                split_divider_state.right_name = info.right_name;
+                split_divider_state.left_name_right = *divider_x - viewport_layout_.pos.x - inset;
+                split_divider_state.right_name_right = content_bounds.x + content_bounds.width - inset;
+                split_divider_state.name_bottom = content_bounds.y + content_bounds.height - inset;
+                const float left_width = *divider_x - viewport_layout_.pos.x - content_bounds.x;
+                const float right_width = content_bounds.width - left_width;
+                split_divider_state.name_max_width = std::max(0.0f, std::min(left_width, right_width) - 2.0f * inset);
+            }
+        }
+        rml_viewport_overlay_.setSplitDividerOverlay(split_divider_state);
         RmlViewportOverlay::LodStatsOverlayState lod_stats_state;
         if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
             lod_stats_state = makeLodStatsOverlayState(rendering->getLodStats());
@@ -6598,6 +6773,16 @@ namespace lfs::vis::gui {
                 gt_metrics_config.visible = true;
                 gt_metrics_config.show_ssim =
                     settings.camera_metrics_mode == RenderSettings::CameraMetricsMode::PSNRSSIM;
+#if LFS_BUILD_TRAINER
+                const auto* const trainer_manager = viewer_ ? viewer_->getTrainerManager() : nullptr;
+                const auto* const trainer = trainer_manager ? trainer_manager->getTrainer() : nullptr;
+                if (!trainer || !trainer->isInitialized()) {
+                    gt_metrics_config.metrics_status =
+                        AppStore::CameraMetricsStatus::NeedsInitializedTrainingSession;
+                }
+#else
+                gt_metrics_config.metrics_status = AppStore::CameraMetricsStatus::NeedsInitializedTrainingSession;
+#endif
 
                 const auto content_bounds = rendering->getContentBounds(rendering->activeViewId(), glm::ivec2(
                                                                                                        std::max(static_cast<int>(viewport_layout_.size.x), 0),
@@ -6891,6 +7076,8 @@ namespace lfs::vis::gui {
             if (status_input) {
                 rml_status_bar_.processInput(panel_input, status_bar_x, status_bar_y,
                                              status_bar_w, status_bar_height);
+            } else {
+                rml_status_bar_.clearTooltip();
             }
             rml_status_bar_.render(draw_ctx, status_bar_x, status_bar_y,
                                    status_bar_w, status_bar_height,
@@ -6932,7 +7119,10 @@ namespace lfs::vis::gui {
             viewer_->getWindowManager() &&
             viewer_->getWindowManager()->manualResizeEdgeMask() != 0;
         if (!window_resize_active) {
-            const auto rml_cursor = rmlui_manager_.consumeCursorRequest();
+            auto rml_cursor = rmlui_manager_.consumeCursorRequest();
+            if (const auto overlay_cursor = rml_viewport_overlay_.cursorRequest();
+                !block_underlay_input && overlay_cursor != RmlCursorRequest::None)
+                rml_cursor = overlay_cursor;
             const bool floating_resize_applied =
                 !floating_panel_cursor_hidden_ && has_floating_panels &&
                 reg.apply_floating_resize_cursor();
@@ -7155,6 +7345,13 @@ namespace lfs::vis::gui {
                 // Mark the due refresh consumed before buildViewportFrameDesc
                 // can re-arm the timer for a partial upload batch.
                 static_cast<void>(consumeCameraThumbnailRefresh());
+                if (window_manager) {
+                    const auto& input = window_manager->frameInput();
+                    drawn_viewport_gizmo_hover_ = gizmo_manager_.viewportGizmoPress()
+                                                      ? -1
+                                                      : gizmo_manager_.viewportGizmoHover(input.mouse_x, input.mouse_y);
+                }
+                bool viewport_pass_ready = false;
                 for (auto id : visible_views) {
                     auto& view = rendering->viewState(id);
                     auto& compositor = viewport_compositors_[id];
@@ -7169,13 +7366,17 @@ namespace lfs::vis::gui {
                         viewport_desc = buildViewportFrameDesc(
                             id, {graphics_frame.width, graphics_frame.height}, graphics_frame.frame_slot);
                     }
+                    viewport_desc.capture_scene = !viewport_desc.mesh_items.empty() && viewer_ &&
+                                                  viewer_->hasActiveSceneCaptureJob() &&
+                                                  id == rendering->activeViewId();
                     if (!compositor)
                         compositor = createViewportReferenceRenderer(
                             *window_manager->getGraphicsContext(),
                             viewport_compositor_resources_);
-                    const bool viewport_pass_ready = compositor &&
-                                                     compositor->initialize(*window_manager->getGraphicsContext());
-                    if (viewport_pass_ready) {
+                    const bool view_pass_ready = compositor &&
+                                                 compositor->initialize(*window_manager->getGraphicsContext());
+                    viewport_pass_ready |= view_pass_ready;
+                    if (view_pass_ready) {
                         LOG_TIMER_THRESHOLD("gui_render.viewport_pass_prepare_record", 0.25);
                         compositor->prepare(*window_manager->getGraphicsContext(), viewport_desc, view);
                         compositor->recordFrame(graphics_frame, viewport_desc, view);
@@ -7200,10 +7401,11 @@ namespace lfs::vis::gui {
                         renderFloatingPanelDragCursor();
                         rmlui_manager_.endFrame();
                     } else {
-                        rmlui_manager_.clearQueue();
+                        rmlui_manager_.clearQueue(false);
                     }
                 }
                 if (viewer_) {
+                    viewer_->completeSceneCaptureFrame(viewport_pass_ready);
                     viewer_->processRenderWorkQueue();
                 }
                 // Synchronous full-window capture explicitly submits and consumes
@@ -7217,7 +7419,7 @@ namespace lfs::vis::gui {
                     }
                 }
             } else if (graphics_context) {
-                rmlui_manager_.clearQueue();
+                rmlui_manager_.clearQueue(false);
                 clearLineRendererCommands();
                 if (graphics_context->terminalState() == RendererTerminalState::Running &&
                     !graphics_context->lastError().empty()) {
@@ -7230,6 +7432,7 @@ namespace lfs::vis::gui {
                              interactive_transition_resume_training_);
                 }
                 if (viewer_) {
+                    viewer_->completeSceneCaptureFrame(false);
                     viewer_->processRenderWorkQueue();
                 }
             }
@@ -7243,10 +7446,12 @@ namespace lfs::vis::gui {
                 if (auto* const overlay_rendering = viewer_ ? viewer_->getRenderingManager() : nullptr)
                     overlay_rendering->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
             }
+            rmlui_manager_.renderNativeWindows();
             return presented;
         }
 
         if (!vulkan_gui_ && viewer_) {
+            viewer_->completeSceneCaptureFrame(false);
             viewer_->processRenderWorkQueue();
         }
         updateInteractiveTransitionGuard();
@@ -7588,6 +7793,10 @@ namespace lfs::vis::gui {
         if (align_tool && align_tool->isEnabled() && !ui_hidden_) {
             align_tool->renderUI(ctx, nullptr);
         }
+        auto* scale_distance_tool = ctx.viewer->getScaleDistanceTool();
+        if (scale_distance_tool && scale_distance_tool->isEnabled() && !ui_hidden_) {
+            scale_distance_tool->renderUI(ctx, nullptr);
+        }
     }
 
     void GuiManager::renderViewportDecorations() {
@@ -7658,6 +7867,9 @@ namespace lfs::vis::gui {
 
     void GuiManager::commitUiVisibilityTransition(const bool matched_frame) {
         ui_hidden_ = ui_visibility_target_hidden_;
+        if (viewer_) {
+            viewer_->projectMarkSessionChapterCommitted("GUIL");
+        }
         viewport_layout_ = ui_visibility_target_layout_;
         ui_visibility_layout_committed_ = true;
         ui_visibility_target_ready_ = false;
@@ -7752,6 +7964,7 @@ namespace lfs::vis::gui {
             isModalWindowOpen() ||
             startup_overlay_.blocksUnderlayInput() ||
             (global_context_menu_ && global_context_menu_->isOpen()) ||
+            rmlui_manager_.wantsModalKeyboardCapture() ||
             isViewportExportLocked() ||
             sequencer_ui_.blocksKeyboard();
 
@@ -7877,21 +8090,40 @@ namespace lfs::vis::gui {
         });
 
         ui::FocusTrainingPanel::when([this](const auto&) {
-            focus_panel_name_ = TRAINING_PANEL_ID;
+            revealPanel(TRAINING_PANEL_ID);
             lfs::python::request_redraw();
+        });
+
+        ui::RevealPanel::when([this](const auto& event) {
+            revealPanel(event.id);
+        });
+
+        ui::ToggleSideDock::when([this](const auto& event) {
+            queueSideDockToggle(event.side);
         });
 
         ui::ToggleUI::when([this](const auto&) {
             queueUiVisibilityToggle();
         });
 
-        ui::ToggleVramHud::when([this](const auto&) {
+        const auto save_hud_preferences = [this](LayoutState& state) {
+            bool backed_up = false;
+            state.saveUserPreferences(&backed_up);
+            if (backed_up)
+                enqueueToast(ToastRequest{
+                    .title = LOC("preferences.ui_preferences_backup_title"),
+                    .message = LOC("preferences.ui_preferences_backup_message"),
+                    .level = ErrorNoticeLevel::Warning,
+                });
+        };
+
+        ui::ToggleVramHud::when([this, save_hud_preferences](const auto&) {
             show_vram_hud_ = !show_vram_hud_;
             LayoutState state;
             state.load();
             state.perf_hud_visible = show_vram_hud_;
             state.perf_hud_expanded = perf_hud_expanded_;
-            state.saveUserPreferences();
+            save_hud_preferences(state);
             if (auto* rm = viewer_->getRenderingManager())
                 rm->frameDemandLedger().request({.reason = FrameReason::GuiLayout,
                                                  .scope = FrameScope::Gui,
@@ -7899,13 +8131,13 @@ namespace lfs::vis::gui {
                                                  .detail = "performance_hud"});
         });
 
-        ui::TogglePerfHudExpanded::when([this](const auto&) {
+        ui::TogglePerfHudExpanded::when([this, save_hud_preferences](const auto&) {
             perf_hud_expanded_ = !perf_hud_expanded_;
             LayoutState state;
             state.load();
             state.perf_hud_visible = show_vram_hud_;
             state.perf_hud_expanded = perf_hud_expanded_;
-            state.saveUserPreferences();
+            save_hud_preferences(state);
             if (auto* rm = viewer_->getRenderingManager())
                 rm->frameDemandLedger().request({.reason = FrameReason::GuiLayout,
                                                  .scope = FrameScope::Gui,
@@ -7913,14 +8145,14 @@ namespace lfs::vis::gui {
                                                  .detail = "performance_hud"});
         });
 
-        ui::OpenPerfHudLedger::when([this](const auto&) {
+        ui::OpenPerfHudLedger::when([this, save_hud_preferences](const auto&) {
             perf_hud_expanded_ = true;
             LayoutState state;
             state.load();
             state.perf_hud_visible = show_vram_hud_;
             state.perf_hud_expanded = true;
             state.vram_hud_active_tab = "ledger";
-            state.saveUserPreferences();
+            save_hud_preferences(state);
             if (auto* rm = viewer_->getRenderingManager())
                 rm->frameDemandLedger().request({.reason = FrameReason::GuiLayout,
                                                  .scope = FrameScope::Gui,
@@ -7978,7 +8210,7 @@ namespace lfs::vis::gui {
             size_t available_bytes = e.available_bytes;
             if (project_save) {
                 std::error_code space_error;
-                const auto space = std::filesystem::space(path.parent_path(), space_error);
+                const auto space = lfs::core::native_fs::space(path.parent_path(), space_error);
                 if (!space_error)
                     available_bytes = static_cast<size_t>(space.available);
             }
@@ -8155,6 +8387,10 @@ namespace lfs::vis::gui {
         if (isTransformGizmoOverOrUsing())
             return true;
 
+        // The axis widget shows its sphere and marker under the pointer at once.
+        if (gizmo_manager_.viewportGizmoHover(mouse_x, mouse_y) != drawn_viewport_gizmo_hover_)
+            return true;
+
         if (!guiFocusState().want_capture_mouse && isPositionInViewport(mouse_x, mouse_y)) {
             if (const auto* const scene_manager = viewer_ ? viewer_->getSceneManager() : nullptr;
                 scene_manager && scene_manager->modifierManager().paintModeActive()) {
@@ -8226,6 +8462,9 @@ namespace lfs::vis::gui {
     }
 
     void GuiManager::showWindow(const std::string& name, bool show) {
+        if (window_states_[name] != show && viewer_) {
+            viewer_->projectMarkSessionChapterCommitted("GUIL");
+        }
         window_states_[name] = show;
     }
 
@@ -8238,8 +8477,10 @@ namespace lfs::vis::gui {
     }
 
     ViewportLayout GuiManager::activeViewportLayout(const ScreenState& screen) const {
+        ViewportLayout layout;
+        const auto active = viewer_->screens().screen().activeView();
+        layout.view = active.value;
         if (ui_hidden_) {
-            ViewportLayout layout;
             layout.has_focus = !screen.any_item_active;
             if (const auto* window = viewer_->getWindowManager()) {
                 const auto size = window->getWindowSize();
@@ -8247,9 +8488,6 @@ namespace lfs::vis::gui {
             }
             return layout;
         }
-        ViewportLayout layout;
-        const auto active = viewer_->screens().screen().activeView();
-        layout.view = active.value;
         if (const auto rect = screen_host_.viewContent(active)) {
             layout.pos = {rect->x, rect->y};
             layout.size = {rect->w, rect->h};
@@ -8335,7 +8573,7 @@ namespace lfs::vis::gui {
             return;
         last_pre_scene_panel_sync_generation_ = sync_generation;
 
-        if (!viewer_ || !show_main_panel_ || ui_hidden_) {
+        if (!viewer_ || ui_hidden_ || !screen_host_.isEditorVisible(screen::editors::kProperties)) {
             return;
         }
 
@@ -8525,6 +8763,8 @@ namespace lfs::vis::gui {
         std::optional<double> result;
         const auto now = std::chrono::steady_clock::now();
 
+        result = min_delay(result, rmlui_manager_.secondsUntilNativeGeometryFlush(), "external_window_geometry");
+
         if (!python::is_plugin_preload_running()) {
             result = min_delay(result,
                                PanelRegistry::instance().nextScheduledAnimationDelayForVisiblePanels(
@@ -8556,7 +8796,7 @@ namespace lfs::vis::gui {
     }
 
     bool GuiManager::isViewportExportLocked() const {
-        return async_tasks_.isExporting() || async_tasks_.isExportingVideo();
+        return (async_tasks_.isExporting() && !async_tasks_.isDragExport()) || async_tasks_.isExportingVideo();
     }
 
     void GuiManager::setStartupPluginLoadState(const bool started,
@@ -8595,6 +8835,7 @@ namespace lfs::vis::gui {
             return std::unexpected(lfs::format_for_developer(paths.error()));
         if (const auto backup = paths->resetLayout(); !backup)
             return std::unexpected(lfs::format_for_developer(backup.error()));
+        rmlui_manager_.resetNativeWindowGeometry();
 
         setSequencerVisible(false);
         if (viewer_) {
@@ -8607,7 +8848,6 @@ namespace lfs::vis::gui {
         registry.apply_panel_payloads({});
         registry.set_panel_enabled("lfs.preferences", true);
         resetSceneTreeChrome();
-        setScenePanelActiveTab("scene");
         setTabStripScroll(0.0f);
 
         applyDefaultWindowStates(window_states_);
@@ -8641,6 +8881,7 @@ namespace lfs::vis::gui {
             return std::unexpected(std::string(LOC("preferences.window_manager_unavailable")));
         if (!window_manager->resetPersistentWindowState())
             return std::unexpected(std::string(LOC("preferences.window_state_reset_failed")));
+        rmlui_manager_.resetNativeWindowGeometry();
         return {};
     }
 

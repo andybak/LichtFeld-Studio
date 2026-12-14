@@ -18,7 +18,6 @@ body {
 .area {
     position: absolute;
     box-sizing: border-box;
-    border-radius: 6dp;
     overflow: hidden;
 }
 
@@ -33,8 +32,6 @@ body {
     align-items: center;
     padding: 0 6dp 0 8dp;
     gap: 2dp;
-    border-top-left-radius: 6dp;
-    border-top-right-radius: 6dp;
     border-bottom-width: 1dp;
 }
 
@@ -46,7 +43,6 @@ body {
     padding: 0 5dp 0 6dp;
     margin-right: 6dp;
     gap: 3dp;
-    border-radius: 4dp;
     cursor: pointer;
 }
 
@@ -93,7 +89,6 @@ body {
     height: 20dp;
     padding: 0 7dp;
     gap: 4dp;
-    border-radius: 4dp;
     cursor: pointer;
     white-space: nowrap;
 }
@@ -111,18 +106,6 @@ body {
     padding: 0 4dp;
 }
 
-.hitem.tab {
-    height: 100%;
-    padding: 0 12dp;
-    border-radius: 0;
-    border-bottom-width: 2dp;
-    box-sizing: border-box;
-}
-
-.hitem.tab.closeable {
-    padding-right: 5dp;
-}
-
 .hitem-icon {
     width: 16dp;
     height: 16dp;
@@ -130,19 +113,6 @@ body {
 
 .hitem-label {
     line-height: 20dp;
-}
-
-/* Inactive tabs give up width, ellipsizing their labels, before the header
-   scrolls; the active tab keeps its full label. */
-.hitem.tab:not(.active) {
-    flex: 0 1 auto;
-    min-width: 0;
-}
-
-.hitem.tab:not(.active) .hitem-label {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
 }
 
 .view-label {
@@ -156,6 +126,104 @@ body {
     padding: 1dp 4dp;
 }
 
+/* The category rail of a Properties area: below the header at the left of the
+   content, PropertiesEditor::kTabRailDp wide including its 4dp inset. Labels
+   read bottom to top; ScreenHost::syncTabRails sizes each tab to its label and
+   sets the overflow class, the edges and the disabled scroll buttons. The strip
+   has no scrollbar: the wheel and the buttons scroll it. */
+.tab-rail {
+    position: absolute;
+    left: 4dp;
+    bottom: 4dp;
+    width: 28dp;
+    margin-top: 4dp;
+    overflow: hidden;
+}
+
+.tab-strip {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3dp;
+    overflow: hidden;
+}
+
+.tab-rail.overflow .tab-strip {
+    top: 22dp;
+    bottom: 22dp;
+}
+
+.tab-slot {
+    flex: 0 0 auto;
+}
+
+/* Inactive tabs are recessed; the active one fills the rail and opens toward
+   its content. */
+.tab {
+    position: relative;
+    display: block;
+    box-sizing: border-box;
+    width: 25dp;
+    min-height: 28dp;
+    margin-left: 3dp;
+    border-width: 1dp;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.tab.active {
+    width: 28dp;
+    margin-left: 0;
+    border-right-width: 0;
+    font-weight: 600;
+}
+
+.tab-label {
+    position: absolute;
+    display: block;
+    white-space: nowrap;
+    transform-origin: 0 0;
+    transform: rotate(-90deg);
+    pointer-events: none;
+}
+
+.tab .tab-close {
+    position: absolute;
+    left: 50%;
+    bottom: 2dp;
+    margin-left: -8dp;
+}
+
+.tab-edge {
+    position: absolute;
+    right: 0;
+    width: 1dp;
+    pointer-events: none;
+}
+
+.tab-nav {
+    display: none;
+    position: absolute;
+    left: 0;
+    width: 28dp;
+    height: 20dp;
+    padding: 0;
+    border-width: 0;
+    line-height: 20dp;
+    font-size: 10dp;
+    text-align: center;
+    cursor: pointer;
+}
+
+.tab-rail.overflow .tab-nav { display: block; }
+.tab-nav[disabled] { cursor: default; }
+.tab-scroll-up { top: 0; }
+.tab-scroll-down { bottom: 0; }
+
 .tab-close {
     display: block;
     width: 16dp;
@@ -163,10 +231,9 @@ body {
     margin: 0;
     padding: 0;
     border-width: 0;
-    border-radius: 4dp;
     line-height: 16dp;
     text-align: center;
     font-size: 13dp;
-    font-weight: bold;
+    font-weight: 600;
     cursor: pointer;
 }

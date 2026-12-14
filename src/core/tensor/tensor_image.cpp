@@ -2,12 +2,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core/tensor_image.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
-#include "core/cuda/undistort/undistort.hpp"
+#include "core/shared_image_ops.hpp"
+#include "core/tensor_execution.hpp"
 #include "internal/image_resample.hpp"
 #include "internal/tensor_impl.hpp"
 #include "internal/undistort_resample.hpp"
 #include <format>
-#include <limits>
 #include <stdexcept>
 
 namespace lfs::core::internal {
@@ -69,48 +69,43 @@ namespace lfs::core::internal {
             const auto stream = prepare_inputs_for_stream({&source}, source.stream());
             return backend_ops_for(source).image_warp(source, p, mode, inverse, validity, ExecContext{stream});
         }
+        // The lens inverse runs only on the GPU; CPU images round-trip through it.
+        if (mode == 4)
+            return inverse_distortion_sample_map(p, nullptr).cpu();
+        if (inverse) {
+            const auto gpu = source.to(Device::GPU);
+            Tensor gpu_validity;
+            const auto result = mode == 0   ? distort_image_to_source(gpu, p, gpu_validity, nullptr)
+                                : mode == 1 ? distort_mask_to_source_area(gpu, p, nullptr)
+                                : mode == 2 ? distort_depth_to_source_area(gpu, p, nullptr)
+                                            : distort_normal_to_source_area(gpu, p, nullptr);
+            if (validity)
+                *validity = gpu_validity.cpu();
+            return result.cpu();
+        }
         const bool scalar = input.ndim() == 2;
         const int channels = scalar ? 1 : int(input.size(0));
-        if (mode == 4) {
-            auto samples = Tensor::empty({size_t(p.src_height), size_t(p.src_width), 2}, Device::CPU);
-            auto* values = samples.ptr<float>();
-            for (int y = 0; y < p.src_height; ++y) {
-                for (int x = 0; x < p.src_width; ++x) {
-                    float nx, ny;
-                    if (!undistort_image_point(p, x + 0.5f, y + 0.5f, nx, ny))
-                        nx = ny = std::numeric_limits<float>::quiet_NaN();
-                    const auto i = 2 * (size_t(y) * p.src_width + x);
-                    values[i] = nx;
-                    values[i + 1] = ny;
-                }
-            }
-            return samples;
-        }
-        const int width = inverse ? p.src_width : p.dst_width;
-        const int height = inverse ? p.src_height : p.dst_height;
-        auto output = Tensor::zeros(scalar ? TensorShape{size_t(height), size_t(width)} : TensorShape{size_t(channels), size_t(height), size_t(width)}, Device::CPU);
-        if (validity)
-            *validity = Tensor::zeros({size_t(height), size_t(width)}, Device::CPU, DataType::UInt8);
+        auto output = Tensor::zeros(scalar ? TensorShape{size_t(p.dst_height), size_t(p.dst_width)} : TensorShape{size_t(channels), size_t(p.dst_height), size_t(p.dst_width)}, Device::CPU);
         const int quadrature = warp_math::area_quadrature(p);
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
+        for (int y = 0; y < p.dst_height; ++y) {
+            for (int x = 0; x < p.dst_width; ++x) {
                 if (mode == 0) {
-                    if (inverse)
-                        warp_math::distort_image_to_source_kernel(source.ptr<float>(), output.ptr<float>(), validity->ptr<uint8_t>(), channels, x, y, p);
-                    else if (rgb8)
+                    if (rgb8)
                         warp_math::undistort_image_kernel(source.ptr<uint8_t>(), output.ptr<float>(), channels, x, y, quadrature, p);
                     else
                         warp_math::undistort_image_kernel(source.ptr<float>(), output.ptr<float>(), channels, x, y, quadrature, p);
                 } else {
                     const auto filter = static_cast<warp_math::AreaFilterMode>(mode - 1);
-                    if (inverse)
-                        warp_math::distort_area_to_source_kernel(source.ptr<float>(), output.ptr<float>(), channels, filter, x, y, p);
-                    else
-                        warp_math::undistort_area_kernel(source.ptr<float>(), output.ptr<float>(), channels, filter, x, y, quadrature, p);
+                    warp_math::undistort_area_kernel(source.ptr<float>(), output.ptr<float>(), channels, filter, x, y, quadrature, p);
                 }
             }
         }
         return output;
+    }
+
+    Tensor GpuBackendOps::image_warp_region(const Tensor& source, const UndistortParams& params,
+                                            int x, int y, int width, int height, ExecContext) {
+        return undistort_image_region_tensor(source, params, x, y, width, height);
     }
 
     Tensor GpuBackendOps::image_warp(const Tensor& input, const UndistortParams& params, int mode, bool inverse, Tensor* validity, ExecContext) {
@@ -157,114 +152,81 @@ namespace lfs::core {
 #endif
 
 namespace lfs::core {
-    Tensor inverse_distortion_sample_map(const UndistortParams& params, void* stream) {
-#if LFS_HAS_CUDA
-        if (default_gpu_backend() == GpuBackend::CUDA)
-            return cuda::inverse_distortion_sample_map(params, static_cast<cudaStream_t>(stream));
-#endif
-        auto source = Tensor::empty({1}, Device::GPU);
-        return internal::backend_ops_for(source).image_warp(source, params, 4, true, nullptr, internal::ExecContext{});
+    Tensor fit_image_prior(const Tensor& input, int request_h, int request_w, int render_h, int render_w, bool normal) {
+        const auto backend = gpu_backend_of(input).value();
+        const GpuBackendScope scope(backend);
+        const auto& ops = *shared_image_ops(backend);
+        if (request_h <= 0 || request_w <= 0) {
+            request_h = render_h;
+            request_w = render_w;
+        }
+        using gpu_ops::Resample;
+        auto fitted = ops.resize_prior_async ? ops.resize_prior_async(input, request_h, request_w, normal)
+                                             : ops.resize(input, request_h, request_w, normal ? Resample::NormalPrior : Resample::DepthPrior, 2);
+        if (request_h != render_h || request_w != render_w)
+            fitted = ops.resize(fitted, render_h, render_w, normal ? Resample::LanczosFloatCHW : Resample::LanczosGray, 2);
+        return fitted;
     }
 
-    Tensor undistort_image_region(
-        const Tensor& source, const UndistortParams& params,
-        int x, int y, int width, int height, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(source) == GpuBackend::CUDA)
-            return cuda::undistort_image_region(source, params, x, y, width, height, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::undistort_image_region_tensor(source, params, x, y, width, height);
+    namespace {
+        Tensor warp(const Tensor& input, const UndistortParams& params, int mode, bool inverse,
+                    Tensor* validity, void* stream) {
+            LFS_ASSERT_MSG(!inverse || !params.view, "A camera view only supports forward resampling");
+            if (input.device() == Device::CPU)
+                return internal::warp_image_tensor(input, params, mode, inverse, validity);
+            const auto source = input.contiguous();
+            pin_operands({&source});
+            const auto queue = prepare_inputs_for_stream({&source}, static_cast<cudaStream_t>(stream));
+            return internal::backend_ops_for(source).image_warp(source, params, mode, inverse, validity, {queue});
+        }
+    } // namespace
+
+    Tensor inverse_distortion_sample_map(const UndistortParams& params, void* stream) {
+        LFS_ASSERT_MSG(!params.view, "A camera view only supports forward resampling");
+        auto source = Tensor::empty({1}, Device::GPU);
+        return internal::backend_ops_for(source).image_warp(source, params, 4, true, nullptr, {static_cast<cudaStream_t>(stream)});
+    }
+
+    Tensor undistort_image_region(const Tensor& source, const UndistortParams& params,
+                                  int x, int y, int width, int height, void* stream) {
+        if (source.device() == Device::CPU)
+            return internal::undistort_image_region_tensor(source, params, x, y, width, height);
+        return internal::backend_ops_for(source).image_warp_region(source, params, x, y, width, height, {static_cast<cudaStream_t>(stream)});
     }
 
     Tensor undistort_image(const Tensor& src, const UndistortParams& params, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(src) == GpuBackend::CUDA)
-            return cuda::undistort_image(src, params, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::undistort_image_region_tensor(src, params, 0, 0, params.dst_width, params.dst_height);
+        return undistort_image_region(src, params, 0, 0, params.dst_width, params.dst_height, stream);
     }
 
     Tensor undistort_mask(const Tensor& src, const UndistortParams& params, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(src) == GpuBackend::CUDA)
-            return cuda::undistort_mask(src, params, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::warp_image_tensor(src, params, 1, false, nullptr);
+        return undistort_mask_area(src, params, stream);
     }
 
     Tensor undistort_mask_area(const Tensor& src, const UndistortParams& params, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(src) == GpuBackend::CUDA)
-            return cuda::undistort_mask_area(src, params, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::warp_image_tensor(src, params, 1, false, nullptr);
+        return warp(src, params, 1, false, nullptr, stream);
     }
 
     Tensor undistort_depth_area(const Tensor& src, const UndistortParams& params, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(src) == GpuBackend::CUDA)
-            return cuda::undistort_depth_area(src, params, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::warp_image_tensor(src, params, 2, false, nullptr);
+        return warp(src, params, 2, false, nullptr, stream);
     }
 
     Tensor undistort_normal_area(const Tensor& src, const UndistortParams& params, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(src) == GpuBackend::CUDA)
-            return cuda::undistort_normal_area(src, params, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::warp_image_tensor(src, params, 3, false, nullptr);
+        return warp(src, params, 3, false, nullptr, stream);
     }
 
     Tensor distort_mask_to_source_area(const Tensor& src, const UndistortParams& params, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(src) == GpuBackend::CUDA)
-            return cuda::distort_mask_to_source_area(src, params, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::warp_image_tensor(src, params, 1, true, nullptr);
+        return warp(src, params, 1, true, nullptr, stream);
     }
 
     Tensor distort_depth_to_source_area(const Tensor& src, const UndistortParams& params, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(src) == GpuBackend::CUDA)
-            return cuda::distort_depth_to_source_area(src, params, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::warp_image_tensor(src, params, 2, true, nullptr);
+        return warp(src, params, 2, true, nullptr, stream);
     }
 
     Tensor distort_normal_to_source_area(const Tensor& src, const UndistortParams& params, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(src) == GpuBackend::CUDA)
-            return cuda::distort_normal_to_source_area(src, params, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::warp_image_tensor(src, params, 3, true, nullptr);
+        return warp(src, params, 3, true, nullptr, stream);
     }
 
     Tensor distort_image_to_source(const Tensor& src, const UndistortParams& params, Tensor& validity, void* stream) {
-#if LFS_HAS_CUDA
-        if (gpu_backend_of(src) == GpuBackend::CUDA)
-            return cuda::distort_image_to_source(src, params, validity, static_cast<cudaStream_t>(stream));
-#else
-        (void)stream;
-#endif
-        return internal::warp_image_tensor(src, params, 0, true, &validity);
+        return warp(src, params, 0, true, &validity, stream);
     }
 } // namespace lfs::core

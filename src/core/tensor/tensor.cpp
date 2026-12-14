@@ -1,6 +1,10 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "backend/backend_driver.hpp"
+#include "backend/deferred_target.hpp"
+#include "backend/native_allocation.hpp"
+#include "backend/target_lifetime.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/crash_handler.hpp"
 #include "core/cuda_error.hpp"
@@ -8,13 +12,6 @@
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/pinned_memory_allocator.hpp"
-#if LFS_HAS_CUDA
-#include "core/tensor/backend/cuda/runtime/cuda_event_pool.hpp"
-#include "core/tensor/backend/cuda/runtime/cuda_memory_guard.hpp"
-#include "core/tensor/backend/cuda/runtime/cuda_stream_context.hpp"
-#include "core/tensor/backend/cuda/runtime/memory_pool.hpp"
-#include "core/tensor/backend/cuda/runtime/stream_lifetime.hpp"
-#endif
 #include "core/tensor_cuda_interop.hpp"
 #include "core/tensor_trace.hpp"
 #include "diagnostics/vram_profiler.hpp"
@@ -22,6 +19,8 @@
 #include "internal/tensor_broadcast.hpp"
 #include "internal/tensor_dtype_dispatch.hpp"
 #include "internal/tensor_impl.hpp"
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -30,6 +29,7 @@
 #include <print>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <tuple>
 #include <utility>
 
 // SIMD intrinsics for CPU optimization
@@ -299,7 +299,7 @@ namespace lfs::core {
         case StorageAccountingKind::VulkanExternal:
             add_counter(state.vulkan_external, bytes);
             break;
-        case StorageAccountingKind::MetalOwned:
+        case StorageAccountingKind::BackendOwned:
             break;
         }
     }
@@ -319,7 +319,7 @@ namespace lfs::core {
         case StorageAccountingKind::VulkanExternal:
             subtract_counter(state.vulkan_external, bytes);
             break;
-        case StorageAccountingKind::MetalOwned:
+        case StorageAccountingKind::BackendOwned:
             break;
         }
     }
@@ -352,6 +352,38 @@ namespace lfs::core {
         return storage_accounting_state().vulkan_external.live_bytes.load(std::memory_order_relaxed);
     }
 
+    void Tensor::commit_rows(const size_t rows) const {
+        const auto reserved = storage_meta_ ? storage_meta_->reserved_storage.lock() : nullptr;
+        if (!reserved || shape_.rank() == 0) {
+            return;
+        }
+        LFS_ASSERT_MSG(rows <= capacity(),
+                       std::format("commit_rows({}) exceeds the reserved capacity {}", rows, capacity()));
+        size_t row_elements = 1;
+        for (size_t i = 1; i < shape_.rank(); ++i) {
+            row_elements = checked_product(row_elements, shape_[i], "commit_rows row");
+        }
+        const size_t elements = checked_product(rows, row_elements, "commit_rows elements");
+        reserved->commit(checked_product(storage_offset_ + elements, dtype_size(dtype_), "commit_rows bytes"),
+                         stream());
+    }
+
+    size_t Tensor::committed_rows() const {
+        const auto reserved = storage_meta_ ? storage_meta_->reserved_storage.lock() : nullptr;
+        if (!reserved || shape_.rank() == 0) {
+            return capacity();
+        }
+        size_t row_bytes = dtype_size(dtype_);
+        for (size_t i = 1; i < shape_.rank(); ++i) {
+            row_bytes *= shape_[i];
+        }
+        const size_t offset_bytes = storage_offset_ * dtype_size(dtype_);
+        const size_t committed = reserved->committed_bytes();
+        if (row_bytes == 0 || committed <= offset_bytes) {
+            return row_bytes == 0 ? capacity() : 0;
+        }
+        return std::min(capacity(), (committed - offset_bytes) / row_bytes);
+    }
     // TensorLeaf implementation
     TensorLeaf::TensorLeaf(Tensor tensor)
         : tensor_ptr_(std::make_shared<Tensor>(std::move(tensor))) {}
@@ -508,10 +540,11 @@ namespace lfs::core {
             throw std::runtime_error("Recursive deferred tensor materialization detected");
         }
         const uint64_t lazy_node_id = lazy->node_id != 0 ? lazy->node_id : lazy_expr_id();
-        Tensor published;
-
+        internal::BackendDriver* home_driver = nullptr;
+        // Production and publication use the same gate. Keep it across both
+        // phases rather than unlock/relock it for every materialized alias.
+        std::unique_lock<std::mutex> lock(lazy->gate);
         {
-            std::unique_lock<std::mutex> lock(lazy->gate);
             lazy->gate_owner.store(current_thread, std::memory_order_release);
             struct GateOwnerReset {
                 std::atomic<std::thread::id>& owner;
@@ -534,7 +567,6 @@ namespace lfs::core {
             };
 
             if (lazy->result.is_valid()) {
-                published = lazy->result;
                 unregister_published_materializer();
             } else {
                 Tensor materialized;
@@ -544,12 +576,11 @@ namespace lfs::core {
                             lazy_node_id, cached_materialized)) {
                         validate_materialized(cached_materialized);
                         lazy->result = cached_materialized;
-                        published = lazy->result;
                         unregister_published_materializer();
                     }
                 }
 
-                if (!published.is_valid()) {
+                if (!lazy->result.is_valid()) {
                     if (!lazy->materializer) {
                         throw std::runtime_error("Deferred tensor has no materializer");
                     }
@@ -559,12 +590,11 @@ namespace lfs::core {
                     try {
                         // Materializers launch on the current stream. Without one they would
                         // use the legacy stream, unordered with this tensor's declared home.
-#if LFS_HAS_CUDA
-                        std::optional<CUDAStreamGuard> home_stream;
-                        if (device_ == Device::GPU && internal::gpu_backend_tag(*this) == GpuBackend::CUDA && stream() != nullptr && getCurrentCUDAStream() == nullptr &&
-                            !is_stream_retired(stream()))
-                            home_stream.emplace(stream());
-#endif
+                        std::optional<internal::TensorTargetBinding> home_stream;
+                        if (device_ == Device::GPU && stream()) {
+                            home_driver = &internal::deferred_target_driver(lazy->backend);
+                            home_stream.emplace(*home_driver, *this, true);
+                        }
                         materialized = internal::lazy_planner_execute_plan_for_tensor(*this, materializer);
                         validate_materialized(materialized);
                         lazy->result = materialized;
@@ -577,12 +607,14 @@ namespace lfs::core {
                         }
                         throw;
                     }
-                    published = lazy->result;
                     unregister_published_materializer();
                 }
             }
         }
 
+        // The local lazy owner and the still-held gate pin this result through
+        // publication. No extra Tensor snapshot (or temporary identity) is needed.
+        const Tensor& published = lazy->result;
         const void* old_storage = data_;
         const void* new_storage = published.data_;
         const size_t storage_bytes = published.bytes();
@@ -594,7 +626,6 @@ namespace lfs::core {
 
         const size_t preserved_id = id_;
         // Sibling handles share TensorState; publish its fields under the gate their materializations share.
-        std::unique_lock<std::mutex> publish_lock(lazy->gate);
         ensure_state();
         const bool preserved_tracked = state_->tracked;
         const std::string preserved_name = state_->name;
@@ -603,6 +634,8 @@ namespace lfs::core {
             state_->lazy ? std::optional<GpuBackend>(state_->lazy->backend) : std::nullopt;
 
         data_ = published.data_;
+        // Share the cached ownership directly with this handle. The cached
+        // result must retain its own references for still-deferred siblings.
         data_owner_ = published.data_owner_;
         shape_ = published.shape_;
         strides_ = published.strides_;
@@ -627,10 +660,8 @@ namespace lfs::core {
             }
             const cudaStream_t materialized_stream = published.state_->stream;
             bool keep_home = materialized_stream == nullptr && preserved_stream != nullptr;
-#if LFS_HAS_CUDA
             // A retired home no longer orders anything; the producer is the truth.
             keep_home = keep_home && !is_stream_retired(preserved_stream);
-#endif
             state_->stream = keep_home ? preserved_stream : materialized_stream;
         } else {
             state_->tracked = preserved_tracked;
@@ -641,8 +672,10 @@ namespace lfs::core {
             const GpuBackend backend = internal::gpu_backend_tag(*this);
             LFS_ASSERT_MSG(!lazy_backend || backend == *lazy_backend,
                            "deferred tensor materialized on a different GPU backend than its tag");
-            if (backend != GpuBackend::CUDA) {
-                state_->stream = nullptr;
+            if (state_->stream) {
+                if (!home_driver)
+                    home_driver = &internal::deferred_target_driver(backend);
+                state_->stream = static_cast<cudaStream_t>(home_driver->canonical_home_target(state_->stream));
             }
         }
 
@@ -652,7 +685,7 @@ namespace lfs::core {
         if (state_.use_count() <= 1) {
             state_->lazy.reset();
         }
-        publish_lock.unlock();
+        lock.unlock();
 
         id_ = preserved_id;
         compute_alignment();
@@ -686,18 +719,12 @@ namespace lfs::core {
                        "Tensor constructor received null storage for a non-empty tensor");
 
         if (home_stream != nullptr && device_ == Device::GPU) {
-#if LFS_HAS_CUDA
-            unretire_stream(home_stream);
-#endif
+            internal::observe_native_target(home_stream);
         }
         state_->stream = home_stream;
         init_storage_meta();
         if (device_ == Device::GPU) {
-#if LFS_HAS_CUDA
-            storage_meta_->backend = GpuBackend::CUDA;
-#else
-            storage_meta_->backend = GpuBackend::Vulkan;
-#endif
+            storage_meta_->backend = kCompatibilityRawStorageBackend;
             storage_meta_->gpu_descriptor.byte_size = bytes();
         }
         compute_alignment();
@@ -845,13 +872,12 @@ namespace lfs::core {
     void Tensor::set_stream(cudaStream_t stream) {
         // Vulkan and Metal storage order on their own timelines; a CUDA stream identity
         // on it would make every cross-stream check bridge (a queue submit) for nothing.
-        if (internal::gpu_backend_tag(*this) != GpuBackend::CUDA) {
-            stream = nullptr;
-        }
+        // Every driver preserves the null home. Avoid a registry lookup and a
+        // virtual call when clearing it or publishing a default-target result.
+        if (stream)
+            stream = static_cast<cudaStream_t>(internal::backend_driver(internal::gpu_backend_tag(*this)).canonical_home_target(stream));
         if (stream) {
-#if LFS_HAS_CUDA
-            unretire_stream(stream);
-#endif
+            internal::observe_native_target(stream);
         }
         LFS_ASSERT_MSG(is_valid(),
                        "set_stream requires a valid tensor");
@@ -883,9 +909,7 @@ namespace lfs::core {
 
     void Tensor::record_stream(cudaStream_t stream) const {
         if (stream) {
-#if LFS_HAS_CUDA
-            unretire_stream(stream);
-#endif
+            internal::observe_native_target(stream);
         }
         LFS_ASSERT_MSG(is_valid(),
                        "record_stream requires a valid tensor");
@@ -916,17 +940,8 @@ namespace lfs::core {
     void Tensor::sync_to_stream(cudaStream_t execution_stream) const {
         LFS_ASSERT_MSG(is_valid(),
                        "sync_to_stream requires a valid tensor");
-        if (device_ != Device::GPU ||
-            internal::gpu_backend_tag(*this) != GpuBackend::CUDA) {
-            return;
-        }
-        const cudaStream_t home = stream();
-        if (execution_stream == home) {
-            return;
-        }
-        internal::backend_ops_for(*this).bridge(
-            internal::ExecContext{home}, internal::ExecContext{execution_stream});
-        record_stream(execution_stream);
+        if (device_ == Device::GPU && execution_stream != stream())
+            internal::backend_driver(internal::gpu_backend_tag(*this)).synchronize_tensor_target(*this, execution_stream);
     }
 
     void Tensor::relabel_allocation_for_profiler() {
@@ -975,15 +990,12 @@ namespace lfs::core {
         //
         // The backend service clears pool liveness before shutdown so concurrent
         // and late Tensor deleters cannot re-enter a destroyed singleton.
-#if LFS_HAS_CUDA
-        internal::backend_ops(GpuBackend::CUDA).shutdown();
-#endif
+        for (const auto backend : kCompiledGpuBackends)
+            internal::backend_driver(backend).shutdown_compatibility_pool();
     }
 
     void Tensor::set_memory_pool_iteration(int iteration) {
-#if LFS_HAS_CUDA
-        internal::backend_ops(GpuBackend::CUDA).set_allocation_iteration(iteration);
-#endif
+        internal::backend_driver(configured_gpu_backend()).set_pool_iteration(iteration);
     }
 
     // ============= Destructor =============
@@ -1098,13 +1110,7 @@ namespace lfs::core {
             return;
         }
 
-#if LFS_HAS_CUDA
-        constexpr GpuBackend storage_less_backend = GpuBackend::CUDA;
-#elif defined(LFS_TENSOR_VULKAN)
-        constexpr GpuBackend storage_less_backend = GpuBackend::Vulkan;
-#else
-        constexpr GpuBackend storage_less_backend = GpuBackend::Metal;
-#endif
+        constexpr GpuBackend storage_less_backend = kCompatibilityPointerProbeBackend;
         const GpuBackend backend = device_ == Device::GPU && storage_meta_
                                        ? storage_meta_->backend
                                        : storage_less_backend;
@@ -1639,11 +1645,9 @@ namespace lfs::core {
 
         // Convert on the current stream, or this tensor's own when none is set,
         // after the work that produced this tensor.
-        std::optional<CUDAStreamGuard> conversion_stream;
-#if LFS_HAS_CUDA
-        if (device_ == Device::GPU && internal::gpu_backend_tag(*this) == GpuBackend::CUDA)
-            conversion_stream.emplace(prepare_inputs_for_stream({this}));
-#endif
+        std::optional<internal::TensorTargetBinding> conversion_stream;
+        if (device_ == Device::GPU)
+            conversion_stream.emplace(internal::backend_driver(internal::gpu_backend_tag(*this)), *this, false);
 
 // Macro for type conversions using launch_convert_type
 #define CONVERT_DTYPE_CUDA(FROM_TYPE, TO_TYPE, FROM_DTYPE, TO_DTYPE)         \
@@ -1702,16 +1706,11 @@ namespace lfs::core {
             if (numel() == 0)
                 return result;
 
-            if (const auto backend = gpu_backend_of(*this); backend && *backend != GpuBackend::CUDA) {
+            if (device_ == Device::GPU) {
                 internal::backend_ops_for(*this).convert_type(
                     internal::storage_ref(*this), internal::storage_ref(result),
                     numel(), internal::ExecContext{result.stream()});
                 return result;
-            }
-
-            if (device_ == Device::GPU) {
-                // != 0 on the device, so NaN maps to true like the CPU loop.
-                return ne(internal::allocate_zeros_like(*this, TensorShape(), dtype_)); // rank-0 keeps the input shape
             }
             const float* src = ptr<float>();
             unsigned char* dst = result.ptr<unsigned char>();
@@ -1799,18 +1798,19 @@ namespace lfs::core {
 
         // Bool <-> Int32: Manual conversion (bool != 0 logic)
         if (dtype_ == DataType::Int32 && dtype == DataType::Bool) {
-            if (device_ == Device::GPU && numel() > 0) {
-                // != 0 on the device.
-                return ne(internal::allocate_zeros_like(*this, TensorShape(), dtype_)); // rank-0 keeps the input shape
-            }
             auto result = internal::allocate_like(*this, shape_, DataType::Bool);
             if (numel() == 0)
                 return result;
 
-            const int* src = ptr<int>();
-            unsigned char* dst = result.ptr<unsigned char>();
-            for (size_t i = 0; i < numel(); ++i) {
-                dst[i] = (src[i] != 0) ? 1 : 0;
+            if (device_ == Device::GPU) {
+                internal::backend_ops_for(*this).convert_type(
+                    internal::storage_ref(*this), internal::storage_ref(result),
+                    numel(), internal::ExecContext{result.stream()});
+            } else {
+                const int* src = ptr<int>();
+                unsigned char* dst = result.ptr<unsigned char>();
+                for (size_t i = 0; i < numel(); ++i)
+                    dst[i] = src[i] != 0 ? 1 : 0;
             }
             return result;
         }
@@ -3272,10 +3272,27 @@ namespace lfs::core {
             old_data = logical_source.data_ptr();
         }
 
-        // Allocate new buffer
+        // Allocate new buffer. On CUDA the rows past the current size are only
+        // a reservation, committed as the tensor grows into them (commit_rows).
         void* new_data = nullptr;
         internal::StorageRef new_gpu_storage{};
+        std::shared_ptr<internal::ReservedDeviceStorage> reserved;
         if (device_ == Device::GPU) {
+            // Rows past the current size may stay a reservation, committed as
+            // the tensor grows into them (commit_rows).
+            reserved = internal::backend_ops_for(*this).reserve_storage(
+                new_bytes, checked_product(numel(), element_size, "reserve live bytes"),
+                internal::ExecContext{.cuda_stream = stream()});
+        }
+        if (reserved) {
+            new_data = reserved->data();
+            new_gpu_storage.backend = internal::gpu_backend_tag(*this);
+            new_gpu_storage.data = new_data;
+            new_gpu_storage.byte_offset = 0;
+            new_gpu_storage.dtype = dtype_;
+            new_gpu_storage.meta = nullptr;
+            new_gpu_storage.flags = reserved->storage_flags();
+        } else if (device_ == Device::GPU) {
             new_gpu_storage = internal::backend_ops_for(*this).allocate(
                 new_bytes, alignof(std::max_align_t),
                 internal::ExecContext{
@@ -3301,11 +3318,11 @@ namespace lfs::core {
         }
 
         std::shared_ptr<void> new_owner;
-        if (device_ == Device::GPU) {
-            const StorageAccountingKind accounting_kind =
-                new_gpu_storage.backend == GpuBackend::Vulkan  ? StorageAccountingKind::VulkanOwned
-                : new_gpu_storage.backend == GpuBackend::Metal ? StorageAccountingKind::MetalOwned
-                                                               : StorageAccountingKind::CudaDirect;
+        if (reserved) {
+            // The reservation records its committed bytes itself.
+            new_owner = std::shared_ptr<void>(reserved, new_data);
+        } else if (device_ == Device::GPU) {
+            const auto accounting_kind = internal::allocation_accounting(new_gpu_storage);
             record_storage_allocation(accounting_kind, new_bytes);
             const cudaStream_t allocation_stream = stream();
             const GpuStorageDescriptor released_descriptor =
@@ -3316,7 +3333,7 @@ namespace lfs::core {
                                                          released_descriptor,
                                                          accounting_kind,
                                                          allocation_stream](void* ptr) {
-                if (ptr && (new_gpu_storage.backend == GpuBackend::Vulkan ||
+                if (ptr && (internal::allocation_release_after_teardown(new_gpu_storage) ||
                             !gpu_process_teardown_started())) {
                     StorageMeta owner;
                     owner.backend = new_gpu_storage.backend;
@@ -3334,21 +3351,22 @@ namespace lfs::core {
             });
         }
         auto new_storage_meta = std::make_shared<StorageMeta>();
-        if (device_ == Device::GPU) {
-            new_storage_meta->backend = storage_meta_ ? storage_meta_->backend
-                                                      : GpuBackend::CUDA;
+        if (reserved) {
+            new_storage_meta->backend = new_gpu_storage.backend;
+            new_storage_meta->gpu_descriptor.byte_size = new_bytes;
+            new_storage_meta->gpu_descriptor.accounting_kind = internal::allocation_accounting(new_gpu_storage);
+            new_storage_meta->external_kind = internal::allocation_label(new_gpu_storage);
+            new_storage_meta->reserved_storage = reserved;
+        } else if (device_ == Device::GPU) {
+            new_storage_meta->backend = new_gpu_storage.backend;
             if (new_gpu_storage.meta != nullptr) {
                 new_storage_meta->gpu_descriptor =
                     new_gpu_storage.meta->gpu_descriptor;
             } else {
                 new_storage_meta->gpu_descriptor.byte_size = new_bytes;
-                new_storage_meta->gpu_descriptor.accounting_kind =
-                    StorageAccountingKind::CudaDirect;
+                new_storage_meta->gpu_descriptor.accounting_kind = internal::allocation_accounting(new_gpu_storage);
             }
-            new_storage_meta->external_kind =
-                new_gpu_storage.backend == GpuBackend::Vulkan
-                    ? ""
-                    : "cuda.direct";
+            new_storage_meta->external_kind = internal::allocation_label(new_gpu_storage);
         }
 
         // Copy existing data
@@ -3396,36 +3414,12 @@ namespace lfs::core {
           tensor_info_(t ? t->str() : "") {}
 
     Tensor Tensor::empty_exact(TensorShape shape, DataType dtype) {
-        LFS_ASSERT_MSG(is_supported_dtype(dtype), "empty_exact received an invalid dtype");
-        const size_t elements = shape.elements();
-        LFS_ASSERT_MSG(elements == 0 || dtype_size(dtype) <= std::numeric_limits<size_t>::max() / elements,
-                       "empty_exact byte count overflow");
-        const size_t bytes = elements * dtype_size(dtype);
-        // Only the CUDA pool rounds sizes up into retained buckets.
-        if (bytes == 0 || internal::resolve_new_gpu_storage_backend() != GpuBackend::CUDA) {
-            return empty(std::move(shape), Device::GPU, dtype);
-        }
-
-        Tensor t;
-        t.shape_ = shape;
-        t.strides_ = shape.strides();
-        t.storage_offset_ = 0;
-        t.is_contiguous_ = true;
-        t.device_ = Device::GPU;
-        t.dtype_ = dtype;
-        t.id_ = next_id_++;
-        t.ensure_state();
-        t.state_->stream = getCurrentCUDAStream();
-        const cudaStream_t stream = t.state_->stream;
-        void* ptr = allocate_cuda_storage(
-            bytes, stream, CudaStorageMode::ExactAsync, "tensor.exact", "tensor.empty_exact");
-        t.adopt_storage(ptr, [stream](void* p) { safe_cuda_pool_deallocate(p, stream); });
-        t.data_ = t.data_owner_.get();
-        t.compute_alignment();
-#if LFS_HAS_CUDA
-        CudaMemoryPool::instance().record_tensor(t.data_, t.shape().dims(), bytes, dtype_name(t.dtype_));
-#endif
-        return t;
+        LoadArgs args;
+        args.shape = std::move(shape);
+        args.device = Device::GPU;
+        args.dtype = dtype;
+        args.exact_allocation = true;
+        return load(LoadOp::Empty, args);
     }
 
     Tensor Tensor::zeros_direct(TensorShape shape, size_t capacity, Device device, DataType dtype) {
@@ -3436,7 +3430,6 @@ namespace lfs::core {
         LFS_ASSERT_MSG(shape.rank() > 0,
                        "zeros_direct requires at least one dimension");
         const GpuBackend backend = internal::resolve_new_gpu_storage_backend();
-        const auto stream = backend == GpuBackend::CUDA ? getCurrentCUDAStream() : nullptr;
 
         const size_t current_size = shape[0];
         LFS_ASSERT_MSG(capacity >= current_size,
@@ -3454,6 +3447,7 @@ namespace lfs::core {
                             "zeros_direct byte count");
 
         if (total_bytes == 0) {
+            const auto allocation = internal::backend_driver(backend).empty_tensor_allocation(internal::TensorAllocationKind::Direct);
             Tensor t;
             t.data_ = nullptr;
             static char dummy_owner = 0;
@@ -3464,26 +3458,54 @@ namespace lfs::core {
             t.device_ = device;
             t.dtype_ = dtype;
             t.ensure_state();
-            t.state_->stream = stream;
+            t.state_->stream = static_cast<cudaStream_t>(allocation.target);
             t.state_->capacity = capacity;
             t.state_->logical_size = current_size;
             t.id_ = next_id_++;
             t.init_storage_meta();
             t.storage_meta_->backend = backend;
-            t.storage_meta_->external_kind =
-                backend == GpuBackend::Vulkan ? "" : "cuda.direct";
+            t.storage_meta_->external_kind = allocation.external_kind;
             return t;
         }
 
         auto& backend_ops = internal::backend_ops(backend);
-        internal::StorageRef storage = backend_ops.allocate(
-            total_bytes, alignof(std::max_align_t),
-            internal::ExecContext{
-                .cuda_stream = stream,
-                .allocation_class = internal::AllocationClass::Direct,
-                .allocation_label = "zeros_direct storage allocation",
-                .allocation_operation = "tensor.zeros_direct",
-            });
+        // Rows past the logical size may stay a reservation: commit and zero the
+        // live rows now, the rest as the tensor grows into them (commit_rows).
+        if (capacity > current_size) {
+            const size_t live_bytes = checked_product(
+                checked_product(current_size, row_size, "zeros_direct live elements"),
+                dtype_size(dtype), "zeros_direct live bytes");
+            if (auto reserved = backend_ops.reserve_storage(total_bytes, live_bytes,
+                                                            internal::ExecContext{nullptr})) {
+                internal::StorageRef storage{};
+                storage.backend = backend;
+                storage.data = reserved->data();
+                storage.flags = reserved->storage_flags();
+                Tensor t;
+                t.data_ = storage.data;
+                t.data_owner_ = std::shared_ptr<void>(reserved, storage.data);
+                t.shape_ = shape;
+                t.strides_ = shape.strides();
+                t.storage_offset_ = 0;
+                t.device_ = device;
+                t.dtype_ = dtype;
+                t.ensure_state();
+                t.state_->capacity = capacity;
+                t.state_->logical_size = current_size;
+                t.id_ = next_id_++;
+                t.init_storage_meta();
+                t.storage_meta_->backend = backend;
+                t.storage_meta_->gpu_descriptor.byte_size = total_bytes;
+                t.storage_meta_->gpu_descriptor.accounting_kind = internal::allocation_accounting(storage);
+                t.storage_meta_->external_kind = internal::allocation_label(storage);
+                t.storage_meta_->reserved_storage = reserved;
+                return t;
+            }
+        }
+
+        auto allocation = backend_ops.allocate_tensor({.bytes = total_bytes, .alignment = alignof(std::max_align_t), .kind = internal::TensorAllocationKind::Direct, .label = "zeros_direct storage allocation", .operation = "tensor.zeros_direct"});
+        auto storage = allocation.storage;
+        const auto stream = static_cast<cudaStream_t>(allocation.target);
         storage.dtype = dtype;
         void* const data_ptr = storage.data;
         try {
@@ -3502,9 +3524,7 @@ namespace lfs::core {
         // Create tensor with custom deleter
         Tensor t;
         t.data_ = data_ptr;
-        const StorageAccountingKind accounting_kind =
-            backend == GpuBackend::Vulkan ? StorageAccountingKind::VulkanOwned
-                                          : StorageAccountingKind::CudaDirect;
+        const auto accounting_kind = internal::allocation_accounting(storage);
         record_storage_allocation(accounting_kind, total_bytes);
         const GpuStorageDescriptor released_descriptor =
             storage.meta != nullptr ? storage.meta->gpu_descriptor
@@ -3522,7 +3542,7 @@ namespace lfs::core {
             // release long-lived holders while CUDA is still healthy. The deleter
             // rebuilds a by-value descriptor so it never dereferences a freed
             // allocator record after shutdown and reinitialization.
-            if (storage.backend == GpuBackend::Vulkan ||
+            if (internal::allocation_release_after_teardown(storage) ||
                 !gpu_process_teardown_started()) {
                 StorageMeta owner;
                 owner.backend = storage.backend;
@@ -3549,12 +3569,9 @@ namespace lfs::core {
             t.storage_meta_->gpu_descriptor = storage.meta->gpu_descriptor;
         } else {
             t.storage_meta_->gpu_descriptor.byte_size = total_bytes;
-            t.storage_meta_->gpu_descriptor.accounting_kind =
-                StorageAccountingKind::CudaDirect;
+            t.storage_meta_->gpu_descriptor.accounting_kind = internal::allocation_accounting(storage);
         }
-        t.storage_meta_->external_kind = backend == GpuBackend::Vulkan
-                                             ? ""
-                                             : "cuda.direct";
+        t.storage_meta_->external_kind = internal::allocation_label(storage);
 
         return t;
     }

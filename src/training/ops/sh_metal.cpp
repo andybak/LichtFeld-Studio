@@ -6,12 +6,14 @@
 #include "sh_metal.hpp"
 
 #include "core/logger.hpp"
+#include "core/pieces.hpp"
 #include "core/sh_layout.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "metal_families.hpp"
 #include "metal_kernels.hpp"
 
+#include <algorithm>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -26,8 +28,11 @@ namespace lfs::training {
             return address(tensor);
         }
 
+        // Bytes of one byte fill or row copy dispatch; longer calls go in pieces.
+        constexpr size_t kBytePieceItems = size_t{1} << 31;
+
         struct CopyParams {
-            uint64_t source, destination, width, rows, source_pitch, destination_pitch;
+            uint64_t source, destination, width, rows, source_pitch, destination_pitch, first, count;
         };
 
         void copy_rows(const uint64_t source, const uint64_t destination, const size_t width, const size_t rows,
@@ -35,8 +40,10 @@ namespace lfs::training {
                        const std::initializer_list<const core::Tensor*> uses) {
             if (width == 0 || rows == 0)
                 return;
-            const CopyParams params{source, destination, width, rows, source_pitch, destination_pitch};
-            launch_items("sh_copy_rows", params, uses, width * rows);
+            core::for_each_piece(width * rows, kBytePieceItems, [&](const size_t first, const size_t count) {
+                const CopyParams params{source, destination, width, rows, source_pitch, destination_pitch, first, count};
+                launch_items("sh_copy_rows", params, uses, count);
+            });
         }
 
     } // namespace metal
@@ -316,8 +323,10 @@ namespace lfs::training {
         void fill_bytes(Tensor& storage, const size_t byte_count, const uint8_t value) {
             if (byte_count == 0)
                 return;
-            const FillParams params{mk::address(storage), byte_count, value};
-            mk::launch_items("sh_fill_bytes", params, {&storage}, byte_count);
+            core::for_each_piece(byte_count, mk::kBytePieceItems, [&](const size_t first, const size_t count) {
+                const FillParams params{mk::address(storage) + first, count, value};
+                mk::launch_items("sh_fill_bytes", params, {&storage}, count);
+            });
         }
 
         // Metal tensors cannot view raw device memory, so the result is an owned

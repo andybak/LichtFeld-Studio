@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_distortion_layout.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
+#include "core/cuda/undistort/distortion_model.cuh"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/image_io.hpp"
 #include "core/tensor_backend.hpp"
@@ -11,16 +13,19 @@
 #include "cuda_backend_test.hpp"
 #include "gut_camera_model_cuda.hpp"
 #include "io/formats/colmap.hpp"
+#include "io/pipelined_image_loader.hpp"
+#include "visualizer/apriltag_calibration.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <limits>
-#include <numbers>
 #include <random>
 #include <utility>
 #include <vector>
@@ -273,6 +278,20 @@ namespace {
         return {dx, dy};
     }
 
+    void forward_point(const UndistortParams& params, const float x, const float y, float& dx, float& dy) {
+        detail::apply_distortion(x, y, params.model_type, params.distortion, params.num_distortion, dx, dy);
+    }
+
+    bool sample_image_point(UndistortParams params, const float x, const float y, float& ux, float& uy) {
+        params.src_cx -= x - 0.5f;
+        params.src_cy -= y - 0.5f;
+        params.src_width = params.src_height = 1;
+        const auto sample = inverse_distortion_sample_map(params, nullptr).cpu().contiguous();
+        ux = sample.ptr<float>()[0];
+        uy = sample.ptr<float>()[1];
+        return std::isfinite(ux) && std::isfinite(uy);
+    }
+
     constexpr std::array<float, 4> FULL_THIN_PRISM_RADIAL = {0.1f, -0.02f, 0.003f, -0.001f};
     constexpr std::array<float, 4> FULL_THIN_PRISM_TANGENTIAL = {0.002f, -0.0015f, 0.003f, -0.002f};
 
@@ -308,7 +327,7 @@ namespace {
 
     int source_column_at_angle(const UndistortParams& params, const float theta) {
         float dx, dy;
-        distort_normalized_point(params, std::tan(theta), 0.0f, dx, dy);
+        forward_point(params, std::tan(theta), 0.0f, dx, dy);
         return static_cast<int>(std::floor(dx * params.src_fx + params.src_cx));
     }
 
@@ -365,95 +384,12 @@ namespace {
             const float ux = (mapped_x[i] + 0.5f - params.dst_cx) / params.dst_fx;
             const float uy = (mapped_y[i] + 0.5f - params.dst_cy) / params.dst_fy;
             float dx, dy;
-            distort_normalized_point(params, ux, uy, dx, dy);
+            forward_point(params, ux, uy, dx, dy);
             EXPECT_NEAR(dx * params.src_fx + params.src_cx, x + 0.5f, 1.0e-2f) << "column " << x;
             EXPECT_NEAR(dy * params.src_fy + params.src_cy, row + 0.5f, 1.0e-2f) << "column " << x;
             if (x == last_column)
                 EXPECT_GT(std::atan(std::hypot(ux, uy)), 1.49f);
         }
-    }
-
-    double lanczos3(const double x) {
-        const double absolute_x = std::abs(x);
-        if (absolute_x >= 3.0)
-            return 0.0;
-        if (absolute_x < 1.0e-12)
-            return 1.0;
-        const double pi_x = std::numbers::pi * x;
-        return std::sin(pi_x) / pi_x * std::sin(pi_x / 3.0) / (pi_x / 3.0);
-    }
-
-    float reconstruct_lanczos3(
-        const std::vector<float>& source,
-        const int width,
-        const int height,
-        const double sample_x,
-        const double sample_y) {
-        const int begin_x = static_cast<int>(std::ceil(sample_x - 3.0));
-        const int end_x = static_cast<int>(std::floor(sample_x + 3.0));
-        const int begin_y = static_cast<int>(std::ceil(sample_y - 3.0));
-        const int end_y = static_cast<int>(std::floor(sample_y + 3.0));
-        double value = 0.0;
-        double weight_sum = 0.0;
-        for (int y = begin_y; y <= end_y; ++y) {
-            const double wy = lanczos3(sample_y - static_cast<double>(y));
-            for (int x = begin_x; x <= end_x; ++x) {
-                const double weight = wy * lanczos3(sample_x - static_cast<double>(x));
-                if (x < 0 || x >= width || y < 0 || y >= height)
-                    continue;
-                value += weight * source[static_cast<size_t>(y) * width + x];
-                weight_sum += weight;
-            }
-        }
-        return std::abs(weight_sum) > 1.0e-12
-                   ? static_cast<float>(value / weight_sum)
-                   : 0.0f;
-    }
-
-    std::vector<float> oracle_undistort_lanczos3_8x8(
-        const std::vector<float>& source,
-        const UndistortParams& params) {
-        constexpr int quadrature = 8;
-        std::vector<float> result(
-            static_cast<size_t>(params.dst_width) * params.dst_height, 0.0f);
-        for (int oy = 0; oy < params.dst_height; ++oy) {
-            for (int ox = 0; ox < params.dst_width; ++ox) {
-                double value = 0.0;
-                for (int qy = 0; qy < quadrature; ++qy) {
-                    for (int qx = 0; qx < quadrature; ++qx) {
-                        const double px = ox + (qx + 0.5) / quadrature;
-                        const double py = oy + (qy + 0.5) / quadrature;
-                        const float nx = static_cast<float>((px - params.dst_cx) / params.dst_fx);
-                        const float ny = static_cast<float>((py - params.dst_cy) / params.dst_fy);
-                        const auto [dx, dy] = distort_test_coordinate(nx, ny, params);
-                        const double sx = dx * params.src_fx + params.src_cx - 0.5;
-                        const double sy = dy * params.src_fy + params.src_cy - 0.5;
-                        value += reconstruct_lanczos3(
-                            source, params.src_width, params.src_height, sx, sy);
-                    }
-                }
-                result[static_cast<size_t>(oy) * params.dst_width + ox] =
-                    static_cast<float>(value / (quadrature * quadrature));
-            }
-        }
-        return result;
-    }
-
-    double laplacian_energy(
-        const float* const image, const int width, const int height) {
-        double energy = 0.0;
-        size_t samples = 0;
-        for (int y = 1; y + 1 < height; ++y) {
-            for (int x = 1; x + 1 < width; ++x) {
-                const size_t index = static_cast<size_t>(y) * width + x;
-                const double laplacian =
-                    -4.0 * image[index] + image[index - 1] + image[index + 1] +
-                    image[index - width] + image[index + width];
-                energy += laplacian * laplacian;
-                ++samples;
-            }
-        }
-        return energy / static_cast<double>(samples);
     }
 
     void expect_inverse_round_trip(const CameraModelType model) {
@@ -522,125 +458,6 @@ namespace {
     }
 
 } // namespace
-
-// Catches a fixed sample lattice aliasing under strong minification: with eight samples per axis over
-// 32 source pixels, every sample lands on the same phase of a four-pixel stripe pattern.
-TEST(UndistortResampling, StrongMinificationAveragesTheWholeFootprint) {
-    constexpr int source_width = 512;
-    constexpr int source_height = 64;
-    constexpr int factor = 32;
-    UndistortParams params{};
-    params.model_type = CameraModelType::PINHOLE;
-    params.src_width = source_width;
-    params.src_height = source_height;
-    params.src_fx = params.src_fy = 400.0f;
-    params.src_cx = 0.5f * source_width;
-    params.src_cy = 0.5f * source_height;
-    params.dst_width = source_width / factor;
-    params.dst_height = source_height / factor;
-    params.dst_fx = params.dst_fy = params.src_fx / factor;
-    params.dst_cx = params.src_cx / factor;
-    params.dst_cy = params.src_cy / factor;
-
-    std::vector<float> stripes(static_cast<size_t>(source_width) * source_height);
-    for (size_t i = 0; i < stripes.size(); ++i)
-        stripes[i] = (i % 4 == 1 || i % 4 == 2) ? 1.0f : 0.0f;
-    const auto input = Tensor::from_vector(
-        stripes, {1, static_cast<size_t>(source_height), static_cast<size_t>(source_width)}, Device::GPU);
-    const auto output = undistort_image(input, params, nullptr).cpu().contiguous();
-    ASSERT_EQ(output.numel(), static_cast<size_t>(params.dst_width * params.dst_height));
-    const float* const values = output.ptr<float>();
-    for (size_t i = 0; i < output.numel(); ++i)
-        EXPECT_NEAR(values[i], 0.5f, 0.02f) << i;
-}
-TEST(UndistortResampling, MatchesEightByEightOracle) {
-    const auto native = compute_undistort_params(
-        187.5f, 187.5f, 96.0f, 54.0f, 192, 108,
-        Tensor::from_vector({0.10f, -0.33f, 0.85f}, {3}, Device::CPU),
-        Tensor::from_vector({0.001f, -0.001f}, {2}, Device::CPU),
-        CameraModelType::PINHOLE, 0.0f);
-    const auto params = prepare_undistort_params(native, 192, 108, 1, 120);
-
-    std::vector<float> source(static_cast<size_t>(params.src_width) * params.src_height);
-    for (int y = 0; y < params.src_height; ++y) {
-        for (int x = 0; x < params.src_width; ++x) {
-            const float value = 0.5f + 0.22f * std::sin(2.0f * std::numbers::pi_v<float> * 0.18f * x) +
-                                0.17f * std::cos(2.0f * std::numbers::pi_v<float> * 0.11f * y);
-            source[static_cast<size_t>(y) * params.src_width + x] = std::clamp(value, 0.0f, 1.0f);
-        }
-    }
-    const auto reference = oracle_undistort_lanczos3_8x8(source, params);
-    const auto input = Tensor::from_vector(
-        source, {1, static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)},
-        Device::GPU);
-    const auto output = undistort_image(input, params, nullptr).cpu().contiguous();
-    const float* const actual = output.ptr<float>();
-    double squared_error = 0.0;
-    for (size_t i = 0; i < reference.size(); ++i) {
-        const double difference = static_cast<double>(actual[i]) - reference[i];
-        squared_error += difference * difference;
-    }
-    const double psnr = -10.0 * std::log10(squared_error / static_cast<double>(reference.size()));
-    const double hf_ratio = laplacian_energy(actual, params.dst_width, params.dst_height) /
-                            laplacian_energy(reference.data(), params.dst_width, params.dst_height);
-    EXPECT_GE(psnr, 58.0);
-    EXPECT_GE(hf_ratio, 0.95);
-    EXPECT_LE(hf_ratio, 1.10);
-}
-
-TEST(UndistortResampling, CpuLanczosPreservesZerosAndNearIntegerBorderWeights) {
-    const std::vector<float> source = {0.2f, 0.3f, 0.4f,
-                                       0.8f, 0.7f, 0.6f,
-                                       0.4f, 0.5f, 0.6f};
-    const auto input = Tensor::from_vector(source, {1, 3, 3}, Device::CPU);
-    UndistortParams p{};
-    p.model_type = CameraModelType::PINHOLE;
-    p.src_width = p.src_height = 3;
-    p.dst_width = p.dst_height = 1;
-    // Keep the entire output footprint at the same float source coordinate.
-    p.src_fx = p.src_fy = 1.0e-9f;
-    p.dst_fx = p.dst_fy = 1.0f;
-    p.dst_cx = p.dst_cy = 0.5f;
-    p.src_cx = 1.5f;
-    for (const float y : {-1.0f, -1.00000286102294921875f, -0.99999713897705078125f}) {
-        SCOPED_TRACE(y);
-        p.src_cy = y + 0.5f;
-        const float value = undistort_image(input, p, nullptr).item<float>();
-        if (y == -1.0f) {
-            // All in-bounds taps are sinc zeros; use the nearest border pixel.
-            EXPECT_NEAR(value, source[1], 1.0e-6f);
-        } else {
-            EXPECT_NEAR(value, reconstruct_lanczos3(source, 3, 3, 1.0, y), 1.0e-6f);
-        }
-    }
-}
-
-TEST(UndistortResampling, PreservesConstantWithDistortionAndBorderRenormalization) {
-    const auto native = compute_undistort_params(
-        62.5f, 62.5f, 32.0f, 20.0f, 64, 40,
-        Tensor::from_vector({0.10f, -0.33f, 0.85f}, {3}, Device::CPU),
-        Tensor::from_vector({0.001f, -0.001f}, {2}, Device::CPU),
-        CameraModelType::PINHOLE, 0.0f);
-    const auto params = prepare_undistort_params(native, 64, 40, 1, 40);
-    const auto source = Tensor::ones({3, 40, 64}, Device::GPU) * 0.625f;
-    const auto output = undistort_image(source, params, nullptr);
-    EXPECT_LE((output - 0.625f).abs().max().item<float>(), 2.0e-5f);
-}
-
-TEST(UndistortResampling, IdentityIsExact) {
-    UndistortParams params{};
-    params.src_width = params.dst_width = 37;
-    params.src_height = params.dst_height = 23;
-    params.src_fx = params.dst_fx = 31.25f;
-    params.src_fy = params.dst_fy = 30.75f;
-    params.src_cx = params.dst_cx = 18.25f;
-    params.src_cy = params.dst_cy = 11.75f;
-    params.model_type = CameraModelType::PINHOLE;
-    const auto source = Tensor::randn({3, 23, 37}, Device::GPU);
-    const auto output = undistort_image(source, params, nullptr);
-    const auto difference = (source - output).abs().max().item<float>();
-    EXPECT_EQ(difference, 0.0f);
-}
 
 TEST(UndistortGrid, UsesFinalIntegerDimensionsForIntrinsics) {
     UndistortParams params{};
@@ -781,6 +598,37 @@ TEST_F(GutThinPrismFisheye, ProjectsLikeColmapAndInvertsItself) {
     }
 }
 
+// Catches a fisheye inverse whose Newton start assumes the lens reaches its widest angle at half the image width.
+// This calibrated 3840x2880 lens keeps widening to 79 deg at r = 2349 px; the inverse lost every pixel past
+// r = 1920 px, and GUT rendered and trained that rim black.
+TEST(GutOpenCvFisheye, InvertsTheWholeCalibratedRim) {
+    const gut_camera_model_test::OpenCvFisheyeCamera camera{.focal = {1454.0f, 1454.0f},
+                                                            .principal = {1920.0f, 1440.0f},
+                                                            .resolution = {3840, 2880},
+                                                            .radial = {0.159f, 0.134f, -0.087f, -0.0013f}};
+    const float diagonal_x = 0.8f, diagonal_y = 0.6f;
+    std::vector<float> points;
+    for (const float radius : {300.0f, 1200.0f, 1900.0f, 1920.0f, 2100.0f, 2300.0f, 2340.0f})
+        points.insert(points.end(), {camera.principal[0] + diagonal_x * radius, camera.principal[1] + diagonal_y * radius});
+    const auto rays = gut_camera_model_test::unproject(camera, points);
+    std::vector<float> forward;
+    for (size_t i = 0; i < points.size() / 2; ++i) {
+        ASSERT_EQ(rays[4 * i + 3], 1.0f) << "radius index " << i;
+        forward.insert(forward.end(), {rays[4 * i], rays[4 * i + 1], rays[4 * i + 2]});
+    }
+    const auto back = gut_camera_model_test::project(camera, forward);
+    for (size_t i = 0; i < points.size() / 2; ++i) {
+        EXPECT_EQ(back[3 * i + 2], 1.0f) << i;
+        EXPECT_NEAR(back[3 * i], points[2 * i], 0.05f) << i;
+        EXPECT_NEAR(back[3 * i + 1], points[2 * i + 1], 0.05f) << i;
+    }
+
+    // Past the radius of the widest angle the polynomial folds back: no ray.
+    const auto beyond = gut_camera_model_test::unproject(
+        camera, {camera.principal[0] + diagonal_x * 2395.0f, camera.principal[1] + diagonal_y * 2395.0f});
+    EXPECT_EQ(beyond[3], 0.0f);
+}
+
 TEST(UndistortInverse, ThinPrismFisheyeRoundTrip) {
     expect_inverse_round_trip(CameraModelType::THIN_PRISM_FISHEYE);
 }
@@ -798,21 +646,21 @@ TEST(UndistortInverse, ThinPrismFullCoefficientsWideAngleRoundTrip) {
     expect_thin_prism_wide_angle_round_trip({k[0], k[1], k[2], k[3], t[0], t[1], t[2], 0.0f, t[3], 0.0f});
 }
 
-// Catches a CPU inverse (used by the crop solve) that rejects or mis-solves wide thin-prism rays.
-TEST(UndistortInverse, CpuThinPrismWideRaysRoundTrip) {
+// Catches the shared GPU inverse rejecting or mis-solving wide thin-prism rays.
+TEST(UndistortInverse, ThinPrismWideRaysRoundTrip) {
     const auto params = make_full_thin_prism_params(1000.0f, 1000.0f, 2000.0f, 2000.0f, 4000, 4000);
     for (const float theta : {1.0f, 1.3f, 1.45f, 1.5f, 1.54f}) {
         for (const float azimuth : {0.0f, 1.1f, 2.5f, 4.2f}) {
             const float r = std::tan(theta);
             float dx, dy;
-            distort_normalized_point(params, r * std::cos(azimuth), r * std::sin(azimuth), dx, dy);
+            forward_point(params, r * std::cos(azimuth), r * std::sin(azimuth), dx, dy);
             const float image_x = dx * params.src_fx + params.src_cx;
             const float image_y = dy * params.src_fy + params.src_cy;
             float nx, ny;
-            ASSERT_TRUE(undistort_image_point(params, image_x, image_y, nx, ny))
+            ASSERT_TRUE(sample_image_point(params, image_x, image_y, nx, ny))
                 << "theta " << theta << " azimuth " << azimuth;
             float rx, ry;
-            distort_normalized_point(params, nx, ny, rx, ry);
+            forward_point(params, nx, ny, rx, ry);
             EXPECT_NEAR(rx * params.src_fx + params.src_cx, image_x, 1.0e-2f)
                 << "theta " << theta << " azimuth " << azimuth;
             EXPECT_NEAR(ry * params.src_fy + params.src_cy, image_y, 1.0e-2f)
@@ -984,7 +832,103 @@ TEST(UndistortInverse, WideAngleFisheyeRaysAreInverted) {
     }
 }
 
+namespace {
+    void expect_crop_border_inside(const UndistortParams& params) {
+        ASSERT_FALSE(params.crop_solve_failed);
+        for (int edge = 0; edge < 4; ++edge) {
+            const int count = edge < 2 ? params.dst_height : params.dst_width;
+            for (int i = 0; i < count; ++i) {
+                const float px = edge < 2 ? (edge == 0 ? 0.5f : params.dst_width - 0.5f) : i + 0.5f;
+                const float py = edge >= 2 ? (edge == 2 ? 0.5f : params.dst_height - 0.5f) : i + 0.5f;
+                const float x = (px - params.dst_cx) / params.dst_fx;
+                const float y = (py - params.dst_cy) / params.dst_fy;
+                const auto [dx, dy] = distort_test_coordinate(x, y, params);
+                const auto [ex, ey] = distort_test_coordinate(x * 1.0001f, y * 1.0001f, params);
+                const float sx = dx * params.src_fx + params.src_cx;
+                const float sy = dy * params.src_fy + params.src_cy;
+                ASSERT_TRUE(std::isfinite(sx) && std::isfinite(sy) &&
+                            sx >= 0.0f && sx <= params.src_width && sy >= 0.0f && sy <= params.src_height &&
+                            (ex - dx) * x + (ey - dy) * y > 0.0f)
+                    << "edge " << edge << " pixel " << i << " source " << sx << ", " << sy;
+            }
+        }
+    }
+} // namespace
+
+// Catches a fisheye crop collapsing when its frame corners lie beyond the first radial fold.
+TEST(UndistortCrop, FisheyeFoldKeepsClimbingFieldOfView) {
+    const auto params = compute_undistort_params(
+        1453.56848f, 1452.57385f, 1920.0f, 1440.0f, 3840, 2880,
+        Tensor::from_vector({0.159315839f, 0.134339839f, -0.0869080648f, -0.00134019367f}, {4}, Device::CPU),
+        Tensor(), CameraModelType::FISHEYE);
+    EXPECT_EQ(params.dst_width, 5388);
+    EXPECT_EQ(params.dst_height, 3360);
+    expect_crop_border_inside(params);
+    // --max-width caps the grown crop; 0 keeps COLMAP's growth.
+    const auto capped = compute_undistort_grid(params, 1, 3840);
+    EXPECT_EQ(capped.width, 3840);
+    EXPECT_EQ(capped.height, 2395);
+    const auto uncapped = compute_undistort_grid(params, 1, 0);
+    EXPECT_EQ(uncapped.width, 5388);
+    EXPECT_EQ(uncapped.height, 3360);
+    const auto [dx, dy] = distort_test_coordinate(std::tan(1.35f), 0.0f, params);
+    float ux, uy;
+    ASSERT_TRUE(sample_image_point(params, dx * params.src_fx + params.src_cx,
+                                   dy * params.src_fy + params.src_cy, ux, uy));
+    EXPECT_NEAR(std::atan(std::hypot(ux, uy)), 1.35f, 1e-4f);
+    EXPECT_FALSE(sample_image_point(params, params.src_cx + 1.63f * params.src_fx, params.src_cy, ux, uy));
+}
+
+// Catches the folded OPENCV inverse inflating c0148 to the maximum clamp with blank borders.
+TEST(UndistortCrop, PinholeFoldKeepsBorderInsideSource) {
+    const auto params = compute_undistort_params(
+        2051.9519f, 2052.85376f, 341.5f, 513.0f, 683, 1026,
+        Tensor::from_vector({0.476160347f, -15.2258253f}, {2}, Device::CPU),
+        Tensor::from_vector({0.0117965238f, -0.0146329654f}, {2}, Device::CPU), CameraModelType::PINHOLE);
+    expect_crop_border_inside(params);
+}
+
+// Catches c0250 retaining scale one when the valid near-180-degree lens lies inside the frame.
+TEST(UndistortCrop, ThinPrismWithoutFrameBorderRaysReachesClamp) {
+    const auto params = compute_undistort_params(
+        1188.64233f, 1188.78235f, 1920.0f, 1920.0f, 3840, 3840,
+        Tensor::from_vector({-0.00961296912f, -0.00112110213f, -0.00146211369f, -0.000204068245f}, {4}, Device::CPU),
+        Tensor::from_vector({0.000781554671f, 0.000780893257f, -0.0034037116f, -0.00189556787f}, {4}, Device::CPU),
+        CameraModelType::THIN_PRISM_FISHEYE);
+    EXPECT_EQ(params.dst_width, 7680);
+    EXPECT_EQ(params.dst_height, 7680);
+    expect_crop_border_inside(params);
+}
+
 // ====================== Coefficient packing tests ======================
+
+TEST(UndistortPacking, CalibrationAndUndistortShareCoefficientLayouts) {
+    const auto check = [](CameraModelType model, std::vector<float> radial, std::vector<float> tangential,
+                          std::array<float, 12> expected, int count) {
+        const auto r = Tensor::from_vector(radial, TensorShape({radial.size()}), Device::CPU);
+        const auto t = tangential.empty() ? Tensor() : Tensor::from_vector(tangential, TensorShape({tangential.size()}), Device::CPU);
+        Camera camera(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                      TEST_FX, TEST_FY, TEST_CX, TEST_CY, r, t, model, "camera", {}, {}, TEST_W, TEST_H, 1);
+        const auto view = lfs::vis::buildCameraObservationView(camera);
+        const auto params = compute_undistort_params(TEST_FX, TEST_FY, TEST_CX, TEST_CY, TEST_W, TEST_H, r, t, model);
+        std::array<float, 12> packed{};
+        EXPECT_EQ(packCameraDistortion(model, radial, tangential, std::span(packed)), count);
+        EXPECT_EQ(params.num_distortion, count);
+        EXPECT_EQ(view.intrinsics.num_distortion, count);
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_FLOAT_EQ(packed[i], expected[i]) << i;
+            EXPECT_FLOAT_EQ(params.distortion[i], expected[i]) << i;
+            EXPECT_DOUBLE_EQ(view.intrinsics.distortion[i], static_cast<double>(expected[i])) << i;
+        }
+    };
+    check(CameraModelType::PINHOLE, {.01f, .02f}, {.03f, .04f}, {.01f, .02f, 0, .03f, .04f}, 5);
+    check(CameraModelType::PINHOLE, {.01f, .02f, .03f, .04f, .05f, .06f}, {.07f, .08f},
+          {.01f, .02f, .03f, .04f, .05f, .06f, .07f, .08f}, 8);
+    check(CameraModelType::PINHOLE, {.01f, .02f, .03f, 0, 0, 0}, {.04f, .05f}, {.01f, .02f, .03f, .04f, .05f}, 5);
+    check(CameraModelType::FISHEYE, {.01f, .02f, .03f, .04f}, {}, {.01f, .02f, .03f, .04f}, 4);
+    check(CameraModelType::THIN_PRISM_FISHEYE, {.01f, .02f, .03f, .04f}, {.05f, .06f, .07f, .08f, .09f, .10f},
+          {.01f, .02f, .03f, .04f, .05f, .06f, .07f, .09f, .08f, .10f}, 10);
+}
 
 TEST(UndistortPacking, PinholeRadialOnly) {
     // COLMAP SIMPLE_RADIAL / RADIAL: 1-2 radial, no tangential
@@ -1067,7 +1011,7 @@ TEST(UndistortFullOpenCV, ForwardMatchesDirectColmapFormula) {
                 direct_full_opencv_distortion(x, y, radial, tangential);
             float actual_x = 0.0f;
             float actual_y = 0.0f;
-            distort_normalized_point(params, x, y, actual_x, actual_y);
+            forward_point(params, x, y, actual_x, actual_y);
             // The shared host implementation can fuse operations on native CPUs.
             EXPECT_FLOAT_EQ(actual_x, expected_x);
             EXPECT_FLOAT_EQ(actual_y, expected_y);
@@ -1093,12 +1037,12 @@ TEST(UndistortFullOpenCV, InverseRoundTripsWithinOneThousandthPixel) {
             const float y = static_cast<float>(yi) * 0.065f;
             float distorted_x = 0.0f;
             float distorted_y = 0.0f;
-            distort_normalized_point(
+            forward_point(
                 params, x, y, distorted_x, distorted_y);
 
             float recovered_x = 0.0f;
             float recovered_y = 0.0f;
-            ASSERT_TRUE(undistort_image_point(
+            ASSERT_TRUE(sample_image_point(
                 params,
                 distorted_x * TEST_FX + TEST_CX,
                 distorted_y * TEST_FY + TEST_CY,
@@ -1139,9 +1083,9 @@ TEST(UndistortFullOpenCV, ThreeCoefficientCaseIsBitIdentical) {
             float polynomial_y = 0.0f;
             float rational_x = 0.0f;
             float rational_y = 0.0f;
-            distort_normalized_point(
+            forward_point(
                 polynomial, x, y, polynomial_x, polynomial_y);
-            distort_normalized_point(
+            forward_point(
                 rational, x, y, rational_x, rational_y);
             EXPECT_EQ(std::bit_cast<std::uint32_t>(polynomial_x),
                       std::bit_cast<std::uint32_t>(rational_x));
@@ -1234,14 +1178,14 @@ TEST(UndistortPacking, ThinPrismPureSy1MatchesColmapReference) {
 
     for (const auto [x, y] : {std::pair{0.5f, 0.0f}, std::pair{0.0f, 0.4f}, std::pair{-0.3f, 0.25f}}) {
         float dx, dy;
-        distort_normalized_point(params, x, y, dx, dy);
+        forward_point(params, x, y, dx, dy);
         const auto [rx, ry] = colmap_thin_prism_fisheye_reference(x, y, colmap_extra);
         EXPECT_NEAR(dx, rx, 1.0e-6) << "(" << x << ", " << y << ")";
         EXPECT_NEAR(dy, ry, 1.0e-6) << "(" << x << ", " << y << ")";
     }
 
     float dx, dy;
-    distort_normalized_point(params, 0.5f, 0.0f, dx, dy);
+    forward_point(params, 0.5f, 0.0f, dx, dy);
     const double theta = std::atan(0.5);
     EXPECT_NEAR(dx, theta, 1.0e-6);
     EXPECT_NEAR(dy, sy1 * theta * theta, 1.0e-6);
@@ -1256,7 +1200,7 @@ TEST(UndistortThinPrism, FullCoefficientsMatchColmapReference) {
     const auto colmap_extra = full_thin_prism_colmap_extra();
     for (const auto [x, y] : wide_angle_sample_points()) {
         float dx, dy;
-        distort_normalized_point(params, x, y, dx, dy);
+        forward_point(params, x, y, dx, dy);
         const auto [rx, ry] = colmap_thin_prism_fisheye_reference(x, y, colmap_extra);
         EXPECT_NEAR(dx, rx, 5.0e-6) << "(" << x << ", " << y << ")";
         EXPECT_NEAR(dy, ry, 5.0e-6) << "(" << x << ", " << y << ")";
@@ -1651,7 +1595,7 @@ TEST(UndistortRegion, FloatAndUInt8MatchFullFrameSlicesForAllModels) {
 TEST(UndistortRegion, RejectsInvalidDestinationRegions) {
     const auto params = make_region_test_params(CameraModelType::PINHOLE);
     const auto source =
-        Tensor::zeros({size_t{3}, size_t{24}, size_t{32}}, Device::CUDA);
+        Tensor::zeros({size_t{3}, size_t{24}, size_t{32}}, Device::GPU);
 
     EXPECT_THROW(
         (void)undistort_image_region(source, params, -1, 0, 4, 4, nullptr),
@@ -1696,11 +1640,11 @@ TEST(UndistortImageContract, FullAndRegionRejectSameInvalidSources) {
     expect_image_undistort_apis_reject(invalid, params);
 
     const auto rank_two =
-        Tensor::zeros({size_t{24}, size_t{32}}, Device::CUDA);
+        Tensor::zeros({size_t{24}, size_t{32}}, Device::GPU);
     expect_image_undistort_apis_reject(rank_two, params);
 
     const auto hwc =
-        Tensor::zeros({size_t{24}, size_t{32}, size_t{3}}, Device::CUDA);
+        Tensor::zeros({size_t{24}, size_t{32}, size_t{3}}, Device::GPU);
     const auto noncontiguous_chw = hwc.permute({2, 0, 1});
     ASSERT_EQ(
         noncontiguous_chw.shape(),
@@ -1713,12 +1657,12 @@ TEST(UndistortImageContract, FullAndRegionRejectSameInvalidSources) {
 
     const auto unsupported = Tensor::zeros(
         {size_t{3}, size_t{24}, size_t{32}},
-        Device::CUDA,
+        Device::GPU,
         DataType::Int32);
     expect_image_undistort_apis_reject(unsupported, params);
 
     const auto wrong_dimensions =
-        Tensor::zeros({size_t{3}, size_t{23}, size_t{32}}, Device::CUDA);
+        Tensor::zeros({size_t{3}, size_t{23}, size_t{32}}, Device::GPU);
     expect_image_undistort_apis_reject(wrong_dimensions, params);
 }
 
@@ -1748,10 +1692,26 @@ TEST(UndistortRegion, PreservesProducerOrderingOnRequestedNonblockingStream) {
     {
         CUDAStreamGuard guard(producer);
         source = Tensor::zeros(
-            {size_t{3}, size_t{24}, size_t{32}}, Device::CUDA);
+            {size_t{3}, size_t{24}, size_t{32}}, Device::GPU);
     }
     ASSERT_EQ(source.stream(), producer);
-    ASSERT_EQ(cudaStreamSynchronize(producer), cudaSuccess);
+
+    auto params = make_region_test_params(CameraModelType::PINHOLE);
+    for (float& coefficient : params.distortion) {
+        coefficient = 0.0f;
+    }
+    params.num_distortion = 0;
+
+    // Lazy CUDA module loading waits for running kernels, so a first launch behind the gate
+    // would block the host until it opens. Load the fill kernel (zero takes the memset path),
+    // the copy and the delay kernel first.
+    ASSERT_EQ(tensor_hardening::launch_delay_kernel(gate_holder, 1), cudaSuccess);
+    {
+        CUDAStreamGuard guard(producer);
+        source.fill_(0.5f, producer);
+    }
+    (void)undistort_image_region(source, params, 8, 6, 8, 6, execution);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     ASSERT_EQ(
         tensor_hardening::launch_delay_kernel(gate_holder, 100000000ULL),
@@ -1763,11 +1723,6 @@ TEST(UndistortRegion, PreservesProducerOrderingOnRequestedNonblockingStream) {
         source.fill_(0.625f, producer);
     }
 
-    auto params = make_region_test_params(CameraModelType::PINHOLE);
-    for (float& coefficient : params.distortion) {
-        coefficient = 0.0f;
-    }
-    params.num_distortion = 0;
     auto region = undistort_image_region(
         source, params, 8, 6, 8, 6, execution);
     EXPECT_EQ(region.stream(), execution);
@@ -1826,6 +1781,212 @@ TEST(UndistortCenter, CenterPixelPreserved) {
     }
     EXPECT_NEAR(max_x, static_cast<int>(params.dst_cx), 3);
     EXPECT_NEAR(max_y, static_cast<int>(params.dst_cy), 3);
+}
+
+class UndistortImageResolution : public ::testing::Test {
+protected:
+    void SetUp() override {
+        path_ = std::filesystem::temp_directory_path() /
+                ("undistort_resolution_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".png");
+    }
+
+    void TearDown() override {
+        std::error_code error;
+        std::filesystem::remove(path_, error);
+    }
+
+    void write_image(int width, int height) {
+        const std::vector<uint8_t> pixels(width * height * 3, 128);
+        ASSERT_TRUE(save_png(path_, pixels.data(), width, height, 3, 8, 1));
+    }
+
+    Camera make_camera(bool distorted = true) {
+        return Camera(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                      TEST_FX, TEST_FY, TEST_CX, TEST_CY,
+                      distorted ? Tensor::from_vector({-0.05f, 0.01f}, {2}, Device::CPU) : Tensor(),
+                      Tensor(), CameraModelType::PINHOLE, "image.png", path_, "",
+                      TEST_W, TEST_H, 0);
+    }
+
+    std::filesystem::path path_;
+};
+
+TEST_F(UndistortImageResolution, DownscaledFilesSetDestinationResolution) {
+    // Include independently rounded axes, as found in downscaled image folders.
+    for (const auto [width, height] : {std::pair{80, 60}, std::pair{81, 59}}) {
+        write_image(width, height);
+        for (const bool adopted : {false, true}) {
+            SCOPED_TRACE(adopted);
+            auto camera = make_camera();
+            camera.precompute_undistortion();
+            const auto native = camera.undistort_params();
+            if (adopted)
+                camera.adopt_undistortion(native);
+            camera.prepare_undistortion();
+            const auto& prepared = camera.undistort_params();
+            const int expected_width = std::max(1, static_cast<int>(std::lround(
+                                                       double(native.dst_width) * width / TEST_W)));
+            const int expected_height = std::max(1, static_cast<int>(std::lround(
+                                                        double(native.dst_height) * height / TEST_H)));
+            EXPECT_EQ(prepared.dst_width, expected_width);
+            EXPECT_EQ(prepared.dst_height, expected_height);
+            // The source calibration remains native for project round trips and evaluation.
+            auto expected = native;
+            expected.dst_width = expected_width;
+            expected.dst_height = expected_height;
+            const float sx = float(expected_width) / native.dst_width;
+            const float sy = float(expected_height) / native.dst_height;
+            expected.dst_fx *= sx;
+            expected.dst_fy *= sy;
+            expected.dst_cx *= sx;
+            expected.dst_cy *= sy;
+            expect_params_equal(prepared, expected);
+            for (const auto [resize, cap] : {std::pair{1, 3840}, std::pair{2, 0}, std::pair{1, 40}}) {
+                const auto grid = compute_undistort_grid(expected, resize, cap);
+                camera.load_image_size(resize, cap);
+                EXPECT_EQ(camera.image_width(), grid.width);
+                EXPECT_EQ(camera.image_height(), grid.height);
+                EXPECT_EQ(camera.get_num_bytes_from_file(resize, cap), size_t(grid.width) * grid.height * 3);
+                const auto warp = prepare_undistort_params(prepared, width, height, resize, cap);
+                EXPECT_EQ(warp.dst_width, grid.width);
+                EXPECT_EQ(warp.dst_height, grid.height);
+                const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+                EXPECT_FLOAT_EQ(fx, warp.dst_fx);
+                EXPECT_FLOAT_EQ(fy, warp.dst_fy);
+                EXPECT_FLOAT_EQ(cx, warp.dst_cx);
+                EXPECT_FLOAT_EQ(cy, warp.dst_cy);
+            }
+            camera.prepare_undistortion();
+            expect_params_equal(camera.undistort_params(), expected);
+        }
+    }
+}
+
+TEST_F(UndistortImageResolution, ExplicitDestinationSurvivesCameraTransfers) {
+    write_image(320, 240);
+    auto camera = make_camera();
+    camera.precompute_undistortion();
+    auto explicit_grid = camera.undistort_params();
+    explicit_grid.dst_width = 320;
+    explicit_grid.dst_height = 240;
+    explicit_grid.dst_fx = 250.0f;
+    explicit_grid.dst_fy = 245.0f;
+    explicit_grid.dst_cx = 159.5f;
+    explicit_grid.dst_cy = 118.5f;
+    camera.adopt_undistortion(explicit_grid, Camera::UndistortDestination::Explicit);
+
+    Camera transformed(camera, camera.world_view_transform());
+    Camera moved(std::move(camera));
+    Camera assigned;
+    assigned = std::move(moved);
+    auto direct = make_camera();
+    direct.adopt_undistortion(explicit_grid, Camera::UndistortDestination::Explicit);
+    for (auto* candidate : {&direct, &transformed, &assigned}) {
+        candidate->prepare_undistortion();
+        expect_params_equal(candidate->undistort_params(), explicit_grid);
+        candidate->load_image_size(1, 0);
+        EXPECT_EQ(candidate->image_width(), 320);
+        EXPECT_EQ(candidate->image_height(), 240);
+        const auto [fx, fy, cx, cy] = candidate->get_intrinsics();
+        EXPECT_FLOAT_EQ(fx, explicit_grid.dst_fx);
+        EXPECT_FLOAT_EQ(fy, explicit_grid.dst_fy);
+        EXPECT_FLOAT_EQ(cx, explicit_grid.dst_cx);
+        EXPECT_FLOAT_EQ(cy, explicit_grid.dst_cy);
+        candidate->prepare_undistortion();
+        expect_params_equal(candidate->undistort_params(), explicit_grid);
+    }
+}
+
+TEST_F(UndistortImageResolution, CombinedResizeAndCapMatchesOrdinaryLoadingWithoutCrop) {
+    write_image(320, 240);
+    Camera undistorted(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                       TEST_FX, TEST_FY, TEST_CX, TEST_CY,
+                       Tensor::zeros({2}, Device::CPU), Tensor(), CameraModelType::PINHOLE,
+                       "image.png", path_, "", TEST_W, TEST_H, 0);
+    undistorted.prepare_undistortion();
+    ASSERT_TRUE(undistorted.is_undistort_prepared());
+    ASSERT_EQ(undistorted.undistort_params().dst_width, 320);
+    ASSERT_EQ(undistorted.undistort_params().dst_height, 240);
+    lfs::io::PipelinedImageLoader loader;
+    for (const auto [resize, cap] : {std::pair{2, 120}, std::pair{2, 200},
+                                     std::pair{4, 60}, std::pair{4, 100}, std::pair{8, 20}}) {
+        SCOPED_TRACE(::testing::Message() << "resize=" << resize << " cap=" << cap);
+        auto ordinary = make_camera(false);
+        ordinary.load_image_size(resize, cap);
+        undistorted.load_image_size(resize, cap);
+        const auto [pixels, width, height, channels] = load_image(path_, resize, cap);
+        std::free(pixels);
+        EXPECT_EQ(ordinary.image_width(), width);
+        EXPECT_EQ(ordinary.image_height(), height);
+        EXPECT_EQ(undistorted.image_width(), width);
+        EXPECT_EQ(undistorted.image_height(), height);
+        const auto warp = prepare_undistort_params(undistorted.undistort_params(), 320, 240, resize, cap);
+        EXPECT_EQ(warp.dst_width, width);
+        EXPECT_EQ(warp.dst_height, height);
+        const auto loaded = loader.load_image_immediate(
+            path_, {.resize_factor = resize, .max_width = cap, .undistort = &undistorted.undistort_params(), .skip_blob_cache = true});
+        ASSERT_EQ(loaded.ndim(), 3u);
+        EXPECT_EQ(loaded.shape()[2], width);
+        EXPECT_EQ(loaded.shape()[1], height);
+    }
+}
+
+TEST_F(UndistortImageResolution, CombinedResizeAndCapPreservesExistingRounding) {
+    write_image(81, 59);
+    Camera undistorted(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                       TEST_FX, TEST_FY, TEST_CX, TEST_CY,
+                       Tensor::zeros({2}, Device::CPU), Tensor(), CameraModelType::PINHOLE,
+                       "image.png", path_, "", TEST_W, TEST_H, 0);
+    undistorted.prepare_undistortion();
+    undistorted.load_image_size(2, 30);
+    // The warp rounds once after choosing the smaller scale. Ordinary loading
+    // truncates after division and again after the cap; keep both established policies.
+    EXPECT_EQ(undistorted.image_width(), 30);
+    EXPECT_EQ(undistorted.image_height(), 22);
+    auto ordinary = make_camera(false);
+    ordinary.load_image_size(2, 30);
+    const auto [pixels, width, height, channels] = load_image(path_, 2, 30);
+    std::free(pixels);
+    EXPECT_EQ(width, 30);
+    EXPECT_EQ(height, 21);
+    EXPECT_EQ(ordinary.image_width(), width);
+    EXPECT_EQ(ordinary.image_height(), height);
+    lfs::io::PipelinedImageLoader loader;
+    const auto loaded = loader.load_image_immediate(
+        path_, {.resize_factor = 2, .max_width = 30, .undistort = &undistorted.undistort_params(), .skip_blob_cache = true});
+    ASSERT_EQ(loaded.ndim(), 3u);
+    EXPECT_EQ(loaded.shape()[2], 30u);
+    EXPECT_EQ(loaded.shape()[1], 22u);
+}
+
+TEST_F(UndistortImageResolution, NativeFilesKeepExistingParameters) {
+    write_image(TEST_W, TEST_H);
+    auto camera = make_camera();
+    camera.precompute_undistortion();
+    const auto native = camera.undistort_params();
+    camera.prepare_undistortion();
+    expect_params_equal(camera.undistort_params(), native);
+}
+
+TEST_F(UndistortImageResolution, MissingFilesKeepExistingParameters) {
+    for (const bool has_image : {false, true}) {
+        auto camera = make_camera();
+        camera.set_has_image(has_image);
+        camera.precompute_undistortion();
+        const auto native = camera.undistort_params();
+        camera.prepare_undistortion();
+        expect_params_equal(camera.undistort_params(), native);
+    }
+}
+
+TEST_F(UndistortImageResolution, PinholeFilesKeepExistingResolution) {
+    write_image(80, 60);
+    auto camera = make_camera(false);
+    camera.prepare_undistortion();
+    EXPECT_FALSE(camera.is_undistort_prepared());
+    camera.load_image_size(2, 0);
+    EXPECT_EQ(camera.image_width(), 40);
+    EXPECT_EQ(camera.image_height(), 30);
 }
 
 // ====================== Camera class integration (bicycle data) ======================

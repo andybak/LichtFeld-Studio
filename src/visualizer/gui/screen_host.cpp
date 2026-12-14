@@ -13,10 +13,14 @@
 #include "gui/rmlui/rml_theme.hpp"
 #include "gui/rmlui/sdl_rml_key_mapping.hpp"
 #include "gui/screen_host_logic.hpp"
+#include "input/input_bindings.hpp"
+#include "input/input_controller.hpp"
+#include "input/sdl_key_mapping.hpp"
 #include "internal/resource_paths.hpp"
 #include "screen/view3d_space.hpp"
 
 #include <RmlUi/Core.h>
+#include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_scancode.h>
 #include <algorithm>
 #include <cassert>
@@ -35,6 +39,7 @@ namespace lfs::vis::gui {
         constexpr float kCornerDp = 12.0f;
         constexpr float kDividerSlopDp = 4.0f;
         constexpr float kSplitMinDp = 72.0f;
+        constexpr float kTabWheelStepDp = 30.0f;
 
         std::string px(const float value) { return std::format("{:.0f}px", value); }
 
@@ -67,33 +72,22 @@ namespace lfs::vis::gui {
                 el->SetProperty("display", shown ? "block" : "none");
         }
 
+        bool setPixels(Rml::Element* el, const Rml::PropertyId id, const float value) {
+            const auto* current = el->GetLocalProperty(id);
+            if (current && current->unit == Rml::Unit::PX && std::abs(current->Get<float>() - value) < 0.001f)
+                return false;
+            return el->SetProperty(id, Rml::Property(value, Rml::Unit::PX));
+        }
+
     } // namespace
 
     ScreenHost::ScreenHost() = default;
     ScreenHost::~ScreenHost() = default;
 
-    void ScreenHost::init(Services services) {
-        services_ = std::move(services);
-        assert(services_.screens && services_.rml);
-
-        view3d_ = std::make_unique<View3DEditor>(
-            [this](const screen::AreaId id, const std::string_view action) {
-                if (services_.view_command)
-                    services_.view_command(id, action);
-                chrome_dirty_ = true;
-            });
-        assert(services_.scene_manager);
-        node_editor_ = std::make_unique<NodeEditor>(*services_.rml, *services_.scene_manager,
-                                                    services_.context_menu);
-        installPanelEditorTypes(services_.screens->editorTypes());
-
-        chrome_context_ = services_.rml->createContext("screen_chrome", 800, 600);
-        overlay_context_ = services_.rml->createContext("screen_overlay", 800, 600);
-        if (!chrome_context_ || !overlay_context_) {
-            LOG_ERROR("ScreenHost: failed to create RmlUi contexts");
+    void ScreenHost::bindChromeModel(Rml::Context* const context) {
+        chrome_context_ = context;
+        if (!chrome_context_)
             return;
-        }
-
         auto ctor = chrome_context_->CreateDataModel("screen_chrome");
         assert(ctor);
         if (auto h = ctor.RegisterStruct<ChromeItem>()) {
@@ -101,6 +95,7 @@ namespace lfs::vis::gui {
             h.RegisterMember("label", &ChromeItem::label);
             h.RegisterMember("icon", &ChromeItem::icon);
             h.RegisterMember("tooltip", &ChromeItem::tooltip);
+            h.RegisterMember("dom_id", &ChromeItem::dom_id);
             h.RegisterMember("kind", &ChromeItem::kind);
             h.RegisterMember("active", &ChromeItem::active);
             h.RegisterMember("closeable", &ChromeItem::closeable);
@@ -118,10 +113,13 @@ namespace lfs::vis::gui {
             h.RegisterMember("items", &ChromeArea::items);
             h.RegisterMember("right_items", &ChromeArea::right_items);
             h.RegisterMember("is_view", &ChromeArea::is_view);
+            h.RegisterMember("is_properties", &ChromeArea::is_properties);
             h.RegisterMember("hovered", &ChromeArea::hovered);
             h.RegisterMember("active", &ChromeArea::active);
             h.RegisterMember("maximized", &ChromeArea::maximized);
             h.RegisterMember("view_label", &ChromeArea::view_label);
+            h.RegisterMember("rail_id", &ChromeArea::rail_id);
+            h.RegisterMember("tabs", &ChromeArea::tabs);
         }
         ctor.RegisterArray<std::vector<ChromeArea>>();
         ctor.Bind("areas", &chrome_areas_);
@@ -152,7 +150,43 @@ namespace lfs::vis::gui {
                 queue(event, args[0].Get<int>(), "close:" + id);
             }
         });
+        // The rail's scroll buttons page through overflowing tabs.
+        ctor.BindEventCallback("scroll_tabs", [this](Rml::DataModelHandle, Rml::Event& event,
+                                                     const Rml::VariantList& args) {
+            auto* const rail = event.GetCurrentElement() ? event.GetCurrentElement()->Closest(".tab-rail") : nullptr;
+            auto* const strip = rail ? rail->QuerySelector(".tab-strip") : nullptr;
+            if (!strip || args.empty())
+                return;
+            strip->SetScrollTop(strip->GetScrollTop() + args[0].Get<float>() * 0.75f * strip->GetClientHeight());
+            tab_rails_dirty_ = true;
+            chrome_dirty_ = true;
+        });
         chrome_model_ = ctor.GetModelHandle();
+    }
+
+    void ScreenHost::init(Services services) {
+        services_ = std::move(services);
+        assert(services_.screens && services_.rml);
+
+        view3d_ = std::make_unique<View3DEditor>(
+            [this](const screen::AreaId id, const std::string_view action) {
+                if (services_.view_command)
+                    services_.view_command(id, action);
+                chrome_dirty_ = true;
+            });
+        assert(services_.scene_manager);
+        node_editor_ = std::make_unique<NodeEditor>(*services_.rml, *services_.scene_manager,
+                                                    services_.context_menu);
+        installPanelEditorTypes(services_.screens->editorTypes());
+
+        chrome_context_ = services_.rml->createContext("screen_chrome", 800, 600);
+        overlay_context_ = services_.rml->createContext("screen_overlay", 800, 600);
+        if (!chrome_context_ || !overlay_context_) {
+            LOG_ERROR("ScreenHost: failed to create RmlUi contexts");
+            return;
+        }
+
+        bindChromeModel(chrome_context_);
         reloadResources();
     }
 
@@ -196,6 +230,7 @@ namespace lfs::vis::gui {
         chrome_base_rcss_.clear();
         overlay_base_rcss_.clear();
         has_theme_signature_ = false;
+        tab_rail_revealed_ = {};
         try {
             chrome_document_ =
                 rml_documents::loadDocument(chrome_context_, lfs::vis::getAssetPath("rmlui/screen_chrome.rml"));
@@ -234,6 +269,7 @@ namespace lfs::vis::gui {
         }
         chrome_dirty_ = true;
         overlay_dirty_ = true;
+        tab_rails_dirty_ = true;
         return true;
     }
 
@@ -283,6 +319,19 @@ namespace lfs::vis::gui {
         if (!changed)
             return;
 
+        auto& registry = PanelRegistry::instance();
+        for (const auto& frame : frames_) {
+            if (geometry_.find(frame.id))
+                continue;
+            if (live_capture_area_ == frame.id)
+                cancelInput();
+            if (frame.editor == screen::editors::kProperties)
+                registry.suspend_input(PanelSpace::MainPanelTab);
+            else if (frame.editor == screen::editors::kScene)
+                registry.suspend_input(PanelSpace::SceneHeader);
+            else if (const auto panel = registry.get_panel(frame.editor); panel && isPanelEditorSpace(panel->space))
+                registry.suspend_input(panel->space, frame.editor);
+        }
         frames_.clear();
         frames_.reserve(geometry_.areas.size());
         for (const auto& g : geometry_.areas) {
@@ -334,8 +383,18 @@ namespace lfs::vis::gui {
                            [x, y](const AreaFrame& f) { return f.header.contains(x, y); });
     }
 
+    bool ScreenHost::pointerOverTabRail(const float x, const float y) const {
+        // A divider beside the rail keeps its resize zone.
+        if (!geometry_.maximized.valid() && geometry_.dividerAt(x, y, gestures_.metrics().divider_slop))
+            return false;
+        const float width = PropertiesEditor::kTabRailDp * ui_scale_;
+        return std::any_of(frames_.begin(), frames_.end(), [&](const AreaFrame& f) {
+            return f.editor == screen::editors::kProperties && f.content.contains(x, y) && x < f.content.x + width;
+        });
+    }
+
     bool ScreenHost::blocksPointer(const float x, const float y) const {
-        return gestures_.active() || pointerOverHeader(x, y) ||
+        return gestures_.active() || pointerOverHeader(x, y) || pointerOverTabRail(x, y) ||
                screen_host_detail::cornerGestureZone(geometry_, geometry_.maximized.valid(),
                                                      gestures_.metrics().corner_size, x, y);
     }
@@ -518,13 +577,68 @@ namespace lfs::vis::gui {
         layout(work_, ui_scale_);
     }
 
+    std::optional<int> ScreenHost::sidebarCategoryStep(const input::InputBindings& bindings,
+                                                       const FrameInputEvent& event, const bool typing) {
+        if (event.kind != FrameInputEventKind::KeyDown || (event.dispatch && event.dispatch->consumed) ||
+            (event.modifiers & SDL_KMOD_MODE))
+            return std::nullopt;
+        if (typing && (!(event.modifiers & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) || (event.modifiers & SDL_KMOD_ALT)))
+            return std::nullopt;
+        bool repeats = false;
+        const auto printed = SDL_GetKeyFromScancode(event.scancode, event.modifiers & SDL_KMOD_SHIFT, false);
+        const auto unshifted = SDL_GetKeyFromScancode(event.scancode, SDL_KMOD_NONE, false);
+        const auto action = bindings.getActionForShortcut(
+            input::ToolMode::GLOBAL,
+            input::sdlScancodeToAppKey(event.scancode),
+            input::sdlShortcutKeyToAppKey(event.scancode, event.keycode),
+            input::sdlModsToAppMods(event.modifiers),
+            input::sdlPrintedKeyToAppKey(printed),
+            (event.modifiers & SDL_KMOD_SHIFT) && printed != unshifted, &repeats);
+        if (action != input::Action::NEXT_SIDEBAR_CATEGORY && action != input::Action::PREVIOUS_SIDEBAR_CATEGORY)
+            return std::nullopt;
+        if (event.repeat && !repeats)
+            return 0;
+        return action == input::Action::NEXT_SIDEBAR_CATEGORY ? 1 : -1;
+    }
+
+    bool ScreenHost::interceptCategoryInput(const PanelInputState& input) {
+        if (gestures_.active())
+            return false;
+        const auto* const frame = area(areaAt(input.mouse_x, input.mouse_y));
+        if (!frame || frame->editor != screen::editors::kProperties)
+            return false;
+        if (PanelRegistry::instance().isPositionOverFloatingPanel(input.mouse_x, input.mouse_y) ||
+            (services_.rml && services_.rml->activeOverlayOccludesContext(chrome_context_, input.mouse_x,
+                                                                          input.mouse_y)))
+            return false;
+        const auto* const controller = InputController::instance();
+        if (!controller || controller->getBindings().isCapturing())
+            return false;
+        const bool typing = guiFocusState().want_text_input || (services_.rml && services_.rml->wantsTextInput());
+        bool handled = false;
+        for (const auto& event : input.input_events) {
+            const auto step = sidebarCategoryStep(controller->getBindings(), event, typing);
+            if (!step)
+                continue;
+            if (*step != 0 && properties_.cycleTab(*step))
+                chrome_dirty_ = true;
+            if (event.dispatch)
+                event.dispatch->consumed = true;
+            handled = true;
+        }
+        return handled;
+    }
+
     void ScreenHost::processInput(const PanelInputState& input, const bool pointer_free) {
         if (services_.rml && chrome_context_ &&
-            services_.rml->routeInput(chrome_context_, input, [this, pointer_free](const PanelInputState& event) {
-                processInput(event, services_.pointer_available
-                                        ? services_.pointer_available(event.mouse_x, event.mouse_y)
-                                        : pointer_free);
-            }))
+            services_.rml->routeInput(
+                chrome_context_, input,
+                [this, pointer_free](const PanelInputState& event) {
+                    processInput(event, services_.pointer_available
+                                            ? services_.pointer_available(event.mouse_x, event.mouse_y)
+                                            : pointer_free);
+                },
+                false, {}, [this](const PanelInputState& event) { return interceptCategoryInput(event); }))
             return;
         const float x = input.mouse_x;
         const float y = input.mouse_y;
@@ -554,9 +668,11 @@ namespace lfs::vis::gui {
         const bool over_corner = screen_host_detail::cornerGestureZone(
             geometry_, geometry_.maximized.valid(), gestures_.metrics().corner_size, x, y);
         const bool over_header = pointer_free && !gestures_.active() && !over_corner && pointerOverHeader(x, y);
+        const bool over_rail = pointer_free && !gestures_.active() && !over_corner && pointerOverTabRail(x, y);
+        const bool over_chrome = over_header || over_rail;
         if (chrome_context_) {
             const int mods = sdlModsToRml(input.key_ctrl, input.key_shift, input.key_alt, input.key_super);
-            if (over_header) {
+            if (over_chrome) {
                 if (moved || !chrome_pointer_inside_) {
                     chrome_context_->ProcessMouseMove(static_cast<int>(x - work_.x), static_cast<int>(y - work_.y),
                                                       mods);
@@ -571,8 +687,20 @@ namespace lfs::vis::gui {
                     chrome_context_->ProcessMouseButtonUp(0, mods);
                     chrome_dirty_ = true;
                 }
+                if (input.mouse_wheel != 0.0f || input.mouse_wheel_x != 0.0f) {
+                    chrome_context_->ProcessMouseWheel(
+                        Rml::Vector2f(-input.mouse_wheel_x, -input.mouse_wheel), mods);
+                    chrome_dirty_ = true;
+                }
+                // The tab strip has no scrollbar for RmlUi to scroll; the wheel over a rail scrolls it here.
+                auto* const pointed = over_rail && input.mouse_wheel != 0.0f ? chrome_context_->GetHoverElement() : nullptr;
+                auto* const rail = pointed ? pointed->Closest(".tab-rail") : nullptr;
+                if (auto* const strip = rail ? rail->QuerySelector(".tab-strip") : nullptr) {
+                    strip->SetScrollTop(strip->GetScrollTop() - input.mouse_wheel * kTabWheelStepDp * ui_scale_);
+                    tab_rails_dirty_ = true;
+                }
                 guiFocusState().want_capture_mouse = true;
-                if (input.mouse_clicked[1]) {
+                if (over_header && input.mouse_clicked[1]) {
                     if (const auto id = areaAt(x, y); id.valid())
                         openAreaMenu(id, x, y);
                 }
@@ -581,9 +709,16 @@ namespace lfs::vis::gui {
                 chrome_pointer_inside_ = false;
                 chrome_dirty_ = true;
             }
+            if (rml_input::wantsKeyboardCapture(chrome_context_->GetFocusElement(), chrome_context_)) {
+                auto* const handler = services_.rml ? services_.rml->getTextInputHandler() : nullptr;
+                for (const auto& event : input.input_events) {
+                    if (rml_input::processKeyboardEvent(*chrome_context_, event, handler))
+                        chrome_dirty_ = true;
+                }
+            }
         }
 
-        if (chrome_context_ && over_header) {
+        if (chrome_context_ && over_chrome) {
             auto* hover = chrome_context_->GetHoverElement();
             chrome_tooltip_.setHover(hover ? resolveRmlTooltip(hover) : std::string{}, hover);
         } else {
@@ -601,7 +736,9 @@ namespace lfs::vis::gui {
             const bool press_over_divider = !geometry_.maximized.valid() &&
                                             geometry_.dividerAt(press->x, press->y,
                                                                 gestures_.metrics().divider_slop) != nullptr;
-            const bool press_over_header = !press_over_corner && pointerOverHeader(press->x, press->y);
+            const bool press_over_header = !press_over_corner &&
+                                           (pointerOverHeader(press->x, press->y) ||
+                                            pointerOverTabRail(press->x, press->y));
             const bool screen_gesture_press = press_over_corner || press_over_divider;
             if ((pointer_free || screen_gesture_press) &&
                 (screen_gesture_press || (!press->gui_owned && !press_over_header))) {
@@ -616,7 +753,7 @@ namespace lfs::vis::gui {
             }
         }
 
-        const auto hover = pointer_free && !gestures_.active() && !over_header
+        const auto hover = pointer_free && !gestures_.active() && !over_chrome
                                ? gestures_.hoverPreview(geometry_, x, y)
                                : screen::GesturePreview{};
         if (hover.kind != hover_preview_.kind || !(hover.line == hover_preview_.line) ||
@@ -626,7 +763,7 @@ namespace lfs::vis::gui {
         }
         cursor_ = gestures_.active()
                       ? gestures_.cursor()
-                      : (pointer_free && !over_header ? gestures_.hoverCursor(geometry_, x, y)
+                      : (pointer_free && !over_chrome ? gestures_.hoverCursor(geometry_, x, y)
                                                       : screen::GestureCursor::Default);
 
         if (input.mouse_clicked[0] || input.mouse_clicked[1] || input.mouse_clicked[2])
@@ -703,11 +840,13 @@ namespace lfs::vis::gui {
             const int w = static_cast<int>(work_.w);
             const int h = static_cast<int>(work_.h);
             const bool dims_changed = chrome_cache_.width != w || chrome_cache_.height != h;
-            const bool refresh = chrome_dirty_ || dims_changed || chrome_cache_.texture == 0 ||
-                                 chrome_tooltip_.revealDue();
+            bool refresh = chrome_dirty_ || dims_changed || chrome_cache_.texture == 0 ||
+                           chrome_tooltip_.revealDue();
             if (refresh) {
                 chrome_context_->SetDimensions(Rml::Vector2i(w, h));
                 chrome_context_->Update();
+                if (tab_rails_dirty_)
+                    syncTabRails();
                 chrome_dirty_ = false;
             }
             if (chrome_tooltip_.apply(chrome_document_->GetElementById("screen-chrome"),
@@ -715,6 +854,7 @@ namespace lfs::vis::gui {
                                       static_cast<int>(input.mouse_y - work_.y), w, h)) {
                 chrome_context_->Update();
                 chrome_dirty_ = false;
+                refresh = true;
             }
             services_.rml->setContextNeedsPassiveMouseMoveFrames(chrome_context_, chrome_tooltip_.hasActiveState());
             services_.rml->setContextTooltipRevealDeadline(chrome_context_, chrome_tooltip_.revealDeadline());
@@ -733,6 +873,28 @@ namespace lfs::vis::gui {
                 .clip_enabled = true,
                 .clip = {.x1 = work_.x, .y1 = work_.y, .x2 = work_.x + w, .y2 = work_.y + h},
             });
+            // Panels draw over the chrome; a shown tooltip goes above them from the same cache.
+            if (auto* const tip = chrome_document_->GetElementById("frame-tooltip"); tip && tip->IsClassSet("visible")) {
+                const auto position = tip->GetAbsoluteOffset(Rml::BoxArea::Border);
+                const auto size = tip->GetBox().GetSize(Rml::BoxArea::Border);
+                services_.rml->queueCachedContext({
+                    .context = chrome_context_,
+                    .cache = &chrome_cache_,
+                    .cache_width = w,
+                    .cache_height = h,
+                    .offset_x = work_.x,
+                    .offset_y = work_.y,
+                    .draw_width = static_cast<float>(w),
+                    .draw_height = static_cast<float>(h),
+                    .refresh = false,
+                    .foreground = true,
+                    .clip_enabled = true,
+                    .clip = {.x1 = work_.x + position.x,
+                             .y1 = work_.y + position.y,
+                             .x2 = work_.x + position.x + size.x,
+                             .y2 = work_.y + position.y + size.y},
+                });
+            }
         }
 
         const auto frames = frames_;
@@ -774,6 +936,110 @@ namespace lfs::vis::gui {
         layout_changed_ = false;
     }
 
+    void ScreenHost::syncTabRails() {
+        tab_rails_dirty_ = false;
+        if (!chrome_document_)
+            return;
+        for (const auto& area : chrome_areas_) {
+            auto* const rail = area.is_properties ? chrome_document_->GetElementById(area.rail_id) : nullptr;
+            for (int pass = 0; rail && pass < 8 && layoutTabRail(area, rail); ++pass)
+                chrome_context_->Update();
+        }
+    }
+
+    bool ScreenHost::layoutTabRail(const ChromeArea& area, Rml::Element* const rail) {
+        auto* const strip = rail->QuerySelector(".tab-strip");
+        if (!strip)
+            return false;
+        const float dp = chrome_context_->GetDensityIndependentPixelRatio();
+        const float min_tab = 28.0f * dp;
+        // Rotation changes drawing, not layout: each tab reserves its measured label length.
+        // The rotated line box is snapped to physical pixels so fractional scales neither clip
+        // nor blur glyph edges, with clearance for the font's ink overhang.
+        const float clearance = 2.0f * dp;
+        const float line_height = std::ceil(20.0f * dp);
+        bool changed = false;
+        Rml::Element* active = nullptr;
+        for (const auto& tab : area.tabs) {
+            auto* const button = chrome_document_->GetElementById(tab.dom_id);
+            auto* const label = button ? button->GetFirstChild() : nullptr;
+            if (!label)
+                continue;
+            if (tab.active)
+                active = button;
+            const float text = std::ceil(Rml::ElementUtilities::GetStringWidth(label, tab.label) + clearance);
+            const float close = tab.closeable ? 18.0f * dp : 0.0f;
+            changed |= setPixels(button, Rml::PropertyId::Height, std::ceil(std::max(min_tab, text + 18.0f * dp + close)));
+            const auto origin = button->GetAbsoluteOffset(Rml::BoxArea::Padding);
+            const auto size = button->GetBox().GetSize(Rml::BoxArea::Padding);
+            changed |= setPixels(label, Rml::PropertyId::Width, text);
+            changed |= setPixels(label, Rml::PropertyId::Height, line_height);
+            changed |= setPixels(label, Rml::PropertyId::LineHeight, line_height);
+            changed |= setPixels(label, Rml::PropertyId::Left,
+                                 std::round(origin.x + (size.x - line_height) * 0.5f) - origin.x);
+            // Centred along the tab above a close button; the trailing clearance is no ink.
+            changed |= setPixels(label, Rml::PropertyId::Top,
+                                 std::round(origin.y + (size.y - close + text - clearance) * 0.5f) - origin.y);
+        }
+        if (changed)
+            return true;
+
+        // A rail shorter than three tabs leaves overflow to the wheel: buttons would cover it.
+        const float rail_height = rail->GetClientHeight();
+        const bool buttons = strip->GetScrollHeight() > rail_height + 0.5f && rail_height >= 3.0f * min_tab;
+        if (rail->IsClassSet("overflow") != buttons) {
+            rail->SetClass("overflow", buttons);
+            return true;
+        }
+
+        const float view = strip->GetClientHeight();
+        const float strip_top = strip->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        const float active_top = active ? active->GetAbsoluteOffset(Rml::BoxArea::Border).y - strip_top +
+                                              strip->GetScrollTop()
+                                        : 0.0f;
+        const float active_height = active ? active->GetBox().GetSize(Rml::BoxArea::Border).y : 0.0f;
+        auto revealed = std::tuple{active ? active->GetId() : Rml::String{}, active_top, active_height, view};
+        if (revealed != tab_rail_revealed_) {
+            tab_rail_revealed_ = std::move(revealed);
+            // A tab taller than the strip shows its bottom: the start of its label and its close button.
+            float scroll = strip->GetScrollTop();
+            if (active_top + active_height > scroll + view || active_height > view)
+                scroll = active_top + active_height - view;
+            else if (active_top < scroll)
+                scroll = active_top;
+            strip->SetScrollTop(scroll);
+        }
+
+        // The rail edge runs beside the strip and opens beside the active tab.
+        const float scroll = strip->GetScrollTop();
+        const float top = strip_top - rail->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        const float bottom = top + view;
+        const float open_top = active ? std::clamp(top + active_top - scroll, top, bottom) : bottom;
+        const float open_bottom = active ? std::clamp(top + active_top + active_height - scroll, top, bottom) : bottom;
+        const auto edge = [&](const char* selector, const float from, const float to) {
+            if (auto* const el = rail->QuerySelector(selector)) {
+                changed |= setPixels(el, Rml::PropertyId::Top, from);
+                changed |= setPixels(el, Rml::PropertyId::Height, std::max(0.0f, to - from));
+            }
+        };
+        edge(".tab-edge-before", top, open_top);
+        edge(".tab-edge-after", open_bottom, bottom);
+        const float max_scroll = std::max(0.0f, strip->GetScrollHeight() - view);
+        const auto enable = [&](const char* selector, const bool enabled) {
+            auto* const button = rail->QuerySelector(selector);
+            if (!button || button->HasAttribute("disabled") != enabled)
+                return;
+            if (enabled)
+                button->RemoveAttribute("disabled");
+            else
+                button->SetAttribute("disabled", "");
+            changed = true;
+        };
+        enable(".tab-scroll-up", scroll > 0.5f);
+        enable(".tab-scroll-down", scroll < max_scroll - 0.5f);
+        return changed;
+    }
+
     void ScreenHost::rebuildChrome() {
         if (!chrome_model_)
             return;
@@ -791,6 +1057,9 @@ namespace lfs::vis::gui {
             a.height = px(frame.rect.h);
             a.header_height = px(frame.header.h);
             a.is_view = frame.editor == screen::editors::kView3D;
+            a.is_properties = frame.editor == screen::editors::kProperties;
+            if (a.is_properties)
+                a.rail_id = "tab-rail-" + std::to_string(a.id);
             a.hovered = hovered_area_ == frame.id;
             a.active = a.is_view && several_views && screen.activeView() == frame.id;
             a.maximized = screen.maximized() == frame.id;
@@ -835,6 +1104,11 @@ namespace lfs::vis::gui {
                 c.kind = static_cast<int>(item.kind);
                 c.active = item.active;
                 c.closeable = item.closeable;
+                if (a.is_properties && item.kind == HeaderItem::Kind::Tab) {
+                    c.dom_id = "tab-" + item.id.substr(item.id.starts_with("tab:") ? 4 : 0);
+                    a.tabs.push_back(std::move(c));
+                    continue;
+                }
                 (right ? a.right_items : a.items).push_back(std::move(c));
             }
             a.right_items.push_back({.id = "area:maximize",
@@ -849,6 +1123,7 @@ namespace lfs::vis::gui {
             chrome_areas_ = std::move(areas);
             chrome_model_.DirtyVariable("areas");
             chrome_dirty_ = true;
+            tab_rails_dirty_ = true;
         }
     }
 

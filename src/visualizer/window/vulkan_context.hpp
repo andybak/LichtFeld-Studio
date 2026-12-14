@@ -22,6 +22,7 @@
 #include <exception>
 #include <expected>
 #include <format>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -47,6 +48,19 @@ struct SDL_Window;
 
 namespace lfs::vis {
 
+    // Lets another API that must own the Vulkan objects (such as a headset
+    // runtime) create the instance and device. Unset hooks use plain Vulkan.
+    struct VulkanDeviceHooks {
+        std::function<VkResult(const VkInstanceCreateInfo&, VkInstance&)> create_instance;
+        // Init fails when the GPU chosen for rendering is not this device.
+        std::function<VkPhysicalDevice(VkInstance)> required_physical_device;
+        std::function<VkResult(VkPhysicalDevice, const VkDeviceCreateInfo&, VkDevice&)> create_device;
+        // Extensions to enable as well wherever the driver has them: what such
+        // an API asks of an instance and a device it joins once they exist.
+        std::vector<std::string> wanted_instance_extensions;
+        std::vector<std::string> wanted_device_extensions;
+    };
+
     class VulkanContext {
         friend struct VulkanContextTestAccess;
 
@@ -63,8 +77,22 @@ namespace lfs::vis {
         VulkanContext& operator=(const VulkanContext&) = delete;
 
         LFS_VIS_API bool initHeadless();
-        LFS_VIS_API bool init(SDL_Window* window, int framebuffer_width, int framebuffer_height);
-        void shutdown();
+        LFS_VIS_API bool init(SDL_Window* window, int framebuffer_width, int framebuffer_height,
+                              VulkanDeviceHooks hooks = {});
+        // Runs an external API call that may submit to the shared graphics queue.
+        template <class Operation>
+        auto withGraphicsQueue(Operation&& operation) {
+            using Result = std::invoke_result_t<Operation&>;
+            if constexpr (std::is_void_v<Result>) {
+                lfs::rendering::vk_with_queue_access(graphics_queue_, [&] { operation(); });
+            } else {
+                std::optional<Result> result;
+                lfs::rendering::vk_with_queue_access(graphics_queue_, [&] { result.emplace(operation()); });
+                return Result(std::move(*result));
+            }
+        }
+        void setSceneRuntimeOwnership(bool owns) { owns_scene_runtimes_ = owns; }
+        LFS_VIS_API void shutdown();
         void notifyFramebufferResized(int width, int height, ResizeIntent intent = ResizeIntent::Exact);
         [[nodiscard]] bool hasPendingSwapchainResize() const {
             if (rendererTerminalState() != RendererTerminalState::Running)
@@ -168,6 +196,10 @@ namespace lfs::vis {
             std::optional<TimelinePoint> wait;
             VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             std::optional<TimelinePoint> signal;
+            // The image was created after the active frame began recording, so
+            // that frame cannot reference it and the transition may be
+            // submitted ahead of the frame.
+            bool new_image = false;
 
             [[nodiscard]] static ImmediateTransitionOptions waitOn(
                 TimelinePoint point,
@@ -203,6 +235,9 @@ namespace lfs::vis {
 
         [[nodiscard]] VkInstance instance() const { return instance_; }
         [[nodiscard]] VkPhysicalDevice physicalDevice() const { return physical_device_; }
+        // Whether the instance or the device was created with this extension.
+        [[nodiscard]] bool instanceExtensionEnabled(std::string_view name) const;
+        [[nodiscard]] bool deviceExtensionEnabled(std::string_view name) const;
         [[nodiscard]] VkDevice device() const { return device_; }
         [[nodiscard]] VkQueue graphicsQueue() const { return graphics_queue_; }
         [[nodiscard]] std::mutex& graphicsQueueMutex() { return graphics_queue_mutex_; }
@@ -221,6 +256,9 @@ namespace lfs::vis {
         [[nodiscard]] VkExtent2D framebufferExtent() const;
         [[nodiscard]] std::size_t framesInFlight() const { return kFramesInFlight; }
         [[nodiscard]] std::size_t currentFrameSlot() const { return frame_index_; }
+        [[nodiscard]] bool directTensorInteropEnabled() const {
+            return cuda_device_matches_ && external_memory_interop_enabled_ && external_semaphore_interop_enabled_;
+        }
         [[nodiscard]] bool externalMemoryInteropEnabled() const { return external_memory_interop_enabled_; }
         [[nodiscard]] bool externalSemaphoreInteropEnabled() const { return external_semaphore_interop_enabled_; }
 #ifdef __APPLE__
@@ -266,6 +304,7 @@ namespace lfs::vis {
             bool vulkan_memory_model_device_scope = false;
             bool cooperative_matrix = false;
             bool complete = false;
+            bool subgroup_size_control = false;
         };
         [[nodiscard]] const TensorBackendDevice& tensorBackendDevice() const { return tensor_backend_device_; }
         [[nodiscard]] LFS_VIS_API lfs::core::TensorVulkanInterop& tensorInterop();
@@ -297,12 +336,24 @@ namespace lfs::vis {
         [[nodiscard]] LFS_VIS_API bool beginFrame(const VkClearValue& clear_value, Frame& frame);
         // Dynamic rendering must be closed while external-image layout barriers
         // are recorded. These helpers bracket that interop window.
-        [[nodiscard]] bool finishActiveRendering(VkCommandBuffer command_buffer);
-        [[nodiscard]] bool restartActiveRendering(VkCommandBuffer command_buffer,
-                                                  const Frame& frame);
+        [[nodiscard]] LFS_VIS_API bool finishActiveRendering(VkCommandBuffer command_buffer);
+        [[nodiscard]] LFS_VIS_API bool restartActiveRendering(VkCommandBuffer command_buffer,
+                                                              const Frame& frame);
         [[nodiscard]] LFS_VIS_API bool endFrame();
         [[nodiscard]] bool hasActiveFrame() const noexcept { return frame_active_; }
-        [[nodiscard]] LFS_VIS_API std::expected<WindowCapture, std::string> captureAndEndActiveFrameRgba();
+        void requestSceneCapture() noexcept {
+            scene_capture_requested_.store(true, std::memory_order_release);
+        }
+        void cancelSceneCaptureRequest() noexcept {
+            scene_capture_requested_.store(false, std::memory_order_release);
+        }
+        [[nodiscard]] bool sceneCaptureRequested() const noexcept {
+            return scene_capture_requested_.load(std::memory_order_acquire);
+        }
+        [[nodiscard]] LFS_VIS_API bool recordSceneCapture(VkCommandBuffer command_buffer,
+                                                          const Frame& frame);
+        [[nodiscard]] LFS_VIS_API std::expected<WindowCapture, std::string> captureAndEndActiveFrameRgba(
+            bool scene_before_overlays = false);
         [[nodiscard]] bool waitForNextFrameSlot();
         [[nodiscard]] bool waitForCurrentFrameSlot();
         [[nodiscard]] LFS_VIS_API bool waitForSubmittedFrames();
@@ -311,7 +362,7 @@ namespace lfs::vis {
         [[nodiscard]] std::uint64_t lastFrameSubmitSerial() const;
         // Serial of the most recent *successful* graphics frame vkQueueSubmit.
         // Used by interop layout-commit rollback when endFrame submit fails.
-        [[nodiscard]] std::uint64_t lastSuccessfulFrameSubmitSerial() const;
+        [[nodiscard]] LFS_VIS_API std::uint64_t lastSuccessfulFrameSubmitSerial() const;
         // Immediate vkQueueSubmit count for the current GUI frame (proof counter for #1575).
         // Accounting starts at resetImmediateSubmitsThisFrame (prepareFrame) and is logged
         // at endFrame; beginFrame must not clear it because prepare runs first.
@@ -335,7 +386,7 @@ namespace lfs::vis {
         // is already covered by a queued or submitted wait on the same semaphore
         // is treated as already satisfied (success, no extra submit wait). Callers
         // that commit layout optimistically must not do so on false.
-        [[nodiscard]] bool addFrameTimelineWait(
+        [[nodiscard]] LFS_VIS_API bool addFrameTimelineWait(
             VkSemaphore semaphore,
             std::uint64_t value,
             VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
@@ -370,6 +421,7 @@ namespace lfs::vis {
                                          const lfs::core::ExportableBlock& block);
         [[nodiscard]] bool sparseBindingEnabled() const { return sparse_binding_enabled_; }
         [[nodiscard]] bool bufferDeviceAddressEnabled() const { return buffer_device_address_enabled_; }
+        [[nodiscard]] bool geometryShaderEnabled() const { return geometry_shader_enabled_; }
         [[nodiscard]] bool createExternalTimelineSemaphore(
             std::uint64_t initial_value,
             ExternalSemaphore& out,
@@ -492,6 +544,8 @@ namespace lfs::vis {
         VkInstance instance_ = VK_NULL_HANDLE;
         VkDebugUtilsMessengerEXT debug_messenger_ = VK_NULL_HANDLE;
         VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+        bool owns_scene_runtimes_ = true;
+        bool transparent_surface_ = false;
         VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
         std::array<std::uint8_t, VK_UUID_SIZE> device_uuid_{};
         VkDevice device_ = VK_NULL_HANDLE;
@@ -584,6 +638,14 @@ namespace lfs::vis {
         std::chrono::steady_clock::time_point framebuffer_resize_last_recreate_{};
         bool frame_active_ = false;
         bool frame_rendering_active_ = false;
+        std::atomic_bool scene_capture_requested_{false};
+        struct SceneCaptureStaging {
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VmaAllocation allocation = VK_NULL_HANDLE;
+            VkExtent2D extent{};
+            std::uint32_t image_index = 0;
+        } scene_capture_staging_;
+        void destroySceneCaptureStaging();
         bool frame_suboptimal_ = false;
         // Phase 7B: owner quarantine latch (10 s policy) shared by the six UI waits.
         std::atomic<bool> gpu_wait_quarantined_{false};
@@ -599,15 +661,20 @@ namespace lfs::vis {
         bool instance_external_memory_capabilities_enabled_ = false;
         bool instance_external_semaphore_capabilities_enabled_ = false;
         bool instance_surface_maintenance_enabled_ = false;
+        bool cuda_device_matches_ = true;
         bool external_memory_interop_enabled_ = false;
         bool external_semaphore_interop_enabled_ = false;
         bool metal_objects_enabled_ = false;
         bool external_memory_dedicated_allocation_enabled_ = false;
         bool sparse_binding_enabled_ = false;
         bool buffer_device_address_enabled_ = false;
+        bool geometry_shader_enabled_ = false;
         std::mutex graphics_queue_mutex_;
         std::mutex tensor_interop_mutex_;
         std::unique_ptr<lfs::core::TensorVulkanInterop> tensor_interop_;
+        VulkanDeviceHooks device_hooks_;
+        std::vector<std::string> instance_extensions_;
+        std::vector<std::string> device_extensions_;
         bool swapchain_maintenance1_enabled_ = false;
         bool swapchain_present_scaling_enabled_ = false;
         bool has_push_descriptor_ = false;

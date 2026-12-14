@@ -14,6 +14,7 @@
 #include "../slang/spark_alpha.inc"
 #include "splat_overlay.slang"
 #include "splat_types.slang"
+#include "../../../core/include/core/gpu_address.slangh"
 
 #ifndef LFS_BLEND_MODE
 #define LFS_BLEND_MODE 0
@@ -234,9 +235,9 @@ void tile_blend(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID) {
             bool active = source_lane < source_count;
             if (active) {
                 id = p.indices[batch + source_lane];
-                splat = p.splats[id];
+                splat = elementAt(p.splats, id)[0];
                 if (kRasterMode == 3u)
-                    g = p.gut[id];
+                    g = elementAt(p.gut, id)[0];
             }
             if (compact_candidates) {
                 // Integer support with a one-pixel rounding margin.
@@ -345,7 +346,7 @@ void tile_blend(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID) {
                     }
                     const float remaining = median_transmittance * (1.f - exact_alpha);
                     if (remaining <= .5f)
-                        median = means[j].z;
+                        median = means[j].z - r.depth_offset;
                     median_transmittance = remaining;
                 }
                 const bool half_footprint = (kRasterFlags & 16384u) == 0u && ((kRasterFlags & 2048u) == 0u || separate_median) &&
@@ -389,7 +390,8 @@ void tile_blend(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID) {
                         continue;
                     alpha = g.mean_opacity.w * exp(-power);
                     const float t = -projected_origin / denom;
-                    const float z = gut_origin.z + t * gut_direction.z;
+                    // A panorama keeps the distance along its unit ray, behind the camera too, as Vulkan does.
+                    const float z = r.camera.z == 2u ? t : gut_origin.z + t * gut_direction.z;
                     splat_depth = t > 0 && z > r.clip.x && isfinite(z) ? z : 1e10f;
                 } else if (half_footprint) {
                     alpha = 0.f; // evaluated on the half footprint below
@@ -400,6 +402,8 @@ void tile_blend(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThreadID) {
                 } else {
                     alpha = c.w * exp(-.5f * q);
                 }
+                if (splat_depth < 1e10f)
+                    splat_depth -= r.depth_offset;
                 if ((kRasterFlags & 16u) != 0u && kRasterMode != 1u) {
                     const float opacity = kRasterMode == 3u ? geometry[j].mean_opacity.w : c.w;
                     const float value = clamp(alpha / max(opacity, 1e-8f), 0.f, 1.f);
@@ -637,9 +641,9 @@ void tile_depth_compose(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThre
                 ProjectedSplat v = (ProjectedSplat)0;
                 GutSplat g = (GutSplat)0;
                 if (source < available)
-                    v = p.splats[id];
+                    v = elementAt(p.splats, id)[0];
                 if (kRasterMode == 3u && source < available)
-                    g = p.gut[id];
+                    g = elementAt(p.gut, id)[0];
                 const bool intersects = kRasterMode == 3u
                                             ? all(int2(v.bounds.xy) < int2(live_max) + 2) && all(int2(v.bounds.zw) > int2(live_min) - 1)
                                             : conic_intersects_pixels(v, live_min, live_max);
@@ -676,7 +680,8 @@ void tile_depth_compose(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThre
                         continue;
                     alpha = min(g.mean_opacity.w * exp(-power), .999f);
                     const float t = -projected_origin / denom;
-                    const float z = gut_origin.z + t * gut_direction.z;
+                    // A panorama keeps the distance along its unit ray, behind the camera too, as Vulkan does.
+                    const float z = r.camera.z == 2u ? t : gut_origin.z + t * gut_direction.z;
                     splat_depth = t > 0 && z > r.clip.x && isfinite(z) ? z : 1e10f;
                 } else {
                     const float2 d = float2(pixel) - replay_means[j].xy;
@@ -686,6 +691,8 @@ void tile_depth_compose(uint3 group_id : SV_GroupID, uint3 thread : SV_GroupThre
                         continue;
                     alpha = min(c.w * exp(-.5f * q), .999f);
                 }
+                if (splat_depth < 1e10f)
+                    splat_depth -= r.depth_offset;
                 if (alpha < .5f / 255.f)
                     continue;
                 if (replay_color) {

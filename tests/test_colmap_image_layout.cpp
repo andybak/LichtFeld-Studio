@@ -13,15 +13,20 @@
 #include "io/loaders/blender_loader.hpp"
 #include "io/loaders/colmap_loader.hpp"
 #include "io/pipelined_image_loader.hpp"
+#include "training/dataset.hpp"
 #include <algorithm>
 #include <cmath>
 
+#include "core/shared_image_ops.hpp"
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -169,6 +174,26 @@ namespace {
             }
             out.close();
             ASSERT_TRUE(out.good()) << "Failed to write " << path;
+        }
+
+        void write_nerf_sidecars(const fs::path& dataset, const std::string& image_folder,
+                                 const std::string& sidecar_prefix, bool unique_names = false) {
+            nlohmann::json frames = nlohmann::json::array();
+            for (const auto* group : {"setA", "setB"}) {
+                const std::string name = unique_names ? std::string(group) + ".png" : "shared.png";
+                const auto image = fs::path(image_folder) / group / name;
+                write_png(dataset / image);
+                frames.push_back({{"file_path", image.generic_string()},
+                                  {"transform_matrix", {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}}}});
+                for (const bool depth : {true, false}) {
+                    const auto path = dataset / (depth ? "depth" : "normal") / sidecar_prefix / group / name;
+                    fs::create_directories(path.parent_path());
+                    const uint8_t pixels[] = {128, 128, 255};
+                    ASSERT_TRUE(lfs::core::save_png(path, pixels, 1, 1, depth ? 1 : 3, 8, 6));
+                }
+            }
+            write_text_file(dataset / "transforms.json",
+                            nlohmann::json({{"w", 1}, {"h", 1}, {"fl_x", 1}, {"fl_y", 1}, {"cx", 0.5}, {"cy", 0.5}, {"frames", frames}}).dump());
         }
 
         fs::path temp_dir_;
@@ -675,6 +700,11 @@ TEST_F(ColmapImageLayoutTest, HalfResolutionDepthAndNormalReachTrainingSize) {
             const auto rgb = camera->load_and_get_image(1, 120);
             ASSERT_EQ(rgb.shape()[1], 79u);
             ASSERT_EQ(rgb.shape()[2], 120u);
+            // The loader's slots are sized from the priors' own size.
+            EXPECT_EQ(camera->depth_prior_size().width, 77);
+            EXPECT_EQ(camera->depth_prior_size().height, 51);
+            EXPECT_EQ(camera->normal_prior_size().width, 77);
+            EXPECT_EQ(camera->normal_prior_size().height, 51);
             lfs::io::PipelinedLoaderConfig config;
             config.io_threads = 1;
             config.cold_process_threads = 1;
@@ -687,14 +717,32 @@ TEST_F(ColmapImageLayoutTest, HalfResolutionDepthAndNormalReachTrainingSize) {
             request.params.max_width = 120;
             request.aux_target_width = camera->image_width();
             request.aux_target_height = camera->image_height();
+            // Priors smaller than the training image travel at their own size.
+            request.depth_own_size = true;
+            request.normal_own_size = true;
             for (size_t sequence = 0; sequence < 2; ++sequence) {
                 request.sequence_id = sequence;
                 pipeline.prefetch({request});
-                const auto ready = pipeline.get();
+                auto ready = pipeline.get();
                 ASSERT_TRUE(ready.error.empty()) << ready.error;
                 ASSERT_TRUE(ready.depth.has_value());
                 ASSERT_TRUE(ready.normal.has_value());
-                ASSERT_NO_FATAL_FAILURE(check(*ready.depth, *ready.normal));
+                for (auto* const event : {&ready.depth_ready, &ready.normal_ready}) {
+                    if (*event)
+                        (*event)->wait();
+                }
+                // The priors arrive at their own size and reach the training size where the loss reads them.
+                ASSERT_EQ(ready.depth->shape(), lfs::core::TensorShape({51, 77}));
+                ASSERT_EQ(ready.normal->shape(), lfs::core::TensorShape({3, 51, 77}));
+                ASSERT_EQ(ready.prior_target_width, 120);
+                ASSERT_EQ(ready.prior_target_height, 79);
+                ASSERT_TRUE(ready.depth_own_size);
+                ASSERT_TRUE(ready.normal_own_size);
+                ASSERT_NO_FATAL_FAILURE(check(
+                    lfs::core::fit_image_prior(*ready.depth, ready.prior_target_height, ready.prior_target_width,
+                                               79, 120, false),
+                    lfs::core::fit_image_prior(*ready.normal, ready.prior_target_height, ready.prior_target_width,
+                                               79, 120, true)));
             }
             // Both loaders must retain their existing failure codes.
             write_derived_image(dataset / "normals/frame.png", source, 32, 32);
@@ -705,6 +753,73 @@ TEST_F(ColmapImageLayoutTest, HalfResolutionDepthAndNormalReachTrainingSize) {
                 EXPECT_EQ(result.error().code, lfs::io::ErrorCode::NORMAL_SIZE_MISMATCH);
             }
         }
+    }
+}
+
+// Training requests keep a prior at its own size only when it holds no more pixels than the
+// training image. A larger prior reaches the trainer at the training image's size, on the first
+// visit and on cached visits; a smaller one at its own size.
+TEST_F(ColmapImageLayoutTest, TrainingRequestsResizePriorsLargerThanTheTrainingImage) {
+    if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend()))
+        GTEST_SKIP() << "CUDA device required";
+    ensure_image_loader();
+    const auto source = read_bicycle_pixels();
+    for (const bool larger : {true, false}) {
+        SCOPED_TRACE(larger ? "prior at the photo's 154 x 102" : "prior at 77 x 51");
+        const int prior_w = larger ? 154 : 77;
+        const int prior_h = larger ? 102 : 51;
+        const auto dataset = temp_dir_ / (larger ? "larger" : "smaller");
+        write_derived_image(dataset / "images/frame.png", source, 154, 102);
+        fs::create_directories(dataset / "depth");
+        fs::create_directories(dataset / "normals");
+        const std::vector<uint16_t> depth(static_cast<size_t>(prior_w) * prior_h, 49151);
+        std::vector<uint16_t> normals(static_cast<size_t>(prior_w) * prior_h * 3, 32768);
+        for (size_t i = 2; i < normals.size(); i += 3)
+            normals[i] = 65535;
+        ASSERT_TRUE(lfs::core::save_png(dataset / "depth/frame.png", depth.data(), prior_w, prior_h, 1, 16, 6));
+        ASSERT_TRUE(lfs::core::save_png(dataset / "normals/frame.png", normals.data(), prior_w, prior_h, 3, 16, 6));
+        write_text_file(dataset / "cameras.txt", "1 PINHOLE 154 102 100 100 77 51\n");
+        write_text_file(dataset / "images.txt", "1 1 0 0 0 0 0 0 1 frame.png\n");
+        const lfs::io::LoadOptions options{.max_width = 120, .load_depths = true, .load_normals = true};
+        const auto result = lfs::io::read_colmap_cameras_and_images_text(dataset, "images", options);
+        ASSERT_TRUE(result.has_value()) << result.error().format();
+        auto cameras = std::get<0>(result->value);
+        ASSERT_EQ(cameras.size(), 1u);
+
+        lfs::training::DatasetConfig dataset_config;
+        dataset_config.max_width = 120;
+        const auto camera_dataset = std::make_shared<lfs::training::CameraDataset>(std::move(cameras), dataset_config);
+        lfs::io::PipelinedLoaderConfig config;
+        config.io_threads = 1;
+        config.cold_process_threads = 1;
+        config.decoder_pool_size = 1;
+        config.prefetch_count = 2;
+        lfs::training::PipelinedAuxiliaryImageConfig aux_config;
+        aux_config.load_depths = true;
+        aux_config.load_normals = true;
+        lfs::training::PipelinedDataLoader<lfs::training::InfiniteRandomSampler> loader(
+            camera_dataset, lfs::training::InfiniteRandomSampler(1, 7), config, aux_config);
+        // Two requests are in flight from the start; the visits after them read the cache.
+        for (int visit = 0; visit < 4; ++visit) {
+            SCOPED_TRACE(visit);
+            auto example = loader.next();
+            ASSERT_TRUE(example.has_value());
+            for (auto* const event : {&example->depth_ready, &example->normal_ready}) {
+                if (*event)
+                    (*event)->wait();
+            }
+            ASSERT_TRUE(example->depth.has_value());
+            ASSERT_TRUE(example->normal.has_value());
+            const size_t height = larger ? 79 : 51;
+            const size_t width = larger ? 120 : 77;
+            EXPECT_EQ(example->depth->shape(), lfs::core::TensorShape({height, width}));
+            EXPECT_EQ(example->normal->shape(), lfs::core::TensorShape({3, height, width}));
+            EXPECT_EQ(example->depth_own_size, !larger);
+            EXPECT_EQ(example->normal_own_size, !larger);
+            EXPECT_EQ(example->prior_target_width, 120);
+            EXPECT_EQ(example->prior_target_height, 79);
+        }
+        EXPECT_GE(loader.get_stats().hot_path_hits, 4u);
     }
 }
 
@@ -1052,6 +1167,26 @@ TEST_F(ColmapImageLayoutTest, DetectDatasetInfoCountsNestedImagesAndMasks) {
     EXPECT_EQ(info.depth_count, 2);
 }
 
+// Fails if a chosen images folder is ignored: a reconstruction kept beside its photos has no images folder of its
+// own, so the photos must be named explicitly, absolute or relative to the dataset folder.
+TEST_F(ColmapImageLayoutTest, DetectDatasetInfoUsesAChosenImagesFolderOutsideTheDataset) {
+    const fs::path dataset_dir = temp_dir_ / "reconstruction";
+    const fs::path photos = temp_dir_ / "photos";
+
+    write_png(photos / "frame_0001.png");
+    write_png(photos / "frame_0002.png");
+    write_png(photos / "frame_0003.png");
+    write_text_file(dataset_dir / "sparse" / "0" / "cameras.txt",
+                    "1 PINHOLE 1 1 1 1 0.5 0.5\n");
+
+    EXPECT_EQ(lfs::io::detect_dataset_info(dataset_dir).image_count, 0);
+    for (const fs::path& chosen : {photos, fs::path("../photos")}) {
+        const lfs::io::DatasetInfo info = lfs::io::detect_dataset_info(dataset_dir, chosen);
+        EXPECT_TRUE(fs::equivalent(info.images_path, photos));
+        EXPECT_EQ(info.image_count, 3);
+    }
+}
+
 TEST_F(ColmapImageLayoutTest, WriteBackAppliesSceneTransformsToTextSparseModel) {
     const fs::path dataset_dir = temp_dir_ / "dataset";
     const fs::path output_dir = temp_dir_ / "out_sparse";
@@ -1204,6 +1339,79 @@ TEST_F(ColmapImageLayoutTest, WriteBackAcceptsTrackObservingOneImageTwice) {
     const auto points = lfs::io::read_colmap_point_cloud(output_dir);
     ASSERT_TRUE(points.has_value()) << points.error().format();
     EXPECT_EQ(points->value.size(), 1);
+}
+
+TEST_F(ColmapImageLayoutTest, WriteBackRoundTripsZeroCameraImageAndPointIds) {
+    const fs::path dataset_dir = temp_dir_ / "dataset";
+    const fs::path text_dir = temp_dir_ / "out_text";
+    const fs::path binary_dir = temp_dir_ / "out_binary";
+
+    write_text_file(dataset_dir / "cameras.txt",
+                    "0 PINHOLE 640 480 500 500 320 240\n");
+    write_text_file(dataset_dir / "images.txt",
+                    "0 1 0 0 0 0 0 0 0 frame_0000.png\n"
+                    "12 34 0 56 78 -1\n"
+                    "1 1 0 0 0 1 2 3 0 frame_0001.png\n"
+                    "90 12 0\n");
+    write_text_file(dataset_dir / "points3D.txt",
+                    "0 10 20 30 1 2 3 0.25 0 0 1 0\n");
+
+    // Text output from the source, then binary output from the re-read text output.
+    for (const auto& [source, output, format] :
+         {std::tuple{dataset_dir, text_dir, lfs::io::ColmapWriteFormat::Text},
+          std::tuple{text_dir, binary_dir, lfs::io::ColmapWriteFormat::Binary}}) {
+        auto cameras_result = lfs::io::read_colmap_cameras_only(source);
+        ASSERT_TRUE(cameras_result.has_value()) << cameras_result.error().format();
+        const auto& cameras = std::get<0>(*cameras_result);
+        ASSERT_EQ(cameras.size(), 2u);
+        std::vector<lfs::io::ColmapCameraWriteData> camera_data;
+        for (const auto& camera : cameras) {
+            EXPECT_EQ(camera->camera_id(), 0);
+            camera_data.push_back({.camera = camera, .data_world_transform = glm::mat4(1.0f)});
+        }
+        const auto write_result = lfs::io::write_colmap_reconstruction(
+            source, output, camera_data, nullptr, glm::mat4(1.0f),
+            lfs::io::ColmapWriteOptions{.format = format});
+        ASSERT_TRUE(write_result.has_value()) << write_result.error().format();
+    }
+
+    const auto images = lfs::io::read_colmap_images_binary(binary_dir / "images.bin");
+    ASSERT_TRUE(images.has_value()) << images.error().format();
+    ASSERT_EQ(images->value.size(), 2u);
+    const auto& first = images->value[0];
+    const auto& second = images->value[1];
+    EXPECT_EQ(first.image_id, 0u);
+    EXPECT_EQ(first.camera_id, 0u);
+    EXPECT_EQ(first.name, "frame_0000.png");
+    ASSERT_EQ(first.points2D.size(), 2u);
+    EXPECT_EQ(first.points2D[0].x, 12.0);
+    EXPECT_EQ(first.points2D[0].y, 34.0);
+    EXPECT_EQ(first.points2D[0].point3D_id, 0u);
+    EXPECT_EQ(first.points2D[1].point3D_id, lfs::io::INVALID_POINT3D_ID);
+    EXPECT_EQ(second.image_id, 1u);
+    EXPECT_EQ(second.camera_id, 0u);
+    EXPECT_EQ(second.name, "frame_0001.png");
+    ASSERT_EQ(second.points2D.size(), 1u);
+    EXPECT_EQ(second.points2D[0].point3D_id, 0u);
+    ASSERT_EQ(second.tvec.size(), 3u);
+    EXPECT_NEAR(second.tvec[0], 1.0f, 1e-6f);
+    EXPECT_NEAR(second.tvec[1], 2.0f, 1e-6f);
+    EXPECT_NEAR(second.tvec[2], 3.0f, 1e-6f);
+
+    const auto points = lfs::io::read_colmap_point3D_binary_records(binary_dir / "points3D.bin");
+    ASSERT_TRUE(points.has_value()) << points.error().format();
+    ASSERT_EQ(points->value.size(), 1u);
+    const auto& point = points->value[0];
+    EXPECT_EQ(point.point3D_id, 0u);
+    EXPECT_EQ(point.xyz[0], 10.0);
+    EXPECT_EQ(point.xyz[1], 20.0);
+    EXPECT_EQ(point.xyz[2], 30.0);
+    EXPECT_EQ(point.error, 0.25);
+    ASSERT_EQ(point.track.size(), 2u);
+    EXPECT_EQ(point.track[0].image_id, 0u);
+    EXPECT_EQ(point.track[0].point2D_idx, 0u);
+    EXPECT_EQ(point.track[1].image_id, 1u);
+    EXPECT_EQ(point.track[1].point2D_idx, 0u);
 }
 
 TEST_F(ColmapImageLayoutTest, WriteBackRemovesStaleOppositeFormatSparseFiles) {
@@ -1473,4 +1681,267 @@ TEST_F(ColmapImageLayoutTest, MissingImagesFolderNamesBothSearchedLocations) {
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error().code, lfs::io::ErrorCode::MISSING_REQUIRED_FILES);
     EXPECT_NE(result.error().message.find("dataset or the working directory"), std::string::npos);
+}
+
+// 5187 is not divisible by 4: scaling through the truncated 1296 px nominal width biases fx by 0.06 % and cx by 0.4 px.
+TEST_F(ColmapImageLayoutTest, DownscaledIntrinsicsUseExactImageRatios) {
+    const auto binary_dir = temp_dir_ / "binary";
+    const auto text_dir = temp_dir_ / "text";
+    const auto images_dir = temp_dir_ / "images_4";
+    fs::create_directories(binary_dir);
+    fs::create_directories(images_dir);
+    const int width = 1297, height = 840;
+    const std::vector<unsigned char> pixels(width * height * 3, 128);
+    ASSERT_TRUE(lfs::core::save_png(images_dir / "frame.png", pixels.data(), width, height, 3, 8, 6));
+
+    const auto write = [](std::ofstream& out, const auto&... values) {
+        (out.write(reinterpret_cast<const char*>(&values), sizeof(values)), ...);
+    };
+    std::ofstream cameras(binary_dir / "cameras.bin", std::ios::binary);
+    write(cameras, uint64_t{1}, uint32_t{1}, int32_t{1}, uint64_t{5187}, uint64_t{3361},
+          3800.0, 3900.0, 2593.5, 1680.5);
+    cameras.close();
+    ASSERT_TRUE(cameras.good());
+    std::ofstream images(binary_dir / "images.bin", std::ios::binary);
+    write(images, uint64_t{1}, uint32_t{1}, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+          uint32_t{1}, "frame.png", uint64_t{0});
+    images.close();
+    ASSERT_TRUE(images.good());
+    write_text_file(text_dir / "cameras.txt", "1 PINHOLE 5187 3361 3800 3900 2593.5 1680.5\n");
+    write_text_file(text_dir / "images.txt", "1 1 0 0 0 0 0 0 1 frame.png\n\n");
+
+    ensure_image_loader();
+    const auto check = [&](const std::shared_ptr<lfs::core::Camera>& camera) {
+        if (camera->image_path().empty()) {
+            camera->set_image_dimensions(width, height);
+        } else {
+            ASSERT_TRUE(camera->load_and_get_image(1, 0).is_valid());
+            ASSERT_EQ(camera->image_width(), width);
+            ASSERT_EQ(camera->image_height(), height);
+        }
+        const auto [fx, fy, cx, cy] = camera->get_intrinsics();
+        EXPECT_NEAR(fx, 3800.0 * width / 5187, 2e-4);
+        EXPECT_NEAR(fy, 3900.0 * height / 3361, 2e-4);
+        EXPECT_NEAR(cx, 2593.5 * width / 5187, 2e-4);
+        EXPECT_NEAR(cy, 1680.5 * height / 3361, 2e-4);
+    };
+    for (const auto& dir : {binary_dir, text_dir}) {
+        SCOPED_TRACE(dir.filename().string());
+        const auto loaded = dir == binary_dir
+                                ? lfs::io::read_colmap_cameras_and_images(dir, images_dir.string())
+                                : lfs::io::read_colmap_cameras_and_images_text(dir, images_dir.string());
+        ASSERT_TRUE(loaded) << loaded.error().format();
+        ASSERT_EQ(std::get<0>(loaded->value).size(), 1u);
+        EXPECT_TRUE(loaded->warnings.empty());
+        check(std::get<0>(loaded->value).front());
+        const auto metadata = lfs::io::read_colmap_cameras_only(dir, 4.0f);
+        ASSERT_TRUE(metadata) << metadata.error().format();
+        ASSERT_EQ(std::get<0>(*metadata).size(), 1u);
+        check(std::get<0>(*metadata).front());
+    }
+}
+
+TEST_F(ColmapImageLayoutTest, ManyAspectMismatchesAreSummarized) {
+    const auto dataset = temp_dir_ / "many_cropped";
+    fs::create_directories(dataset / "images");
+    write_text_file(dataset / "cameras.txt", "1 PINHOLE 648 420 480 481 324 210\n");
+    std::ostringstream image_text;
+    const std::vector<unsigned char> pixels(324 * 420 * 3, 128);
+    for (int i = 0; i < 12; ++i) {
+        const auto name = std::format("cropped_{:02}.png", i);
+        ASSERT_TRUE(lfs::core::save_png(dataset / "images" / name, pixels.data(), 324, 420, 3, 8, 6));
+        image_text << i + 1 << " 1 0 0 0 0 0 0 1 " << name << "\n\n";
+    }
+    write_text_file(dataset / "images.txt", image_text.str());
+    const auto loaded = lfs::io::read_colmap_cameras_and_images_text(dataset, "images");
+    ASSERT_TRUE(loaded) << loaded.error().format();
+    EXPECT_EQ(std::get<0>(loaded->value).size(), 12u);
+    ASSERT_EQ(loaded->warnings.size(), 9u);
+    EXPECT_NE(loaded->warnings.back().message.find("4 more image(s)"), std::string::npos);
+}
+
+TEST_F(ColmapImageLayoutTest, WarnsOnImageAspectMismatchWithoutChangingCameraCalibration) {
+    const auto write = [](std::ofstream& out, const auto&... values) {
+        (out.write(reinterpret_cast<const char*>(&values), sizeof(values)), ...);
+    };
+    for (const bool binary : {false, true}) {
+        const auto dataset = temp_dir_ / (binary ? "binary" : "text");
+        fs::create_directories(dataset / "images");
+        struct ImageCase {
+            const char* name;
+            int width, height;
+            bool warn;
+        };
+        const std::vector<ImageCase> cases{
+            {"original.png", 648, 420, false},
+            {"cropped.png", 324, 420, true},
+            {"stretched.png", 1296, 420, true},
+            {"rescaled.png", 1296, 840, false},
+            {"rounded.png", 649, 420, false}};
+        std::ostringstream image_text;
+        std::ofstream image_bin;
+        if (binary) {
+            std::ofstream cameras(dataset / "cameras.bin", std::ios::binary);
+            write(cameras, uint64_t{1}, uint32_t{1}, int32_t{1}, uint64_t{648}, uint64_t{420},
+                  480.0, 481.0, 324.0, 210.0);
+            image_bin.open(dataset / "images.bin", std::ios::binary);
+            write(image_bin, static_cast<uint64_t>(cases.size()));
+        } else {
+            write_text_file(dataset / "cameras.txt", "1 PINHOLE 648 420 480 481 324 210\n");
+        }
+        for (size_t i = 0; i < cases.size(); ++i) {
+            const auto& entry = cases[i];
+            const std::vector<unsigned char> pixels(entry.width * entry.height * 3, 128);
+            ASSERT_TRUE(lfs::core::save_png(dataset / "images" / entry.name, pixels.data(),
+                                            entry.width, entry.height, 3, 8, 6));
+            if (binary) {
+                write(image_bin, static_cast<uint32_t>(i + 1), 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, uint32_t{1});
+                image_bin.write(entry.name, std::char_traits<char>::length(entry.name) + 1);
+                write(image_bin, uint64_t{0});
+            } else {
+                image_text << i + 1 << " 1 0 0 0 0 0 0 1 " << entry.name << "\n\n";
+            }
+        }
+        if (binary)
+            image_bin.close();
+        else
+            write_text_file(dataset / "images.txt", image_text.str());
+        const auto loaded = binary ? lfs::io::read_colmap_cameras_and_images(dataset, "images")
+                                   : lfs::io::read_colmap_cameras_and_images_text(dataset, "images");
+        ASSERT_TRUE(loaded) << loaded.error().format();
+        const auto& cameras = std::get<0>(loaded->value);
+        ASSERT_EQ(cameras.size(), cases.size());
+        EXPECT_EQ(loaded->warnings.size(), 2u);
+        for (const auto& entry : cases) {
+            SCOPED_TRACE(std::string(binary ? "binary: " : "text: ") + entry.name);
+            const auto camera = std::find_if(cameras.begin(), cameras.end(), [&](const auto& c) {
+                return c->image_name() == entry.name;
+            });
+            ASSERT_NE(camera, cameras.end());
+            (*camera)->set_image_dimensions(entry.width, entry.height);
+            const auto [fx, fy, cx, cy] = (*camera)->get_intrinsics();
+            EXPECT_NEAR(fx, 480.0 * entry.width / 648, 1e-4);
+            EXPECT_NEAR(fy, 481.0 * entry.height / 420, 1e-4);
+            EXPECT_NEAR(cx, 324.0 * entry.width / 648, 1e-4);
+            EXPECT_NEAR(cy, 210.0 * entry.height / 420, 1e-4);
+            const auto warning = std::find_if(loaded->warnings.begin(), loaded->warnings.end(), [&](const auto& d) {
+                return d.message.find(entry.name) != std::string::npos;
+            });
+            EXPECT_EQ(warning != loaded->warnings.end(), entry.warn);
+            if (warning != loaded->warnings.end()) {
+                EXPECT_NE(warning->message.find("648x420"), std::string::npos);
+                EXPECT_NE(warning->message.find(std::to_string(entry.width) + "x" + std::to_string(entry.height)), std::string::npos);
+                EXPECT_NE(warning->message.find("aspect ratio"), std::string::npos);
+            }
+        }
+        lfs::io::ColmapLoader loader;
+        const auto result = loader.load(dataset, {});
+        ASSERT_TRUE(result) << result.error().format();
+        EXPECT_EQ(std::count_if(result->warnings.begin(), result->warnings.end(), [](const auto& warning) {
+                      return warning.find("aspect ratio") != std::string::npos;
+                  }),
+                  2);
+    }
+}
+
+TEST_F(ColmapImageLayoutTest, SkipsInvalidFocalCameraBeforeAmbiguousImageLookup) {
+    fs::create_directories(temp_dir_ / "images");
+    write_text_file(temp_dir_ / "cameras.txt",
+                    "1 PINHOLE 1 1 1 1 0.5 0.5\n"
+                    "2 PINHOLE 1 1 0 1 0.5 0.5\n");
+    write_text_file(temp_dir_ / "images.txt",
+                    "1 1 0 0 0 0 0 0 1 valid.png\n\n"
+                    "2 1 0 0 0 0 0 0 2 zero.png\n\n");
+    write_png(temp_dir_ / "images" / "valid.png");
+    write_png(temp_dir_ / "images" / "first" / "zero.png");
+    write_png(temp_dir_ / "images" / "second" / "zero.png");
+
+    const auto loaded = lfs::io::read_colmap_cameras_and_images_text(temp_dir_, "images");
+    ASSERT_TRUE(loaded) << loaded.error().format();
+    const auto& cameras = std::get<0>(loaded->value);
+    ASSERT_EQ(cameras.size(), 1u);
+    EXPECT_EQ(cameras.front()->image_name(), "valid.png");
+    ASSERT_EQ(loaded->warnings.size(), 1u);
+    EXPECT_NE(loaded->warnings.front().message.find("zero.png"), std::string::npos);
+}
+
+TEST_F(ColmapImageLayoutTest, UnreadableImageHeaderDoesNotRejectCameraImport) {
+    write_minimal_colmap_text_dataset(temp_dir_, "frame.jpg");
+    write_text_file(temp_dir_ / "images/frame.jpg", "unreadable image header");
+    const auto loaded = lfs::io::read_colmap_cameras_and_images_text(temp_dir_, "images");
+    ASSERT_TRUE(loaded) << loaded.error().format();
+    ASSERT_EQ(std::get<0>(loaded->value).size(), 1u);
+    EXPECT_TRUE(std::get<0>(loaded->value).front()->has_image());
+    ASSERT_EQ(loaded->warnings.size(), 1u);
+    EXPECT_NE(loaded->warnings.front().message.find("frame.jpg"), std::string::npos);
+}
+
+TEST_F(ColmapImageLayoutTest, NerfNestedDuplicateSidecars) {
+    if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend()))
+        GTEST_SKIP() << "Selected GPU backend unavailable";
+    for (const std::string folder : {"images", "images_8", "train", ""}) {
+        for (const bool mirror_root : {false, true}) {
+            const std::string prefix = mirror_root ? folder : "";
+            const auto dataset = temp_dir_ / (folder + std::to_string(mirror_root));
+            write_nerf_sidecars(dataset, folder, prefix);
+            for (const bool depth : {true, false}) {
+                for (const bool enabled : {true, false}) {
+                    SCOPED_TRACE(folder + ":" + prefix + ":" + std::to_string(depth) + ":" + std::to_string(enabled));
+                    lfs::io::BlenderLoader loader;
+                    const auto result = loader.load(dataset, {.load_depths = depth && enabled, .load_normals = !depth && enabled});
+                    EXPECT_TRUE(result.has_value()) << result.error().format();
+                    if (!result)
+                        continue;
+                    const auto& cameras = std::get<lfs::io::LoadedScene>(result->data).cameras;
+                    ASSERT_EQ(cameras.size(), 2u);
+                    for (size_t i = 0; i < cameras.size(); ++i) {
+                        EXPECT_EQ(cameras[i]->image_name(), "shared.png");
+                        const auto relative = fs::path(prefix) / (i == 0 ? "setA" : "setB") / "shared.png";
+                        EXPECT_EQ(cameras[i]->depth_path(), dataset / "depth" / relative);
+                        EXPECT_EQ(cameras[i]->normal_path(), dataset / "normal" / relative);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_F(ColmapImageLayoutTest, NerfSidecarLegacyMatchesAndTrueAmbiguity) {
+    if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend()))
+        GTEST_SKIP() << "Selected GPU backend unavailable";
+    for (const bool unique : {true, false}) {
+        const auto dataset = temp_dir_ / std::to_string(unique);
+        write_nerf_sidecars(dataset, "images_8", "unrelated", unique);
+        lfs::io::BlenderLoader loader;
+        for (const bool depth : {true, false}) {
+            const auto result = loader.load(dataset, {.load_depths = depth, .load_normals = !depth});
+            if (!unique) {
+                ASSERT_FALSE(result.has_value());
+                EXPECT_EQ(result.error().code, lfs::io::ErrorCode::INVALID_DATASET);
+            } else {
+                ASSERT_TRUE(result.has_value()) << result.error().format();
+                for (const auto& camera : std::get<lfs::io::LoadedScene>(result->data).cameras) {
+                    EXPECT_EQ(camera->depth_path(), lfs::io::DepthDirCache(dataset).find(camera->image_name()));
+                    EXPECT_EQ(camera->normal_path(), lfs::io::NormalDirCache(dataset).find(camera->image_name()));
+                }
+            }
+        }
+        if (!unique) {
+            const auto disabled = loader.load(dataset, {});
+            ASSERT_TRUE(disabled.has_value()) << disabled.error().format();
+            for (const auto& camera : std::get<lfs::io::LoadedScene>(disabled->data).cameras) {
+                EXPECT_TRUE(camera->depth_path().empty());
+                EXPECT_TRUE(camera->normal_path().empty());
+            }
+            // A root-level match already won over nested duplicates; retain that choice.
+            fs::copy_file(dataset / "depth/unrelated/setA/shared.png", dataset / "depth/shared.png");
+            fs::copy_file(dataset / "normal/unrelated/setA/shared.png", dataset / "normal/shared.png");
+            const auto flat = loader.load(dataset, {.load_depths = true, .load_normals = true});
+            ASSERT_TRUE(flat.has_value()) << flat.error().format();
+            for (const auto& camera : std::get<lfs::io::LoadedScene>(flat->data).cameras) {
+                EXPECT_EQ(camera->depth_path(), dataset / "depth/shared.png");
+                EXPECT_EQ(camera->normal_path(), dataset / "normal/shared.png");
+            }
+        }
+    }
 }

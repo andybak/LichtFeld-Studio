@@ -35,15 +35,20 @@ namespace fast_lfs::rasterization {
         char* per_primitive_buffers_blob,
         char* per_tile_buffers_blob,
         const uint* sorted_primitive_indices,
+        const unsigned char* contributor_masks,
+        const uint* contributor_positions,
+        uint* primitive_touched,
         const uint* primitive_work_indices,
         float* grad_opacity_helper,
         float3* grad_color_helper,
         float2* grad_mean2d_helper,
         float3* grad_conic_helper,
         float* grad_depth_helper,
-        float3* grad_normal_helper, // [N] or nullptr, required when grad_normal != nullptr
-        float4* grad_w2c,
-        float* densification_info,
+        float3* grad_normal_helper,  // [N] or nullptr, required when grad_normal != nullptr
+        float4* grad_w2c,            // [4] rows or nullptr; dL/d(w2c) rows 0-2 are added
+        float3* grad_cam_position,   // [1] or nullptr, required with grad_w2c; dL/d(cam_position) is added
+        float* densification_weight, // [N] or nullptr
+        float* densification_error,  // [N] or nullptr
         const int n_primitives,
         const int n_instances,
         const int n_visible,
@@ -56,6 +61,7 @@ namespace fast_lfs::rasterization {
         const float cx,
         const float cy,
         bool mip_filter,
+        float dilation_scale,
         DensificationType densification_type,
         FusedAdamSettings fused_adam,
         // model-truth shN-rest decode binds (fused Adam's copy is
@@ -65,6 +71,7 @@ namespace fast_lfs::rasterization {
         const uint shN_value_bits,
         const float* edge_weight_map,
         float* edge_score_out,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        const ColorVarianceLoss& color_variance = {});
 
 } // namespace fast_lfs::rasterization

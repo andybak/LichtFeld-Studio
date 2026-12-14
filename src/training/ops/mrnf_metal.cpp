@@ -102,7 +102,7 @@ namespace lfs::training {
             uint64_t raw_opacity, log_scales, frozen;
             uint32_t frozen_count, count;
             float opacity_decay, scale_decay, train_t;
-            uint64_t rendered_count;
+            uint64_t rendered_count, reach;
         };
 
         void decay(Tensor& raw_opacity, Tensor& log_scales, const Tensor& frozen,
@@ -110,11 +110,16 @@ namespace lfs::training {
             const size_t n = log_scales.shape()[0];
             if (n == 0)
                 return;
+            if (p.reach.is_valid() &&
+                (p.reach.dtype() != core::DataType::Float32 || p.reach.numel() < n || !p.reach.is_contiguous()))
+                throw std::invalid_argument(std::format("MRNF decay reach needs {} contiguous float values, got {}", n,
+                                                        p.reach.numel()));
             const DecayKernelParams params{mk::address(raw_opacity), mk::address(log_scales), mk::address(frozen),
                                            optional_count(frozen),
                                            count32(n, "MRNF decay"), p.opacity_decay, p.scale_decay,
-                                           p.train_t, mk::address(p.rendered_count)};
-            mk::launch_items("mrnf_decay", params, {&raw_opacity, &log_scales, &frozen, &p.rendered_count}, n);
+                                           p.train_t, mk::address(p.rendered_count), mk::address(p.reach)};
+            mk::launch_items("mrnf_decay", params,
+                             {&raw_opacity, &log_scales, &frozen, &p.rendered_count, &p.reach}, n);
         }
 
         Bounds percentile_bounds(const Tensor& means, const float percentile) {
@@ -124,10 +129,9 @@ namespace lfs::training {
             if (!std::isfinite(percentile) || percentile < 0.0f || percentile > 1.0f)
                 throw std::invalid_argument(
                     std::format("MRNF bounds percentile must be finite and within [0, 1], got {}", percentile));
-            const float low_pct = (1.0f - percentile) / 2.0f;
-            const float high_pct = 1.0f - low_pct;
-            const auto low = static_cast<uint32_t>(low_pct * static_cast<float>(n - 1));
-            const auto high = static_cast<uint32_t>(high_pct * static_cast<float>(n - 1));
+            const auto [low_rank, high_rank] = lfs::gpu_ops::percentile_bound_ranks(n, percentile);
+            const auto low = static_cast<uint32_t>(low_rank);
+            const auto high = static_cast<uint32_t>(high_rank);
             constexpr std::array<uint32_t, 6> offsets{0, 0, 1, 1, 2, 2};
             const std::array<uint32_t, 6> ranks{low, high, low, high, low, high};
             const auto values = mk::selected_values(mk::radix_select(means, n, 3, false, offsets, ranks), 6);
@@ -269,6 +273,9 @@ namespace lfs::training {
             .compact_bool_indices = compact_bool_indices,
             .prune_bounds = prune_bounds,
             .replace_parent_weights = replace_parent_weights,
+            .kth_largest = portable_mrnf_kth_largest,
+            .rank_exchange_rows = portable_mrnf_rank_exchange_rows,
+            .growth = &portable_mrnf_growth_ops(),
         };
         return ops;
     }

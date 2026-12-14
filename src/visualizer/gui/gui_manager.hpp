@@ -24,6 +24,7 @@
 #include "gui/rml_template_browser.hpp"
 #include "gui/rml_toast_overlay.hpp"
 #include "gui/rml_viewport_overlay.hpp"
+#include "gui/rmlui/preview_texture_status.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
 #include "gui/scene_tree_session.hpp"
 #include "gui/screen_host.hpp"
@@ -37,6 +38,7 @@
 #include "rendering/viewport_reference_renderer.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/gui/video_widget_interface.hpp"
+#include <bitset>
 
 #include <atomic>
 #include <chrono>
@@ -80,6 +82,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_RecoverThenCleanQuitDoesNotReoffer_Test;
     class VisualizerImplResetTest_RecoverThenDiscardExitRemovesMasterSidecar_Test;
     class VisualizerImplResetTest_RecoverThenCrashStillOffersRecovery_Test;
+    class VisualizerImplResetTest_RecoverThenAutosaveEditsForNextRecovery_Test;
     class VisualizerImplResetTest_StartupOffersScratchRecoveryAsUntitled_Test;
     class VisualizerImplResetTest_StartupSweepsEmptyScratchAndDoesNotOffer_Test;
     class VisualizerImplResetTest_StartupPrunesOlderUnlockedScratchFilesAfterOffer_Test;
@@ -131,18 +134,15 @@ namespace lfs::vis {
             // Called after a bounded main-thread upload batch. The next frame
             // is requested immediately while decoded thumbnails remain ready.
             void notifyCameraThumbnailBatchReady();
+            [[nodiscard]] PreviewTextureStatus previewTextureStatus(const std::string& source, Rml::Context* context = nullptr) const;
             void setRmlResizeDeferring(bool defer) { rmlui_manager_.setResizeDeferring(defer); }
             void prepareInput();
             void prepareLayout();
-            RmlUIManager::InputDispatchResult dispatchInputEvent(const SDL_Event& event) {
-                if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
-                    screen_host_.cancelInput();
-                if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_ESCAPE && screen_host_.gestureActive()) {
-                    screen_host_.cancelInput();
-                    return {.consumed = true};
-                }
-                return rmlui_manager_.dispatchInputEvent(event);
+            bool processNativeWindowEvent(const SDL_Event& event) { return rmlui_manager_.processNativeWindowEvent(event); }
+            bool requestNativeWindowCapture(const std::string& panel_id, std::function<void(lfs::Result<WindowCapture>)> callback) {
+                return rmlui_manager_.requestNativeWindowCapture(panel_id, std::move(callback));
             }
+            RmlUIManager::InputDispatchResult dispatchInputEvent(const SDL_Event& event);
             void ensureCjkFontsLoaded() { rmlui_manager_.ensureCjkFontsLoaded(); }
 
             // Sub-manager access
@@ -159,7 +159,10 @@ namespace lfs::vis {
             [[nodiscard]] const GizmoManager& gizmo() const { return gizmo_manager_; }
             [[nodiscard]] bool isSequencerVisible() const { return sequencer_visible_; }
             void setSequencerVisible(bool visible);
-            void focusMainPanelTab(std::string panel_id) { focus_panel_name_ = std::move(panel_id); }
+            // Runs the overlay's Python document sync on the next frame even when no
+            // store change or UI event would trigger it.
+            void requestViewportOverlaySync() { rml_viewport_overlay_.requestDocumentSync(); }
+            void focusMainPanelTab(std::string panel_id) { revealPanel(panel_id); }
             [[nodiscard]] GlobalContextMenu& globalContextMenu() { return *global_context_menu_; }
             [[nodiscard]] ScreenHost& screenHost() { return screen_host_; }
             [[nodiscard]] const ScreenHost& screenHost() const { return screen_host_; }
@@ -207,8 +210,6 @@ namespace lfs::vis {
             getWindowStates() const {
                 return window_states_;
             }
-            [[nodiscard]] std::string scenePanelActiveTab() const;
-            void setScenePanelActiveTab(std::string_view tab);
             [[nodiscard]] bool selectAllSceneNodesIfFocused();
             [[nodiscard]] bool toggleSceneSelectionVisibilityIfFocused();
             [[nodiscard]] bool toggleSceneSelectionTrainingIfFocused();
@@ -289,6 +290,7 @@ namespace lfs::vis {
             friend class lfs::vis::VisualizerImplResetTest_RecoverThenCleanQuitDoesNotReoffer_Test;
             friend class lfs::vis::VisualizerImplResetTest_RecoverThenDiscardExitRemovesMasterSidecar_Test;
             friend class lfs::vis::VisualizerImplResetTest_RecoverThenCrashStillOffersRecovery_Test;
+            friend class lfs::vis::VisualizerImplResetTest_RecoverThenAutosaveEditsForNextRecovery_Test;
             friend class lfs::vis::VisualizerImplResetTest_StartupOffersScratchRecoveryAsUntitled_Test;
             friend class lfs::vis::VisualizerImplResetTest_StartupSweepsEmptyScratchAndDoesNotOffer_Test;
             friend class lfs::vis::VisualizerImplResetTest_StartupPrunesOlderUnlockedScratchFilesAfterOffer_Test;
@@ -372,6 +374,8 @@ namespace lfs::vis {
                 std::chrono::steady_clock::time_point now,
                 bool training_active);
             void queueUiVisibilityToggle();
+            void queueSideDockToggle(lfs::core::SideDock side);
+            void revealPanel(const std::string& id);
             void requestUiVisibilityToggle();
             void updateUiVisibilityTransition();
             void commitUiVisibilityTransition(bool matched_frame);
@@ -529,6 +533,7 @@ namespace lfs::vis {
             SceneTreeSessionChrome pending_scene_tree_chrome_;
             uint64_t panel_frame_serial_ = 0;
             uint8_t ui_layout_settle_frames_ = 0;
+            bool ui_layout_changed_during_resize_ = false;
             EditorContextUpdateStamp last_editor_context_update_stamp_;
             glm::vec2 last_ui_layout_work_pos_{-1.0f, -1.0f};
             glm::vec2 last_ui_layout_work_size_{-1.0f, -1.0f};
@@ -537,6 +542,8 @@ namespace lfs::vis {
             uint64_t last_ui_layout_panel_visibility_revision_ = 0;
             std::optional<bool> console_flag_seen_;
             std::optional<bool> sequencer_flag_seen_;
+            // Axis widget hover in the last drawn frame (see GizmoManager::viewportGizmoHover).
+            int drawn_viewport_gizmo_hover_ = -1;
             bool dock_resize_interaction_active_ = false;
             std::uint64_t last_pre_scene_panel_sync_generation_ = 0;
 

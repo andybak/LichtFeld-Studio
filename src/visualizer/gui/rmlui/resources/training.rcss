@@ -105,7 +105,7 @@ body {
     padding: 0;
     border-width: 0;
     font-size: 10dp;
-    font-weight: 700;
+    font-weight: 600;
     letter-spacing: 0.3dp;
     line-height: 14dp;
     text-transform: uppercase;
@@ -155,7 +155,6 @@ body {
     height: 6dp;
     flex-shrink: 0;
     margin-right: 5dp;
-    border-radius: 3dp;
 }
 
 .training-status-badge.is-preparing .training-preparation-indicator {
@@ -238,7 +237,7 @@ body {
     padding: 6dp 0 0;
     border-top-width: 1dp;
     font-size: 12dp;
-    font-weight: bold;
+    font-weight: 600;
 }
 
 .training-panel-title--secondary {
@@ -265,21 +264,8 @@ body {
     margin-top: 0;
 }
 
-.training-subsection-title {
-    padding-top: 6dp;
-    border-top-width: 1dp;
-    margin-bottom: 4dp;
-    font-size: 12dp;
-    font-weight: bold;
-}
-
 .training-panel-block > .training-subsection:first-child {
     margin-top: 0;
-}
-
-.training-panel-block > .training-subsection:first-child > .training-subsection-title {
-    padding-top: 0;
-    border-top-width: 0;
 }
 
 .training-subsection > .section-header {
@@ -301,6 +287,16 @@ body {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* Translations exceed the shared 120dp column. Wrap inside that column. */
+.training-scroll-region .prop-label,
+.training-scroll-region .prop-label__text {
+    height: auto;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+    word-break: break-word;
 }
 
 .prop-label--with-action > .steps-scale-lock-btn {
@@ -367,6 +363,10 @@ loss-graph {
     min-width: 0;
 }
 
+.densify-vram {
+    margin-top: 4dp;
+}
+
 .training-status-line {
     min-width: 0;
     white-space: nowrap;
@@ -386,7 +386,8 @@ loss-graph {
     display: block;
 }
 
-.mask-settings-group {
+.mask-settings-group,
+.sharpen-settings-group {
     margin: 3dp 0 6dp 8dp;
     padding: 2dp 0 2dp 8dp;
     border-left-width: 1dp;

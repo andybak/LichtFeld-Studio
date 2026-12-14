@@ -9,20 +9,12 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <utility>
 
-namespace lfs::core {
-    enum class PointRegion2DKind : uint32_t { Disk,
-                                              Rectangle,
-                                              Polygon,
-                                              Disks };
+#include "core/device/point_projection_types.hpp"
 
-    struct PointRegion2D {
-        PointRegion2DKind kind = PointRegion2DKind::Disk;
-        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        float radius = 1;
-        float minimum_coordinate = -std::numeric_limits<float>::infinity();
-    };
+namespace lfs::core {
 
     // Set mask[i] to 1 when Float32 [N,2] points[i] is inside the region;
     // preserve every other Bool/UInt8 mask value. Disk uses (x0,y0), rectangle
@@ -34,27 +26,6 @@ namespace lfs::core {
     LFS_CORE_API void mark_points_2d(Tensor& mask, const Tensor& points,
                                      const PointRegion2D& region,
                                      const Tensor* geometry = nullptr);
-
-    enum class PointProjectionModel : uint32_t {
-        Pinhole = 0,
-        Orthographic = 1,
-        Equirectangular = 3,
-    };
-
-    struct PointProjection {
-        std::array<float, 9> rotation{1, 0, 0, 0, 1, 0, 0, 0, 1};
-        std::array<float, 3> translation{};
-        float focal_x = 1;
-        float focal_y = 1;
-        float center_x = 0;
-        float center_y = 0;
-        float ortho_scale = 1;
-        int32_t width = 1;
-        int32_t height = 1;
-        PointProjectionModel model = PointProjectionModel::Pinhole;
-        static constexpr float near_distance = 1e-6f;
-        float invalid_value = -1e8f;
-    };
 
     // Project Float32 [N,3] points to Float32 [N,2], preserving device/backend.
     // View coordinates are rotation * (world - translation), with +X right,
@@ -100,6 +71,11 @@ namespace lfs::core {
         std::array<float, 3> crop_max{};
         bool crop_inverse = false;
         bool crop_desaturate = false;
+        // RGBA rows on the host: selection group g tints with row g, the brush
+        // preview with row 256. Required with a selection or preview mask.
+        std::span<const float> selection_colors{};
+        // Preview marks unselected points (adding) or selected ones (removing).
+        bool preview_additive = false;
     };
 
     // Splat Float32 [N,3] points with Float32 [N,3] colors in [0,1] as
@@ -110,14 +86,18 @@ namespace lfs::core {
     // Optional column-major Float32 [T,16] transforms apply per Int32 [N]
     // index (clamped to [0,T-1], zero without indices); a Bool/UInt8 [T]
     // visibility table hides points by that index, and a Bool/UInt8 [N]
-    // deleted mask hides points. Runs on the
-    // Vulkan and Metal backends; CUDA builds rasterize in the renderer.
+    // deleted mask hides points. Bool/UInt8 [N] selection groups (0 = none)
+    // and preview flags tint and enlarge disks using selection_colors.
+    // All tensors share a GPU backend. Runs on Vulkan and Metal; CUDA builds
+    // rasterize in the renderer.
     LFS_CORE_API std::pair<Tensor, Tensor> rasterize_points(const Tensor& points, const Tensor& colors,
                                                             const PointRaster& raster,
                                                             const Tensor* transforms = nullptr,
                                                             const Tensor* indices = nullptr,
                                                             const Tensor* visibility = nullptr,
-                                                            const Tensor* deleted = nullptr);
+                                                            const Tensor* deleted = nullptr,
+                                                            const Tensor* selection = nullptr,
+                                                            const Tensor* preview = nullptr);
 
     // For each Float32 [N,3] point, return whether a reference point is within
     // the inclusive radius. references is a Bool or UInt8 [N] mask; nonzero

@@ -63,6 +63,8 @@ namespace lfs::vis::gui {
             std::string psnr_text;
             bool show_ssim = false;
             std::string ssim_text;
+            lfs::vis::AppStore::CameraMetricsStatus metrics_status =
+                lfs::vis::AppStore::CameraMetricsStatus::Available;
         };
 
         struct SplitDividerOverlayState {
@@ -71,6 +73,12 @@ namespace lfs::vis::gui {
             float y = 0.0f;
             float width = 0.0f;
             float height = 0.0f;
+            std::string left_name;
+            std::string right_name;
+            float left_name_right = 0.0f;
+            float right_name_right = 0.0f;
+            float name_bottom = 0.0f;
+            float name_max_width = 0.0f;
         };
 
         struct LodStatsOverlayState {
@@ -110,6 +118,10 @@ namespace lfs::vis::gui {
         void shutdown();
         void setViewportBounds(glm::vec2 pos, glm::vec2 size, glm::vec2 screen_origin);
         void setToolbarBounds(float x, float width, float inset);
+        void setSplitViewLayout(bool split);
+        // Python may request the next sync from inside a sync; that request survives it.
+        void requestDocumentSync() { document_sync_requested_ = true; }
+        void setSideDocks(bool left_visible, bool left_collapsed, bool right_visible, bool right_collapsed);
         void setSplitDividerOverlay(SplitDividerOverlayState state);
         void setGTMetricsOverlay(GTMetricsOverlayState state);
         void setLodStatsOverlay(LodStatsOverlayState state);
@@ -129,6 +141,9 @@ namespace lfs::vis::gui {
         }
 
         bool wantsInput() const { return wants_input_; }
+        // Cursor of the hovered overlay element. RmlUi's own cursor request is set
+        // while SDL events are dispatched, before the frame resets it.
+        [[nodiscard]] RmlCursorRequest cursorRequest() const { return cursor_request_; }
         [[nodiscard]] bool needsAnimationFrame() const {
             return render_needed_ || document_sync_dirty_ || animation_active_ || tooltip_.revealDue() ||
                    toolbar_drag_active_ ||
@@ -140,11 +155,23 @@ namespace lfs::vis::gui {
         [[nodiscard]] bool blocksPointer(double screen_x, double screen_y) const;
 
     private:
+        void syncGamepadIndicator();
+        friend class ViewportDepthLayoutTestAccess;
+        friend class VramHudHeaderClickTest;
         friend class lfs::vis::SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
         struct ToolbarDragListener final : Rml::EventListener {
             RmlViewportOverlay* owner = nullptr;
             void ProcessEvent(Rml::Event& event) override;
         };
+
+        struct SideDockListener final : Rml::EventListener {
+            void ProcessEvent(Rml::Event& event) override;
+        } side_dock_listener_;
+        void applySideDocks();
+        bool left_dock_available_ = false;
+        bool left_dock_collapsed_ = false;
+        bool right_dock_available_ = false;
+        bool right_dock_collapsed_ = false;
 
         bool updateTheme();
         void cacheBodyTemplate();
@@ -155,6 +182,7 @@ namespace lfs::vis::gui {
         bool syncBuiltinDocument(bool force);
         bool updateToolbarRoots();
         bool updateToolbarRailLayout();
+        bool updateViewportOverlayPanelLayout();
         bool applyToolbarPosition();
         void attachToolbarDragListeners();
         void resetToolbarDragListeners();
@@ -203,6 +231,7 @@ namespace lfs::vis::gui {
         Rml::Context* rml_context_ = nullptr;
         Rml::ElementDocument* document_ = nullptr;
         Rml::Element* body_el_ = nullptr;
+        bool gamepad_indicator_visible_ = false;
 
         glm::vec2 vp_pos_{0, 0};
         glm::vec2 vp_size_{0, 0};
@@ -215,6 +244,7 @@ namespace lfs::vis::gui {
         float toolbar_width_ = 0.0f;
         float applied_toolbar_x_ = 0.0f;
         float applied_toolbar_width_ = -1.0f;
+        bool split_view_layout_ = false;
         bool toolbar_roots_dirty_ = true;
         bool toolbar_rail_layout_dirty_ = true;
         float last_toolbar_dpi_ = 0.0f;
@@ -245,10 +275,12 @@ namespace lfs::vis::gui {
         bool render_needed_ = true;
         std::uint32_t render_reason_bits_ = static_cast<std::uint32_t>(RenderReason::Initial);
         bool document_sync_dirty_ = true;
+        bool document_sync_requested_ = false;
         bool data_model_binding_dirty_ = true;
         bool animation_active_ = false;
         double next_update_delay_ = std::numeric_limits<double>::infinity();
         bool hovered_interactive_ = false;
+        RmlCursorRequest cursor_request_{};
         Rml::Element* last_hover_element_ = nullptr;
         bool mouse_pos_valid_ = false;
         int last_mouse_x_ = 0;

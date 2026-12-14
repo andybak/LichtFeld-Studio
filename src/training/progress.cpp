@@ -15,6 +15,10 @@
 #include <vector>
 
 namespace lfs::training {
+    int64_t next_training_iteration(const int completed) {
+        return static_cast<int64_t>(std::max(0, completed)) + 1;
+    }
+
     struct TrainingProgress::Impl {
         std::unique_ptr<indicators::ProgressBar> progress_bar;
         std::chrono::steady_clock::time_point start_time;
@@ -33,6 +37,10 @@ namespace lfs::training {
                 return "Ctrl";
             case TrainingProgress::Phase::Sparse:
                 return "(-)";
+            case TrainingProgress::Phase::Score:
+                return "POP";
+            case TrainingProgress::Phase::Recover:
+                return "Recover";
             }
             return "";
         }

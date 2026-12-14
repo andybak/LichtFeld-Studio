@@ -36,9 +36,10 @@
 
 namespace lfs::training {
     namespace {
-        std::shared_ptr<lfs::core::PointCloud> createRandomPointCloud() {
-            constexpr size_t N = 10000;
-            auto positions = lfs::core::Tensor::rand({N, 3}, lfs::core::Device::CPU) * 2.0f - 1.0f;
+        std::shared_ptr<lfs::core::PointCloud> createRandomPointCloud(const lfs::core::param::TrainingParameters& params) {
+            const auto N = static_cast<size_t>(params.optimization.init_num_pts);
+            const float extent = params.optimization.init_extent;
+            auto positions = (lfs::core::Tensor::rand({N, 3}, lfs::core::Device::CPU) * 2.0f - 1.0f) * extent;
             auto colors = lfs::core::Tensor::randint({N, 3}, 0, 256, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
             return std::make_shared<lfs::core::PointCloud>(positions, colors);
         }
@@ -63,7 +64,8 @@ namespace lfs::training {
         }
 
         bool isPlainPointCloudPly(const std::filesystem::path& path) {
-            return path.extension().string() == ".ply" && !lfs::io::is_gaussian_splat_ply(path);
+            return lfs::core::path_to_utf8(path.extension()) == ".ply" && !lfs::io::is_gaussian_splat_ply(path) &&
+                   !lfs::io::is_mesh_file(path);
         }
 
         void centerInitializationMeans(lfs::core::Tensor& means, const glm::vec3& origin) {

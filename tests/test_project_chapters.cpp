@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -339,6 +340,30 @@ namespace {
         EXPECT_EQ(hash_mismatch.error().code(), lfs::ErrorCode::FailedPrecondition);
     }
 
+    TEST(ProjectChapterTest, PublishedSplatMetadataUsesValidCountAndDegree) {
+        const auto id = fixed_uuid(3900);
+        SceneGraphChapter scene;
+        ASSERT_TRUE(scene.upsert_node(SceneNodeRecord{.uuid = id, .type = "splat", .name = "Asset"}));
+        ASSERT_TRUE(scene.published_splat_metadata(id));
+        EXPECT_FALSE(*scene.published_splat_metadata(id));
+        auto element = scene.dom().array_find("nodes", id.to_string());
+        ASSERT_TRUE(element);
+        using Json = lfs::io::JsonChapterDom::Json;
+        ASSERT_TRUE(element->set_json("publication", Json{{"count", 4}, {"sh_degree", 1}}));
+        const auto metadata = scene.published_splat_metadata(id);
+        ASSERT_TRUE(metadata);
+        ASSERT_TRUE(*metadata);
+        EXPECT_EQ((*metadata)->count, 4u);
+        EXPECT_EQ((*metadata)->sh_degree, 1);
+        for (const auto& invalid : {Json{{"count", 0}, {"sh_degree", 1}},
+                                    Json{{"count", 4}, {"sh_degree", 4}},
+                                    Json{{"count", 4}, {"sh_degree", "1"}},
+                                    Json{{"count", std::numeric_limits<std::uint64_t>::max()}, {"sh_degree", 0}}}) {
+            ASSERT_TRUE(element->set_json("publication", invalid));
+            EXPECT_FALSE(scene.published_splat_metadata(id));
+        }
+    }
+
     TEST(ProjectChapterTest, SceneGraphRetentionHierarchyAndReverseOwners) {
         const auto ref_id = uuid_literal("40000000-0000-4000-8000-000000000001");
         const auto root_id = uuid_literal("40000000-0000-4000-8000-000000000002");
@@ -481,6 +506,22 @@ namespace {
         ASSERT_TRUE(legacy_snapshot);
         EXPECT_TRUE(legacy_snapshot->mrnf_current.gut);
         EXPECT_FALSE(legacy_snapshot->mrnf_session.gut);
+    }
+
+    TEST(ProjectChapterTest, CheckpointRetentionUsesPendingPreferenceWithLegacyFallback) {
+        ParametersChapter chapter;
+        EXPECT_TRUE(require_result(chapter.checkpoint_retention("mcmc", true)));
+        EXPECT_FALSE(require_result(chapter.checkpoint_retention("mcmc")));
+        auto snapshot = parameter_snapshot();
+        snapshot.mcmc_current.keep_all_checkpoints = true;
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        auto parsed = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        EXPECT_TRUE(require_result(parsed.checkpoint_retention("mcmc", false)));
+        EXPECT_FALSE(require_result(parsed.checkpoint_retention("mrnf", true)));
+        ASSERT_TRUE(parsed.dom().set("presets.mcmc.current.keep_all_checkpoints", false));
+        EXPECT_FALSE(require_result(parsed.checkpoint_retention("mcmc", true)));
+        ASSERT_TRUE(parsed.dom().set("presets.mcmc.current.keep_all_checkpoints", std::string{"invalid"}));
+        EXPECT_FALSE(parsed.checkpoint_retention("mcmc"));
     }
 
     TEST(ProjectChapterTest, ParametersMutationRetainsUnknownNestedObjects) {
@@ -793,6 +834,219 @@ namespace {
         const auto elapsed = clock::now() - started;
         EXPECT_LT(elapsed, std::chrono::seconds(30))
             << "scale pass took " << std::chrono::duration<double>(elapsed).count() << "s";
+    }
+
+    std::vector<SceneNodeRecord> scene_records_with_cameras(const int camera_count) {
+        const auto root_id = uuid_literal("53000000-0000-4000-8000-000000000001");
+        const auto group_id = uuid_literal("53000000-0000-4000-8000-000000000002");
+        std::vector<SceneNodeRecord> records;
+        records.push_back({.uuid = root_id, .type = "dataset", .name = "Dataset", .child_order = 0});
+        records.push_back({.uuid = group_id, .type = "camera_group", .name = "Cameras", .parent_uuid = root_id, .child_order = 0});
+        for (int i = 0; i < camera_count; ++i) {
+            CameraRecord camera;
+            camera.uid = i;
+            camera.camera_id = 1;
+            camera.rotation = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            camera.translation = {0.0f, 0.0f, static_cast<float>(i)};
+            camera.focal_x = 800.0f;
+            camera.focal_y = 800.0f;
+            camera.center_x = 640.0f;
+            camera.center_y = 360.0f;
+            camera.camera_width = 1280;
+            camera.camera_height = 720;
+            camera.image_width = 1280;
+            camera.image_height = 720;
+            camera.image_name = std::format("cam_{:05}.png", i);
+            camera.image_path = camera.image_name;
+            camera.split = "train";
+            records.push_back({
+                .uuid = uuid_literal(std::format("53000000-0000-4000-8000-{:012x}", static_cast<unsigned>(i + 3))),
+                .type = "camera",
+                .name = camera.image_name,
+                .parent_uuid = group_id,
+                .child_order = static_cast<std::uint32_t>(i),
+                .camera = std::move(camera),
+            });
+        }
+        return records;
+    }
+
+    TEST(SceneGraphChapterScaleTest, ReplaceNodesMatchesSequentialUpserts) {
+        auto records = scene_records_with_cameras(300);
+        auto renamed = records[7];
+        renamed.name = "renamed";
+        records.push_back(renamed);
+
+        SceneGraphChapter upserted;
+        for (const auto& record : records)
+            ASSERT_TRUE(upserted.upsert_node(record));
+        SceneGraphChapter replaced;
+        ASSERT_TRUE(replaced.replace_nodes(records));
+        EXPECT_EQ(upserted.to_bytes(), replaced.to_bytes());
+        auto nodes = replaced.nodes();
+        ASSERT_TRUE(nodes) << lfs::format_for_developer(nodes.error());
+        EXPECT_EQ(nodes->size(), records.size() - 1);
+        EXPECT_EQ((*nodes)[7].name, "renamed");
+
+        records.back().name.clear();
+        EXPECT_FALSE(replaced.replace_nodes(records));
+    }
+
+    // Autosave compares captured records with the parsed SCNG records to skip
+    // rebuilding an unchanged scene, so every field must round-trip exactly.
+    TEST(SceneGraphChapterScaleTest, CapturedRecordsRoundTripExactly) {
+        auto records = scene_records_with_cameras(20);
+        records[2].camera->radial_distortion = {0.1f, -1e-7f, 1.0f / 3.0f};
+        records[2].camera->tangential_distortion = {123456.789f, -0.0f};
+        records[3].camera->translation = {0.1f, 2.5e-9f, -7.123456f};
+        records[3].camera->mask_path = "masks/cam_00001.png";
+        records[3].camera->has_alpha = true;
+        records[3].camera->has_image = false;
+        records[3].camera->split = "eval";
+        records[3].camera->sfm_observation_count = 4321;
+        const auto root_id = records[0].uuid;
+        records.push_back({
+            .uuid = uuid_literal("54000000-0000-4000-8000-000000000001"),
+            .type = "splat",
+            .name = "Splat",
+            .parent_uuid = root_id,
+            .child_order = 1,
+            .local_transform = {0.5f, 0, 0, 0, 0, 1.0f / 3.0f, 0, 0, 0, 0, 2, 0, 0.1f, -0.2f, 0.3f, 1},
+            .visible = false,
+            .locked = true,
+            .training_enabled = false,
+            .payload_diverged = true,
+            .georef_pose = GeorefPose{.rotation = {0.5, 0.5, 0.5, 0.5}, .translation = {1.0 / 3.0, -2.0, 1e-12}},
+            .payload = PayloadBinding{.fourcc = "SPLT", .instance_uuid = uuid_literal("54000000-0000-4000-8000-000000000001"), .source_kind = "generated"},
+        });
+        records.push_back({
+            .uuid = uuid_literal("54000000-0000-4000-8000-000000000002"),
+            .type = "cropbox",
+            .name = "Box",
+            .parent_uuid = records.back().uuid,
+            .cropbox = CropBoxRecord{.min = {-0.1f, -0.2f, -0.3f}, .max = {0.4f, 0.5f, 0.6f}, .inverse = true, .enabled = true},
+        });
+        records.push_back({
+            .uuid = uuid_literal("54000000-0000-4000-8000-000000000003"),
+            .type = "ellipsoid",
+            .name = "Ellipsoid",
+            .parent_uuid = records[records.size() - 2].uuid,
+            .child_order = 1,
+            .ellipsoid = EllipsoidRecord{.radii = {0.7f, 0.8f, 0.9f}, .color = {0.2f, 0.3f, 0.4f}, .line_width = 1.5f},
+        });
+        records.push_back({
+            .uuid = uuid_literal("54000000-0000-4000-8000-000000000004"),
+            .type = "crop_polygon",
+            .name = "Polygon",
+            .parent_uuid = root_id,
+            .child_order = 2,
+            .crop_polygon = CropPolygonRecord{.vertices = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {0.0f, 1.0f / 3.0f}}, .half_depth = 0.25f},
+        });
+        records.push_back({
+            .uuid = uuid_literal("54000000-0000-4000-8000-000000000005"),
+            .type = "pointcloud",
+            .name = "Points",
+            .parent_uuid = root_id,
+            .child_order = 3,
+            .point_cloud_source = true,
+            .payload = PayloadBinding{.fourcc = "PCLD", .instance_uuid = uuid_literal("54000000-0000-4000-8000-000000000005"), .source_kind = "pointcloud"},
+        });
+
+        SceneGraphChapter chapter;
+        ASSERT_TRUE(chapter.replace_nodes(records));
+        ASSERT_TRUE(chapter.validate_hierarchy());
+        const auto bytes = chapter.to_bytes();
+        auto reopened = SceneGraphChapter::parse(
+            std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        ASSERT_TRUE(reopened) << lfs::format_for_developer(reopened.error());
+        for (const auto* source : {&chapter, &*reopened}) {
+            auto nodes = source->nodes();
+            ASSERT_TRUE(nodes) << lfs::format_for_developer(nodes.error());
+            ASSERT_EQ(nodes->size(), records.size());
+            for (std::size_t i = 0; i < records.size(); ++i)
+                EXPECT_EQ((*nodes)[i], records[i]) << records[i].name;
+        }
+    }
+
+    // Autosave rewrites only the nodes an edit changed; the other elements keep their stored JSON.
+    TEST(SceneGraphChapterScaleTest, UpdateNodesRewritesOnlyChangedNodes) {
+        using Json = lfs::io::JsonChapterDom::Json;
+        auto records = scene_records_with_cameras(20000);
+        SceneGraphChapter chapter;
+        ASSERT_TRUE(chapter.replace_nodes(records));
+        const auto untouched = records[100].uuid.to_string();
+        const auto edited = records[5000].uuid.to_string();
+        for (const auto& id : {untouched, edited})
+            ASSERT_TRUE(chapter.dom().array_find("nodes", id)->set_json("vendor_extra", Json(42)));
+        records[1].locked = true;
+        records[5000].name = "renamed";
+        ASSERT_TRUE(chapter.update_nodes(records));
+
+        EXPECT_EQ(chapter.dom().array_get("nodes", untouched)->value("vendor_extra", 0), 42);
+        EXPECT_EQ(chapter.dom().array_get("nodes", edited)->value("vendor_extra", 0), 42);
+        EXPECT_EQ(chapter.dom().array_get("nodes", edited)->value("name", std::string{}), "renamed");
+        const auto cached = chapter.nodes();
+        ASSERT_TRUE(cached);
+        EXPECT_EQ(*cached, records);
+        const auto bytes = chapter.to_bytes();
+        auto reopened = SceneGraphChapter::parse(
+            std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+        ASSERT_TRUE(reopened) << lfs::format_for_developer(reopened.error());
+        const auto reparsed = reopened->nodes();
+        ASSERT_TRUE(reparsed);
+        EXPECT_EQ(*reparsed, records);
+    }
+
+    TEST(SceneGraphChapterScaleTest, UpdateNodesMatchesReplaceForLayoutAndBulkChanges) {
+        const auto original = scene_records_with_cameras(300);
+        auto reordered = original;
+        std::swap(reordered[10], reordered[11]);
+        std::swap(reordered[10].child_order, reordered[11].child_order);
+        auto bulk = original;
+        for (std::size_t i = 2; i < 102; ++i)
+            bulk[i].name += "_renamed";
+        auto shrunk = original;
+        shrunk.pop_back();
+        for (const auto* target : {&reordered, &bulk, &shrunk}) {
+            SceneGraphChapter updated;
+            ASSERT_TRUE(updated.replace_nodes(original));
+            ASSERT_TRUE(updated.update_nodes(*target));
+            SceneGraphChapter replaced;
+            ASSERT_TRUE(replaced.replace_nodes(*target));
+            EXPECT_EQ(updated.to_bytes(), replaced.to_bytes());
+        }
+    }
+
+    TEST(SceneGraphChapterScaleTest, UpdateNodesRejectsInvalidRecordsWithoutChanges) {
+        auto records = scene_records_with_cameras(50);
+        SceneGraphChapter chapter;
+        ASSERT_TRUE(chapter.replace_nodes(records));
+        const auto before = chapter.to_bytes();
+        records[3].locked = true;
+        records[7].name.clear();
+        EXPECT_FALSE(chapter.update_nodes(records));
+        EXPECT_EQ(chapter.to_bytes(), before);
+
+        records[7].name = "camera";
+        records[9].parent_uuid = records[9].uuid;
+        EXPECT_FALSE(chapter.update_nodes(records));
+        EXPECT_EQ(chapter.to_bytes(), before);
+    }
+
+    // A scene graph of tens of thousands of cameras is captured on the GUI thread
+    // before every save, so building it must stay linear in the node count.
+    TEST(SceneGraphChapterScaleTest, ReplaceNodesBuildsTwentyThousandCamerasQuickly) {
+#if !defined(NDEBUG)
+        GTEST_SKIP() << "The time budget applies to optimized builds; Release CI enforces it.";
+#endif
+        const auto records = scene_records_with_cameras(20000);
+        const auto started = std::chrono::steady_clock::now();
+        SceneGraphChapter chapter;
+        ASSERT_TRUE(chapter.replace_nodes(records));
+        ASSERT_TRUE(chapter.validate_hierarchy());
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        EXPECT_LT(elapsed, std::chrono::seconds(5))
+            << "replace_nodes took " << std::chrono::duration<double>(elapsed).count() << "s";
     }
 
     CameraRecord make_chapter_camera(const bool has_image = true) {
@@ -1140,6 +1394,86 @@ namespace {
         EXPECT_FALSE((*nodes)[2].camera->has_image);
     }
 
+    TEST(ProjectChapterTest, SceneGraphPointCloudSourceRoundTripsAndDefaultsFalse) {
+        const auto id = uuid_literal("53000000-0000-4000-8000-000000000011");
+        SceneGraphChapter chapter;
+        ASSERT_TRUE(chapter.upsert_node(SceneNodeRecord{
+            .uuid = id,
+            .type = "splat",
+            .name = "Raw points",
+            .point_cloud_source = true,
+        }));
+        auto parsed = SceneGraphChapter::parse(chapter.dom().dump());
+        ASSERT_TRUE(parsed);
+        auto found = parsed->find(id);
+        ASSERT_TRUE(found && *found);
+        EXPECT_TRUE((*found)->point_cloud_source);
+        auto legacy = lfs::io::JsonChapterDom::Json::parse(chapter.dom().dump());
+        legacy["nodes"][0].erase("point_cloud_source");
+        auto old = SceneGraphChapter::parse(legacy.dump());
+        ASSERT_TRUE(old);
+        auto old_found = old->find(id);
+        ASSERT_TRUE(old_found && *old_found);
+        EXPECT_FALSE((*old_found)->point_cloud_source);
+        auto cleared = SceneNodeRecord{.uuid = id, .type = "splat", .name = "Ordinary splat"};
+        ASSERT_TRUE(chapter.upsert_node(cleared));
+        auto without_hint = lfs::io::JsonChapterDom::Json::parse(chapter.dom().dump());
+        EXPECT_FALSE(without_hint["nodes"][0].contains("point_cloud_source"));
+        legacy["nodes"][0]["point_cloud_source"] = "invalid";
+        auto invalid = SceneGraphChapter::parse(legacy.dump());
+        ASSERT_FALSE(invalid);
+        EXPECT_EQ(invalid.error().code(), lfs::ErrorCode::DataLoss);
+    }
+
+    TEST(ProjectChapterTest, SceneGraphCropPolygonRoundTripsAndRejectsMalformedOutlines) {
+        const auto id = uuid_literal("53000000-0000-4000-8000-000000000012");
+        const CropPolygonRecord polygon{
+            .vertices = {{-2.0f, -1.0f}, {2.0f, -1.0f}, {2.0f, 0.5f}, {0.0f, 1.0f}, {-2.0f, 0.5f}},
+            .half_depth = 1.25f,
+            .inverse = true,
+            .enabled = false,
+            .color = {0.1f, 0.2f, 0.3f},
+            .line_width = 3.0f,
+        };
+        SceneGraphChapter chapter;
+        ASSERT_TRUE(chapter.upsert_node(SceneNodeRecord{
+            .uuid = id,
+            .type = "crop_polygon",
+            .name = "Polygon region",
+            .crop_polygon = polygon,
+        }));
+        const auto json = lfs::io::JsonChapterDom::Json::parse(chapter.dom().dump());
+        auto parsed = SceneGraphChapter::parse(json.dump());
+        ASSERT_TRUE(parsed);
+        auto found = parsed->find(id);
+        ASSERT_TRUE(found && *found);
+        ASSERT_TRUE((*found)->crop_polygon);
+        EXPECT_EQ(*(*found)->crop_polygon, polygon);
+        EXPECT_FALSE((*found)->cropbox);
+        EXPECT_FALSE((*found)->ellipsoid);
+
+        using Json = lfs::io::JsonChapterDom::Json;
+        const auto expect_data_loss = [&](const auto& mutate) {
+            auto malformed = json;
+            mutate(malformed["nodes"][0]["crop_polygon"]);
+            auto result = SceneGraphChapter::parse(malformed.dump());
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error().code(), lfs::ErrorCode::DataLoss);
+        };
+        expect_data_loss([](Json& value) {
+            Json vertices = Json::array();
+            for (int i = 0; i < 65; ++i) {
+                const float angle = 0.0966f * static_cast<float>(i);
+                vertices.push_back(Json::array({std::cos(angle), std::sin(angle)}));
+            }
+            value["vertices"] = std::move(vertices);
+        });
+        expect_data_loss([](Json& value) { value["vertices"][1][0] = nullptr; });
+        expect_data_loss([](Json& value) { value["vertices"] = Json::parse("[[0,0],[1,1],[2,2]]"); });
+        expect_data_loss([](Json& value) { value["half_depth"] = 0.0f; });
+        expect_data_loss([](Json& value) { value.erase("vertices"); });
+    }
+
     TEST(ProjectChapterTest, SceneGraphCameraHasImageDefaultsTrueWhenAbsent) {
         const auto node_id =
             uuid_literal("53000000-0000-4000-8000-000000000010");
@@ -1198,7 +1532,7 @@ namespace {
         params.dataset.output_path_explicit = true;
         params.overrides.dataset_json = R"({"images":"images","test_every":4})";
 
-        adopt_project_training_parameters(params, snapshot, "/data/scene", "images_4");
+        adopt_project_training_parameters(params, snapshot, "/data/scene", "images_4", {}, {});
 
         // Stored strategy, iterations and loading settings win over CLI defaults.
         EXPECT_EQ(params.optimization.strategy, "mcmc");

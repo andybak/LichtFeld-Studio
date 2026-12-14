@@ -94,16 +94,20 @@ namespace lfs::vis {
         public:
             explicit MetalSceneRenderer(MetalViewportPresentation& context) : context_(context) {}
             std::expected<RenderResult, std::string> render(const core::SplatData& m,
-                                                            const rendering::ViewportRenderRequest& r, bool, RenderTargetId t, bool = false, bool deterministic = false) override {
+                                                            const rendering::ViewportRenderRequest& r, bool content_changed, RenderTargetId t, bool = false, bool deterministic = false) override {
                 if (!t.valid() || released_.contains(t))
                     return std::unexpected(std::format("Invalid or released Metal render target (target={})", t.value));
                 try {
                     auto& n = native();
                     n.setLodSettings(pool_, fraction_, fade_);
-                    auto result = legacyMetalResult(n.render(context_, m, r, t, expected_, deterministic || capture_));
+                    // A fresh target's first frame can overflow its instance
+                    // reservation; read back as-is it holds the previous image
+                    // of that extent, or nothing at all.
+                    const bool complete_output = deterministic || capture_ || r.require_complete_output;
+                    auto result = legacyMetalResult(n.render(context_, m, r, t, expected_, complete_output, content_changed));
                     if (!result)
                         return result;
-                    if (deterministic || capture_) {
+                    if (complete_output) {
                         for (int attempt = 0;; ++attempt) {
                             auto complete = legacyMetalResult(n.outputComplete(t));
                             if (!complete)
@@ -111,7 +115,7 @@ namespace lfs::vis {
                             if (*complete)
                                 break;
                             if (attempt == 4)
-                                return std::unexpected(std::format("Metal export reservation did not converge (target={}, attempts={})", t.value, attempt + 1));
+                                return std::unexpected(std::format("Metal output reservation did not converge (target={}, attempts={})", t.value, attempt + 1));
                             result = legacyMetalResult(n.render(context_, m, r, t, expected_, true));
                             if (!result)
                                 return result;
@@ -153,8 +157,10 @@ namespace lfs::vis {
             auto readOutputImageIntoCpuHwc(RenderTargetId t, core::Tensor& dst, int x, int y) const -> std::expected<void, std::string> override { return legacyMetalResult(native().readColor(t, dst, x, y)); }
             auto sampleDepthAtPixel(const DepthSampleRequest& r) const -> std::expected<float, std::string> override { return legacyMetalResult(native().readDepth(r)); }
             auto submitReadbackTicket(const ReadbackRequest& request) const -> std::expected<uint64_t, std::string> override {
-                return legacyMetalResult(native().submitReadback(request.target, request.destination, request.offset.x, request.offset.y,
-                                                                 request.kind == ReadbackRequest::Kind::Depth));
+                // As on Vulkan, a depth readback always copies the whole image.
+                const bool depth = request.kind == ReadbackRequest::Kind::Depth;
+                return legacyMetalResult(native().submitReadback(request.target, request.destination, request.offset.x, request.offset.y, depth,
+                                                                 depth ? 0 : request.source_y, depth ? 0 : request.source_height));
             }
             auto pollReadbackTicket(uint64_t t) const -> std::expected<ReadbackTicketStatus, std::string> override { return legacyMetalResult(native().pollReadback(t, false)); }
             auto waitReadbackTicket(uint64_t t) const -> std::expected<void, std::string> override {
@@ -170,9 +176,9 @@ namespace lfs::vis {
                     native_->abandonReadback(t);
             }
             ReadbackStats readbackStats() const override { return {native_ ? native_->outstandingReadbacks() : 0, 0, 0}; }
-            auto buildSelectionMask(const core::SplatData& m, const SelectionMaskRequest& r, bool) -> std::expected<core::Tensor, std::string> override {
+            auto buildSelectionMask(const core::SplatData& m, const SelectionMaskRequest& r, bool content_changed) -> std::expected<core::Tensor, std::string> override {
                 try {
-                    return legacyMetalResult(native().buildSelectionMask(context_, m, r));
+                    return legacyMetalResult(native().buildSelectionMask(context_, m, r, content_changed));
                 } catch (const std::exception& e) { return std::unexpected(e.what()); }
             }
 #ifndef LFS_GRAPHICS_VULKAN
@@ -356,11 +362,12 @@ namespace lfs::vis {
                 return depth > 0.0f && depth < 1.0e9f ? depth : -1.0f;
             }
             bool takeRefinementRequest() override { return retry_->exchange(false, std::memory_order_acq_rel); }
-            auto readOutputImage(RenderTargetId t) -> std::expected<std::shared_ptr<core::Tensor>, std::string> override {
+            auto readOutputImage(RenderTargetId t, bool rgba8) -> std::expected<std::shared_ptr<core::Tensor>, std::string> override {
                 if (!hasRenderTarget(t))
                     return std::unexpected(std::format("Metal point output is unavailable (target={})", t.value));
                 const auto size = native_->size(t);
-                auto tensor = core::Tensor::empty({size_t(size.y), size_t(size.x), size_t(3)}, core::Device::CPU, core::DataType::Float32);
+                auto tensor = rgba8 ? core::Tensor::empty({size_t(size.y), size_t(size.x), size_t(4)}, core::Device::CPU, core::DataType::UInt8)
+                                    : core::Tensor::empty({size_t(size.y), size_t(size.x), size_t(3)}, core::Device::CPU, core::DataType::Float32);
                 auto ready = legacyMetalResult(native_->readColor(t, tensor, 0, 0));
                 if (!ready)
                     return std::unexpected(ready.error());

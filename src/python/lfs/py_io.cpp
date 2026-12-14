@@ -5,6 +5,7 @@
 #include "py_io.hpp"
 #include "py_cameras.hpp"
 #include "py_error.hpp"
+#include "py_operation_callbacks.hpp"
 #include "py_scene.hpp"
 #include "py_splat_data.hpp"
 #include "py_tensor.hpp"
@@ -18,10 +19,13 @@
 #include "core/camera.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
 #include "core/splat_data.hpp"
 #include "core/user_paths.hpp"
+#include "io/atomic_output.hpp"
+#include "io/collision_export.hpp"
 #include "io/exporter.hpp"
 #include "io/image_output.hpp"
 #include "io/loader.hpp"
@@ -36,13 +40,57 @@
 #include "io/splat_tile_source.hpp"
 #include "training/dataset.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <memory>
 #include <optional>
 #include <span>
+
+namespace lfs::python {
+    // Python's I/O-aware Path supplies a native filename through __fspath__.
+    // Public I/O APIs keep logical paths in metadata and adapt them again only
+    // when opening a file. Other native/device path forms remain unchanged.
+    struct LogicalPath : std::filesystem::path {
+        LogicalPath() = default;
+        LogicalPath(std::filesystem::path input) : std::filesystem::path(std::move(input)) {
+#ifdef _WIN32
+            if (native().starts_with(L"\\\\?\\"))
+                static_cast<std::filesystem::path&>(*this) = core::native_fs::display_path(*this);
+#endif
+        }
+    };
+} // namespace lfs::python
+
+namespace nanobind::detail {
+    template <>
+    struct type_caster<lfs::python::LogicalPath> {
+        using Base = type_caster<std::filesystem::path>;
+        NB_TYPE_CASTER(lfs::python::LogicalPath, Base::Name)
+        bool from_python(handle source, uint8_t flags, cleanup_list* cleanup) noexcept {
+            Base base;
+            if (!base.from_python(source, flags, cleanup))
+                return false;
+            try {
+                value = lfs::python::LogicalPath(std::move(base.value));
+                return true;
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): nanobind's noexcept conversion probe
+                // rejects this overload by returning false; it must not unwind
+                // a C++ path-conversion exception through Python argument dispatch.
+                return false;
+            }
+        }
+        static handle from_cpp(const lfs::python::LogicalPath& path, rv_policy policy,
+                               cleanup_list* cleanup) noexcept {
+            return Base::from_cpp(path, policy, cleanup);
+        }
+    };
+} // namespace nanobind::detail
 
 namespace lfs::python {
 
@@ -127,49 +175,6 @@ namespace lfs::python {
             }));
         }
 
-        // Native operations copy these callbacks while the GIL is released.
-        // Share the Python handle so those copies only change C++ reference counts.
-        struct PyProgressCallback {
-            std::shared_ptr<nb::object> callback;
-            bool present;
-
-            explicit PyProgressCallback(nb::object value)
-                : callback(std::make_shared<nb::object>(std::move(value))),
-                  present(*callback && !callback->is_none()) {}
-
-            void operator()(float progress, const std::string& message) const {
-                nb::gil_scoped_acquire gil;
-                if (!present)
-                    return;
-                try {
-                    (*callback)(progress, message);
-                } catch (const std::exception& e) {
-                    LOG_ERROR("Python progress callback error: {}", e.what());
-                }
-            }
-        };
-
-        struct PyCancelCallback {
-            std::shared_ptr<nb::object> callback;
-            bool present;
-
-            explicit PyCancelCallback(nb::object value)
-                : callback(std::make_shared<nb::object>(std::move(value))),
-                  present(*callback && !callback->is_none()) {}
-
-            bool operator()() const {
-                nb::gil_scoped_acquire gil;
-                if (!present)
-                    return false;
-                try {
-                    return nb::cast<bool>((*callback)());
-                } catch (const std::exception& e) {
-                    LOG_ERROR("Python cancellation callback error: {}", e.what());
-                    return true;
-                }
-            }
-        };
-
         struct PyExportProgressCallback {
             std::shared_ptr<nb::object> callback;
             bool present;
@@ -220,7 +225,7 @@ namespace lfs::python {
 
             std::optional<PyPointCloud> get_point_cloud() const {
                 if (point_cloud)
-                    return PyPointCloud(point_cloud.get());
+                    return PyPointCloud(point_cloud);
                 return std::nullopt;
             }
 
@@ -324,6 +329,48 @@ namespace lfs::python {
 
     void register_io(nb::module_& m) {
         namespace project = io::project;
+        nb::class_<core::CollisionSettings>(m, "VoxelSettings")
+            .def(nb::init<>())
+            .def_rw("voxel_size", &core::CollisionSettings::voxel_size)
+            .def_rw("opacity", &core::CollisionSettings::opacity)
+            .def_rw("max_gaussian_area", &core::CollisionSettings::max_gaussian_area)
+            .def_rw("auto_resolution", &core::CollisionSettings::auto_resolution)
+            .def_rw("cleanup", &core::CollisionSettings::cleanup);
+        nb::class_<core::CollisionVolume>(m, "VoxelVolume")
+            .def_prop_ro("occupied_count", [](const core::CollisionVolume& v) { return v.occupied_count; })
+            .def_prop_ro("voxel_size", [](const core::CollisionVolume& v) { return v.settings.voxel_size; });
+        m.def(
+            "generate_voxels",
+            [](const LogicalPath& path, core::CollisionSettings settings, nb::object progress) {
+                PyExportProgressCallback report{progress.is_none() ? nb::object{} : progress};
+                nb::gil_scoped_release release;
+                auto source = io::loadCollisionSource(path, {}, io::scale_export_progress(report, 0, .2f));
+                return core::generateCollision(source, settings, {}, io::scale_export_progress(report, .2f, 1), {}, io::checkCollisionExportMixedBlocks);
+            },
+            nb::arg("path"), nb::arg("settings") = core::CollisionSettings{}, nb::arg("progress") = nb::none(),
+            "Generate owned full-detail occupancy within voxel-pair export limits; callback False cancels.");
+        m.def(
+            "save_voxels",
+            [](const core::CollisionVolume& volume, const LogicalPath& path, bool overwrite,
+               const std::vector<float>& matrix, nb::object progress) {
+                glm::mat4 transform(1);
+                if (!matrix.empty()) {
+                    if (matrix.size() != 16)
+                        throw core::collisionError("collision.export_transform", "transform must contain 16 column-major affine matrix values", ErrorCode::InvalidArgument);
+                    std::memcpy(&transform[0][0], matrix.data(), sizeof(transform));
+                }
+                const auto binary = std::filesystem::path(path).replace_extension(".bin");
+                if (!overwrite && (core::native_fs::exists(path) || core::native_fs::exists(binary)))
+                    throw core::collisionError("collision.replace_required", "Voxel pair already exists; approve replacement with overwrite=True", ErrorCode::InvalidArgument, core::path_to_utf8(path));
+                PyExportProgressCallback report{progress.is_none() ? nb::object{} : progress};
+                nb::gil_scoped_release release;
+                io::exportCollision(volume, path, transform, {}, report);
+            },
+            nb::arg("volume"), nb::arg("path"), nb::arg("overwrite") = false,
+            nb::arg("transform") = std::vector<float>{}, nb::arg("progress") = nb::none(),
+            "Save a SuperSplat v1.1 voxel pair, baking a captured data-world transform.");
+        m.def("native_path", [](const std::filesystem::path& path, const bool force_extended) { return core::path_to_utf8(core::native_fs::native_path(path, force_extended)); }, nb::arg("path"), nb::arg("force_extended") = false, "Return a filename for filesystem I/O, including extended Windows paths. "
+                                                                                                                                                                                                                                      "Use force_extended for recursive operations. Keep the original path for UI, JSON and external commands.");
 
         nb::class_<project::Hash128>(m, "Hash128")
             .def(nb::init<>())
@@ -424,7 +471,7 @@ namespace lfs::python {
             .def(
                 "verify_and_refresh",
                 [](project::ReferencesChapter& value, const std::string& uuid,
-                   const std::filesystem::path& path) {
+                   const LogicalPath& path) {
                     const auto parsed = parse_reference_uuid(uuid);
                     std::optional<lfs::Result<project::FingerprintCheck>> result;
                     {
@@ -437,7 +484,7 @@ namespace lfs::python {
             .def(
                 "relink",
                 [](project::ReferencesChapter& value, const std::string& uuid,
-                   const project::ReferenceLocator& locator, const std::filesystem::path& path,
+                   const project::ReferenceLocator& locator, const LogicalPath& path,
                    const bool accept_content_change) {
                     const auto parsed = parse_reference_uuid(uuid);
                     lfs::Status result;
@@ -452,7 +499,7 @@ namespace lfs::python {
 
         m.def(
             "fingerprint_path",
-            [](const std::filesystem::path& path, const bool include_full_hash) {
+            [](const LogicalPath& path, const bool include_full_hash) {
                 std::optional<lfs::Result<project::ReferenceFingerprint>> result;
                 {
                     nb::gil_scoped_release release;
@@ -465,7 +512,7 @@ namespace lfs::python {
 
         m.def(
             "check_fingerprint",
-            [](const std::filesystem::path& path, const project::ReferenceFingerprint& expected) {
+            [](const LogicalPath& path, const project::ReferenceFingerprint& expected) {
                 std::optional<lfs::Result<project::FingerprintCheck>> result;
                 {
                     nb::gil_scoped_release release;
@@ -773,7 +820,7 @@ namespace lfs::python {
             .def_prop_ro("commit_uuid", [](const project::ProjectHeadIdentity& head) { return head.commit_uuid.to_string(); })
             .def_ro("generation", &project::ProjectHeadIdentity::generation);
 
-        m.def("inspect_project_head", [](const std::filesystem::path& path) {
+        m.def("inspect_project_head", [](const LogicalPath& path) {
             std::optional<lfs::Result<project::ProjectHeadIdentity>> result;
             {
                 nb::gil_scoped_release release;
@@ -781,7 +828,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), "Read the project and commit identity from the head slots without opening the project.");
 
-        m.def("classify_project", [](const std::filesystem::path& path) {
+        m.def("classify_project", [](const LogicalPath& path) {
             std::optional<project::OpenClassification> result;
             {
                 nb::gil_scoped_release release;
@@ -791,7 +838,7 @@ namespace lfs::python {
             }
             return *result; }, nb::arg("path"), "Classify a .licht path without throwing for damaged heads.");
 
-        m.def("project_storage_stats", [](const std::filesystem::path& path) {
+        m.def("project_storage_stats", [](const LogicalPath& path) {
             std::optional<lfs::Result<project::ProjectStorageStats>> result;
             {
                 nb::gil_scoped_release release;
@@ -799,22 +846,22 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"));
 
-        m.def("run_project_operation", [](const std::filesystem::path& path, const std::string& project_uuid, const std::string& commit_uuid, nb::callable operation) {
+        m.def("run_project_operation", [](const LogicalPath& path, const std::string& project_uuid, const std::string& commit_uuid, nb::callable operation) {
             const auto expected_project = parse_reference_uuid(project_uuid);
             const auto expected_commit = commit_uuid.empty() ? lfs::core::Uuid{} : parse_reference_uuid(commit_uuid);
             unwrap(project::run_project_operation(path, expected_project, expected_commit, [&operation] { operation(); })); }, nb::arg("path"), nb::arg("project_uuid"), nb::arg("commit_uuid"), nb::arg("operation"));
 
-        m.def("backup_project_file", [](const std::filesystem::path& path) {
+        m.def("backup_project_file", [](const LogicalPath& path) {
             nb::gil_scoped_release release;
             return unwrap(project::backup_project_file(path)); }, nb::arg("path"));
 
-        m.def("restore_project_backup", [](const std::filesystem::path& path, const std::filesystem::path& backup, const std::string& project_uuid, const std::string& commit_uuid) {
+        m.def("restore_project_backup", [](const LogicalPath& path, const LogicalPath& backup, const std::string& project_uuid, const std::string& commit_uuid) {
             const auto project = parse_reference_uuid(project_uuid);
             const auto commit = parse_reference_uuid(commit_uuid);
             nb::gil_scoped_release release;
             unwrap(project::restore_project_backup(path, backup, project, commit)); }, nb::arg("path"), nb::arg("backup"), nb::arg("project_uuid"), nb::arg("commit_uuid"));
 
-        m.def("inspect_project_card", [](const std::filesystem::path& path) {
+        m.def("inspect_project_card", [](const LogicalPath& path) {
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
                 nb::gil_scoped_release release;
@@ -822,11 +869,11 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"));
 
-        m.def("project_content_stamp", [](const std::filesystem::path& path) {
+        m.def("project_content_stamp", [](const LogicalPath& path) {
             nb::gil_scoped_release release;
             return project::project_content_stamp(path); }, nb::arg("path"));
 
-        m.def("inspect_project_details", [](const std::filesystem::path& path, const std::uint64_t checkpoint_byte_budget) {
+        m.def("inspect_project_details", [](const LogicalPath& path, const std::uint64_t checkpoint_byte_budget) {
             std::optional<lfs::Result<project::ProjectInspectorDetails>> result;
             {
                 nb::gil_scoped_release release;
@@ -834,7 +881,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("checkpoint_byte_budget") = 8ull * 1024 * 1024);
 
-        m.def("read_preview", [](const std::filesystem::path& path) {
+        m.def("read_preview", [](const LogicalPath& path) {
             std::optional<lfs::Result<std::vector<std::byte>>> result;
             {
                 nb::gil_scoped_release release;
@@ -843,7 +890,7 @@ namespace lfs::python {
             const auto bytes = unwrap(std::move(*result));
             return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }, nb::arg("path"));
 
-        m.def("restore_save", [](const std::filesystem::path& path, const std::uint64_t generation, const std::filesystem::path& destination) {
+        m.def("restore_save", [](const LogicalPath& path, const std::uint64_t generation, const LogicalPath& destination) {
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
                 nb::gil_scoped_release release;
@@ -851,7 +898,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("generation"), nb::arg("destination"));
 
-        m.def("rebind_checkpoint", [](const std::filesystem::path& path, const std::string& checkpoint_instance_uuid) {
+        m.def("rebind_checkpoint", [](const LogicalPath& path, const std::string& checkpoint_instance_uuid) {
             const auto uuid = parse_reference_uuid(checkpoint_instance_uuid);
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
@@ -860,7 +907,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("checkpoint_instance_uuid"));
 
-        m.def("compact_project_file", [](const std::filesystem::path& path, nb::object progress, nb::object cancel) {
+        m.def("compact_project_file", [](const LogicalPath& path, nb::object progress, nb::object cancel) {
             PyProgressCallback progress_callback{std::move(progress)};
             PyCancelCallback cancel_callback{std::move(cancel)};
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
@@ -868,25 +915,21 @@ namespace lfs::python {
                 nb::gil_scoped_release release;
                 result = project::compact_project_file(
                     path,
-                    progress_callback.present
-                        ? project::ProjectOperationProgress(progress_callback)
-                        : project::ProjectOperationProgress{},
-                    cancel_callback.present
-                        ? project::ProjectOperationCancel(cancel_callback)
-                        : project::ProjectOperationCancel{});
+                    progress_callback.operation(),
+                    cancel_callback.operation());
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("progress") = nb::none(), nb::arg("cancel") = nb::none());
 
-        m.def("clean_project_file", [](const std::filesystem::path& path, const std::filesystem::path& destination, const std::string& expected_commit, nb::object progress, nb::object cancel) {
+        m.def("clean_project_file", [](const LogicalPath& path, const LogicalPath& destination, const std::string& expected_commit, nb::object progress, nb::object cancel) {
             const auto expected = expected_commit.empty() ? lfs::core::Uuid{} : parse_reference_uuid(expected_commit);
             PyProgressCallback progress_callback{std::move(progress)};
             PyCancelCallback cancel_callback{std::move(cancel)};
             nb::gil_scoped_release release;
             return unwrap(project::clean_project_file(path, destination, expected,
-                progress_callback.present ? project::ProjectOperationProgress(progress_callback) : project::ProjectOperationProgress{},
-                cancel_callback.present ? project::ProjectOperationCancel(cancel_callback) : project::ProjectOperationCancel{})); }, nb::arg("path"), nb::arg("destination") = "", nb::arg("expected_commit") = "", nb::arg("progress") = nb::none(), nb::arg("cancel") = nb::none());
+                progress_callback.operation(),
+                cancel_callback.operation())); }, nb::arg("path"), nb::arg("destination") = "", nb::arg("expected_commit") = "", nb::arg("progress") = nb::none(), nb::arg("cancel") = nb::none());
 
-        m.def("plan_reduce_size", [](const std::filesystem::path& path) {
+        m.def("plan_reduce_size", [](const LogicalPath& path) {
             std::optional<lfs::Result<project::ProjectReducePlan>> result;
             {
                 nb::gil_scoped_release release;
@@ -894,7 +937,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"));
 
-        m.def("undo_contents_removal", [](const std::filesystem::path& path, const std::string& id) {
+        m.def("undo_contents_removal", [](const LogicalPath& path, const std::string& id) {
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
                 nb::gil_scoped_release release;
@@ -902,7 +945,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("id"));
 
-        m.def("reduce_size", [](const std::filesystem::path& path, const nb::dict& options, nb::object progress, nb::object cancel) {
+        m.def("reduce_size", [](const LogicalPath& path, const nb::dict& options, nb::object progress, nb::object cancel) {
             const auto read_option = [&](const char* name, const bool fallback) {
                 return options.contains(name) ? nb::cast<bool>(options[name]) : fallback;
             };
@@ -913,7 +956,7 @@ namespace lfs::python {
             selection.thumbnail = read_option("drop_thumbnail", false);
             selection.metrics = read_option("drop_metrics", false);
             if (options.contains("save_generation")) selection.save_generation = nb::cast<std::uint64_t>(options["save_generation"]);
-            if (options.contains("checkpoint_uuid")) selection.checkpoint = parse_reference_uuid(nb::cast<std::string>(options["checkpoint_uuid"]));
+            if (options.contains("checkpoint_uuid")) selection.checkpoints.push_back(parse_reference_uuid(nb::cast<std::string>(options["checkpoint_uuid"])));
             PyProgressCallback progress_callback{std::move(progress)};
             PyCancelCallback cancel_callback{std::move(cancel)};
             std::optional<lfs::Result<project::ProjectReduceResult>> result;
@@ -921,16 +964,12 @@ namespace lfs::python {
                 nb::gil_scoped_release release;
                 result = project::reduce_size(
                     path, drop_unbound_checkpoints, drop_embedded_dataset,
-                    progress_callback.present
-                        ? project::ProjectOperationProgress(progress_callback)
-                        : project::ProjectOperationProgress{},
-                    cancel_callback.present
-                        ? project::ProjectOperationCancel(cancel_callback)
-                        : project::ProjectOperationCancel{}, selection);
+                    progress_callback.operation(),
+                    cancel_callback.operation(), selection);
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("options") = nb::dict(), nb::arg("progress") = nb::none(), nb::arg("cancel") = nb::none());
 
-        m.def("embed_dataset_file", [](const std::filesystem::path& path, nb::object progress, nb::object cancel) {
+        m.def("embed_dataset_file", [](const LogicalPath& path, nb::object progress, nb::object cancel) {
             PyProgressCallback progress_callback{std::move(progress)};
             PyCancelCallback cancel_callback{std::move(cancel)};
             std::optional<lfs::Result<project::DatasetEmbedResult>> result;
@@ -938,16 +977,12 @@ namespace lfs::python {
                 nb::gil_scoped_release release;
                 result = project::embed_dataset_file(
                     path,
-                    progress_callback.present
-                        ? project::ProjectOperationProgress(progress_callback)
-                        : project::ProjectOperationProgress{},
-                    cancel_callback.present
-                        ? project::ProjectOperationCancel(cancel_callback)
-                        : project::ProjectOperationCancel{});
+                    progress_callback.operation(),
+                    cancel_callback.operation());
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("progress") = nb::none(), nb::arg("cancel") = nb::none());
 
-        m.def("set_dataset_reference", [](const std::filesystem::path& path, const std::filesystem::path& dataset_dir, const bool accept_content_change) {
+        m.def("set_dataset_reference", [](const LogicalPath& path, const LogicalPath& dataset_dir, const bool accept_content_change) {
             std::optional<lfs::Result<project::DatasetReferenceResult>> result;
             {
                 nb::gil_scoped_release release;
@@ -955,7 +990,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("dataset_dir"), nb::arg("accept_content_change") = false);
 
-        m.def("export_project_as", [](const std::filesystem::path& path, const std::string& format, const std::filesystem::path& destination, nb::object progress, nb::object cancel) {
+        m.def("export_project_as", [](const LogicalPath& path, const std::string& format, const LogicalPath& destination, nb::object progress, nb::object cancel) {
             project::ProjectExportFormat export_format;
             if (format == "ply" || format == "PLY") export_format = project::ProjectExportFormat::Ply;
             else if (format == "sog" || format == "SOG") export_format = project::ProjectExportFormat::Sog;
@@ -969,16 +1004,12 @@ namespace lfs::python {
                 nb::gil_scoped_release release;
                 result = project::export_project_as(
                     path, export_format, destination,
-                    progress_callback.present
-                        ? project::ProjectOperationProgress(progress_callback)
-                        : project::ProjectOperationProgress{},
-                    cancel_callback.present
-                        ? project::ProjectOperationCancel(cancel_callback)
-                        : project::ProjectOperationCancel{});
+                    progress_callback.operation(),
+                    cancel_callback.operation());
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("format"), nb::arg("destination"), nb::arg("progress") = nb::none(), nb::arg("cancel") = nb::none());
 
-        m.def("repair_project", [](const std::filesystem::path& path, const std::filesystem::path& destination, const std::string& expected_project) {
+        m.def("repair_project", [](const LogicalPath& path, const LogicalPath& destination, const std::string& expected_project) {
             const auto expected = expected_project.empty() ? lfs::core::Uuid{} : parse_reference_uuid(expected_project);
             std::optional<lfs::Result<project::ProjectRepairResult>> result;
             {
@@ -987,7 +1018,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("destination"), nb::arg("expected_project") = "");
 
-        m.def("verify_project_file", [](const std::filesystem::path& path, nb::object progress, nb::object cancel) {
+        m.def("verify_project_file", [](const LogicalPath& path, nb::object progress, nb::object cancel) {
             PyProgressCallback progress_callback{std::move(progress)};
             PyCancelCallback cancel_callback{std::move(cancel)};
             std::optional<lfs::Result<project::ProjectVerificationResult>> result;
@@ -995,16 +1026,12 @@ namespace lfs::python {
                 nb::gil_scoped_release release;
                 result = project::verify_project_file(
                     path,
-                    progress_callback.present
-                        ? project::ProjectOperationProgress(progress_callback)
-                        : project::ProjectOperationProgress{},
-                    cancel_callback.present
-                        ? project::ProjectOperationCancel(cancel_callback)
-                        : project::ProjectOperationCancel{});
+                    progress_callback.operation(),
+                    cancel_callback.operation());
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("progress") = nb::none(), nb::arg("cancel") = nb::none());
 
-        m.def("set_project_preview", [](const std::filesystem::path& path, const nb::bytes& png) {
+        m.def("set_project_preview", [](const LogicalPath& path, const nb::bytes& png) {
             constexpr std::array<unsigned char, 8> png_signature{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
             if (png.size() != 0) {
                 if (png.size() < png_signature.size() ||
@@ -1028,7 +1055,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("png_bytes"));
 
-        m.def("encode_preview_from_image_file", [](const std::filesystem::path& image_path) {
+        m.def("encode_preview_from_image_file", [](const LogicalPath& image_path) {
             std::optional<lfs::Result<std::vector<std::byte>>> result;
             {
                 nb::gil_scoped_release release;
@@ -1037,7 +1064,7 @@ namespace lfs::python {
             const auto bytes = unwrap(std::move(*result));
             return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }, nb::arg("image_path"));
 
-        m.def("encode_preview_from_first_dataset_image", [](const std::filesystem::path& path) {
+        m.def("encode_preview_from_first_dataset_image", [](const LogicalPath& path) {
             std::optional<lfs::Result<std::vector<std::byte>>> result;
             {
                 nb::gil_scoped_release release;
@@ -1046,7 +1073,7 @@ namespace lfs::python {
             const auto bytes = unwrap(std::move(*result));
             return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }, nb::arg("path"));
 
-        m.def("encode_preview_from_first_embedded_image", [](const std::filesystem::path& path) {
+        m.def("encode_preview_from_first_embedded_image", [](const LogicalPath& path) {
             std::optional<lfs::Result<std::vector<std::byte>>> result;
             {
                 nb::gil_scoped_release release;
@@ -1055,7 +1082,7 @@ namespace lfs::python {
             const auto bytes = unwrap(std::move(*result));
             return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }, nb::arg("path"));
 
-        m.def("inspect_project_thumbnail_sources", [](const std::filesystem::path& path) {
+        m.def("inspect_project_thumbnail_sources", [](const LogicalPath& path) {
             std::optional<lfs::Result<project::ProjectThumbnailSourceAvailability>> result;
             {
                 nb::gil_scoped_release release;
@@ -1063,7 +1090,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"));
 
-        m.def("preview_from_first_dataset_image", [](const std::filesystem::path& path) {
+        m.def("preview_from_first_dataset_image", [](const LogicalPath& path) {
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
                 nb::gil_scoped_release release;
@@ -1071,7 +1098,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"));
 
-        m.def("preview_from_first_embedded_image", [](const std::filesystem::path& path) {
+        m.def("preview_from_first_embedded_image", [](const LogicalPath& path) {
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
                 nb::gil_scoped_release release;
@@ -1079,7 +1106,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"));
 
-        m.def("preview_from_image_file", [](const std::filesystem::path& project_path, const std::filesystem::path& image_path) {
+        m.def("preview_from_image_file", [](const LogicalPath& project_path, const LogicalPath& image_path) {
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
                 nb::gil_scoped_release release;
@@ -1087,7 +1114,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("project_path"), nb::arg("image_path"));
 
-        m.def("set_project_license", [](const std::filesystem::path& path, const std::string& identifier, const std::string& notice) {
+        m.def("set_project_license", [](const LogicalPath& path, const std::string& identifier, const std::string& notice) {
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
                 nb::gil_scoped_release release;
@@ -1095,7 +1122,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"), nb::arg("identifier"), nb::arg("notice") = "");
 
-        m.def("clear_project_license", [](const std::filesystem::path& path) {
+        m.def("clear_project_license", [](const LogicalPath& path) {
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
                 nb::gil_scoped_release release;
@@ -1103,7 +1130,7 @@ namespace lfs::python {
             }
             return unwrap(std::move(*result)); }, nb::arg("path"));
 
-        m.def("set_project_title", [](const std::filesystem::path& path, const std::string& title) {
+        m.def("set_project_title", [](const LogicalPath& path, const std::string& title) {
             std::optional<lfs::Result<project::ProjectInspectorCard>> result;
             {
                 nb::gil_scoped_release release;
@@ -1113,7 +1140,7 @@ namespace lfs::python {
 
         m.def(
             "inspect_project",
-            [](const std::filesystem::path& path, const bool resolve_preview_fallback) {
+            [](const LogicalPath& path, const bool resolve_preview_fallback) {
                 project::ReaderOptions options;
                 options.allow_unsupported_inspection = true;
                 std::optional<lfs::Result<project::ProjectReader>> opened;
@@ -1225,7 +1252,7 @@ namespace lfs::python {
 
         m.def(
             "load",
-            [](const std::filesystem::path& path, std::optional<std::string> format,
+            [](const LogicalPath& path, std::optional<std::string> format,
                std::optional<int> resize_factor, std::optional<int> max_width,
                std::optional<std::string> images_folder, nb::object progress,
                std::optional<int> min_track_length) -> PyLoadResult {
@@ -1282,7 +1309,7 @@ namespace lfs::python {
 
         m.def(
             "load_point_cloud",
-            [](const std::filesystem::path& path) -> nb::tuple {
+            [](const LogicalPath& path) -> nb::tuple {
                 std::expected<lfs::core::PointCloud, std::string> result;
                 {
                     nb::gil_scoped_release release;
@@ -1303,7 +1330,7 @@ namespace lfs::python {
 
         m.def(
             "save_ply",
-            [](const PySplatData& data, const std::filesystem::path& path, bool binary,
+            [](const PySplatData& data, const LogicalPath& path, bool binary,
                nb::object progress, nb::object extra_attributes, bool include_provenance) {
                 io::PlySaveOptions options;
                 options.output_path = path;
@@ -1334,9 +1361,10 @@ namespace lfs::python {
 
         m.def(
             "save_point_cloud_ply",
-            [](const PyPointCloud& pc, const std::filesystem::path& path, nb::object extra_attributes,
+            [](const PyPointCloud& pc, const LogicalPath& path, nb::object extra_attributes,
                bool include_provenance) {
-                if (!pc.data())
+                const auto data = pc.retain_data();
+                if (!data)
                     throw_invalid_io_argument("Point cloud data must not be null");
                 io::PlySaveOptions options;
                 options.output_path = path;
@@ -1346,7 +1374,7 @@ namespace lfs::python {
                                                         : core::make_minimal_provenance_stamp();
                 auto result = [&] {
                     nb::gil_scoped_release release;
-                    return io::save_ply(*pc.data(), options);
+                    return io::save_ply(*data, options);
                 }();
                 if (!result)
                     throw_io_error(result.error(), "Failed to save point cloud PLY");
@@ -1358,7 +1386,7 @@ namespace lfs::python {
 
         m.def(
             "save_sog",
-            [](const PySplatData& data, const std::filesystem::path& path, int kmeans_iterations, bool use_gpu,
+            [](const PySplatData& data, const LogicalPath& path, int kmeans_iterations, bool use_gpu,
                nb::object progress, bool include_provenance) {
                 io::SogSaveOptions options;
                 options.output_path = path;
@@ -1385,11 +1413,12 @@ namespace lfs::python {
             nb::arg("progress") = nb::none(),
             nb::arg("include_provenance") = true,
             "Save splat data as SOG compressed file. "
+            "kmeans_iterations sets the 1D codebook quantization passes; the SH palette uses 10 e-means epochs. "
             "include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.");
 
         m.def(
             "save_ssog",
-            [](const PySplatData& data, const std::filesystem::path& path, int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent,
+            [](const PySplatData& data, const LogicalPath& path, int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent,
                int chunk_min_k, int kmeans_iterations, bool use_gpu,
                nb::object progress, bool include_provenance) {
                 io::SsogSaveOptions options;
@@ -1423,11 +1452,12 @@ namespace lfs::python {
             nb::arg("progress") = nb::none(),
             nb::arg("include_provenance") = true,
             "Save splat data as a PlayCanvas multi-LOD SSOG (.ssog, lod-meta.json). "
+            "kmeans_iterations sets the 1D codebook quantization passes; the SH palette uses 10 e-means epochs. "
             "include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.");
 
         m.def(
             "save_spz",
-            [](const PySplatData& data, const std::filesystem::path& path, int version, bool include_provenance) {
+            [](const PySplatData& data, const LogicalPath& path, int version, bool include_provenance) {
                 io::SpzSaveOptions options;
                 options.output_path = path;
                 options.version = version;
@@ -1449,7 +1479,7 @@ namespace lfs::python {
 
         m.def(
             "save_usd",
-            [](const PySplatData& data, const std::filesystem::path& path, bool include_provenance) {
+            [](const PySplatData& data, const LogicalPath& path, bool include_provenance) {
                 io::UsdSaveOptions options;
                 options.output_path = path;
                 options.provenance = include_provenance ? core::make_provenance_stamp()
@@ -1469,7 +1499,7 @@ namespace lfs::python {
 
         m.def(
             "save_nurec_usdz",
-            [](const PySplatData& data, const std::filesystem::path& path, bool include_provenance) {
+            [](const PySplatData& data, const LogicalPath& path, bool include_provenance) {
                 io::NurecUsdzSaveOptions options;
                 options.output_path = path;
                 options.provenance = include_provenance ? core::make_provenance_stamp()
@@ -1489,13 +1519,36 @@ namespace lfs::python {
 
         m.def(
             "export_html",
-            [](const PySplatData& data, const std::filesystem::path& path, int kmeans_iterations, nb::object progress,
-               bool include_provenance) {
+            [](const PySplatData& data, const LogicalPath& path, int kmeans_iterations, nb::object progress,
+               bool include_provenance, nb::object background_color) {
                 io::HtmlExportOptions options;
                 options.output_path = path;
                 options.kmeans_iterations = kmeans_iterations;
                 options.provenance = include_provenance ? core::make_provenance_stamp()
                                                         : core::make_minimal_provenance_stamp();
+                if (background_color && !background_color.is_none()) {
+                    if (!nb::isinstance<nb::sequence>(background_color) ||
+                        nb::isinstance<nb::str>(background_color) ||
+                        nb::isinstance<nb::bytes>(background_color)) {
+                        throw nb::type_error("background_color must be a sequence of 3 floats");
+                    }
+                    auto seq = nb::cast<nb::sequence>(background_color);
+                    if (nb::len(seq) != 3) {
+                        throw nb::value_error("background_color must contain exactly 3 elements");
+                    }
+                    float r = 0.0f, g = 0.0f, b = 0.0f;
+                    try {
+                        r = nb::cast<float>(seq[0]);
+                        g = nb::cast<float>(seq[1]);
+                        b = nb::cast<float>(seq[2]);
+                    } catch (...) {
+                        throw nb::type_error("background_color elements must be numbers");
+                    }
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                        throw nb::value_error("background_color elements must be finite numbers");
+                    }
+                    options.background_color = glm::vec3(r, g, b);
+                }
 
                 if (progress && !progress.is_none()) {
                     PyExportProgressCallback py_progress{nb::cast<nb::object>(progress)};
@@ -1512,8 +1565,9 @@ namespace lfs::python {
                     throw_io_error(result.error(), "Failed to export HTML");
             },
             nb::arg("data"), nb::arg("path"), nb::arg("kmeans_iterations") = 10, nb::arg("progress") = nb::none(),
-            nb::arg("include_provenance") = true,
+            nb::arg("include_provenance") = true, nb::arg("background_color") = nb::none(),
             "Export splat data as self-contained HTML viewer. "
+            "kmeans_iterations sets the 1D codebook quantization passes; the SH palette uses 10 e-means epochs. "
             "include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.");
 
         m.def("is_ssog_path", &io::is_ssog_path, nb::arg("path"),
@@ -1523,7 +1577,7 @@ namespace lfs::python {
 
         m.def(
             "is_dataset_path",
-            [](const std::filesystem::path& path) {
+            [](const LogicalPath& path) {
                 nb::gil_scoped_release release;
                 return io::Loader::isDatasetPath(path);
             },
@@ -1532,9 +1586,15 @@ namespace lfs::python {
 
         m.def(
             "is_gaussian_splat_ply",
-            [](const std::filesystem::path& path) { return io::is_gaussian_splat_ply(path); },
+            [](const LogicalPath& path) { return io::is_gaussian_splat_ply(path); },
             nb::arg("path"),
             "Check if PLY file is a 3D Gaussian splat (has opacity, scale_0, rot_0 properties)");
+
+        m.def(
+            "is_mesh_file",
+            [](const LogicalPath& path) { return io::is_mesh_file(path); },
+            nb::arg("path"),
+            "Check if the loader reads a file as a triangle mesh");
 
         m.def(
             "get_supported_formats", []() {
@@ -1552,17 +1612,23 @@ namespace lfs::python {
 
         m.def(
             "save_image",
-            [](const std::filesystem::path& path, const PyTensor& image, bool include_provenance) {
+            [](const LogicalPath& path, const PyTensor& image, bool include_provenance) {
                 auto t = image.tensor().contiguous().cpu();
-                const auto comment = core::provenance_to_json(
-                    include_provenance ? core::make_provenance_stamp()
-                                       : core::make_minimal_provenance_stamp());
+                auto extension = core::path_to_utf8(path.extension());
+                std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return std::tolower(c); });
+                // Generic JXL/AVIF output is pixel-only. Do not synthesize a comment
+                // that its shared writer correctly rejects as unsupported.
+                std::optional<std::string> comment;
+                if (extension != ".jxl" && extension != ".avif")
+                    comment = core::provenance_to_json(
+                        include_provenance ? core::make_provenance_stamp()
+                                           : core::make_minimal_provenance_stamp());
                 core::save_image(path, std::move(t), comment);
             },
             nb::arg("path"), nb::arg("image"),
             nb::arg("include_provenance") = true,
-            "Save display image tensor to PNG, JPG or TIFF. Accepts [H,W,C] or [C,H,W] float [0,1]. "
-            "include_provenance (default true) writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.");
+            "Save display image tensor to PNG, JPG, TIFF, JPEG XL or AVIF. Accepts [H,W,C] or [C,H,W] float [0,1]. "
+            "include_provenance (default true) writes a full Comment stamp on supported formats; false writes a minimal stamp. JPEG XL and AVIF store pixels without a provenance stamp.");
         m.def(
             "save_exr_image",
             [](const std::filesystem::path& path, const PyTensor& image, media::FrameColor color,

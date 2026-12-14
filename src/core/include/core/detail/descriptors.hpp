@@ -15,10 +15,13 @@
 #include <optional>
 #include <type_traits>
 
+#include "core/device/point_tree_types.hpp"
+
 namespace lfs::core {
     class Tensor;
     enum class ReduceOp : uint8_t;
     struct StorageMeta;
+    enum class StorageAccountingKind : uint8_t;
 
     namespace ops {
         struct add_op;
@@ -145,6 +148,7 @@ namespace lfs::core {
         enum class AllocationClass : uint8_t {
             Pooled,
             Direct,
+            Exact,
         };
 
         struct ExecContext {
@@ -156,6 +160,37 @@ namespace lfs::core {
 
         inline constexpr uint32_t STORAGE_REF_DIRECT_ALLOCATION = 1U << 0;
         inline constexpr uint32_t STORAGE_REF_HOST_MEMORY = 1U << 1;
+        // Cold allocation ownership policy is carried by existing flags; the
+        // hot operation descriptor keeps its layout and size.
+        inline constexpr uint32_t STORAGE_REF_ACCOUNTED = 1U << 2;
+        inline constexpr uint32_t STORAGE_REF_RELEASE_AFTER_TEARDOWN = 1U << 3;
+        enum class AllocationLabel : uint32_t { None,
+                                                CudaDirect,
+                                                HipDirect };
+        constexpr uint32_t allocation_flags(StorageAccountingKind kind, bool direct,
+                                            bool accounted, bool release_after_teardown,
+                                            AllocationLabel label = AllocationLabel::None) {
+            return (direct ? STORAGE_REF_DIRECT_ALLOCATION : 0) |
+                   (accounted ? STORAGE_REF_ACCOUNTED : 0) |
+                   (release_after_teardown ? STORAGE_REF_RELEASE_AFTER_TEARDOWN : 0) |
+                   (static_cast<uint32_t>(kind) << 8) | (static_cast<uint32_t>(label) << 16);
+        }
+        constexpr StorageAccountingKind allocation_accounting(StorageRef storage) {
+            return static_cast<StorageAccountingKind>((storage.flags >> 8) & 0xff);
+        }
+        constexpr bool allocation_accounted(StorageRef storage) {
+            return (storage.flags & STORAGE_REF_ACCOUNTED) != 0;
+        }
+        constexpr bool allocation_release_after_teardown(StorageRef storage) {
+            return (storage.flags & STORAGE_REF_RELEASE_AFTER_TEARDOWN) != 0;
+        }
+        constexpr const char* allocation_label(StorageRef storage) {
+            switch (static_cast<AllocationLabel>(storage.flags >> 16)) {
+            case AllocationLabel::CudaDirect: return "cuda.direct";
+            case AllocationLabel::HipDirect: return "hip.direct";
+            default: return "";
+            }
+        }
 
         struct StridedLayout {
             size_t rank = 0;
@@ -206,19 +241,6 @@ namespace lfs::core {
         // A radius query over a point tree: the reference points in Morton order, boxes over runs of
         // kPointTreeFanout of them (level 0) and over runs of kPointTreeFanout boxes of the level below,
         // stored level after level. visit lists the sorted references' indices, then every other point.
-        inline constexpr uint32_t kPointTreeFanoutBits = 5;
-        inline constexpr uint32_t kPointTreeFanout = 1u << kPointTreeFanoutBits;
-        inline constexpr uint32_t kPointTreeMaxLevels = 8;
-        struct PointTreeProgram {
-            uint32_t points = 0;
-            uint32_t references = 0;
-            uint32_t levels = 0;
-            uint32_t level_offset[kPointTreeMaxLevels] = {};
-            uint32_t level_count[kPointTreeMaxLevels] = {};
-            // Used when no per-point radii are given.
-            float radius = 0;
-            int32_t max_count = 0;
-        };
 
         // Splat simplification merges groups of rows (means, activated scales, unit rotations, opacities as
         // alpha, appearance of app_dim floats) into one row each.
@@ -289,11 +311,12 @@ namespace lfs::core {
         };
 
         // Point-cloud rasterization: each visible point splats a depth-tested
-        // disk. `parameters` is Float32 [kPointRasterParameters] holding the
+        // disk. `parameters` starts with kPointRasterParameters floats holding the
         // column-major view and view-projection matrices, the crop transform,
         // the crop box min and max (or the ellipsoid radii in min) and the
-        // background color; `scratch` is Int32 [2 * width * height]. Flags
-        // are PointRasterFlag bits.
+        // background color, followed by 258 RGBA rows with an overlay.
+        // `overlay` is UInt8 [N,2] (selection group, preview flag);
+        // `scratch` is Int32 [2 * width * height]. Flags are PointRasterFlag bits.
         enum PointRasterFlag : uint32_t {
             kPointRasterCropBox = 1u,
             kPointRasterCropEllipsoid = 2u,
@@ -302,14 +325,16 @@ namespace lfs::core {
             kPointRasterEquirectangular = 16u,
             kPointRasterOrthographic = 32u,
             kPointRasterTransparent = 64u,
+            kPointRasterPreviewAdditive = 128u,
         };
         inline constexpr size_t kPointRasterParameters = 57;
 
         struct PointRasterProgram {
             StorageRef positions, colors, parameters, scratch, image, depth;
             std::optional<StorageRef> transforms, indices, visibility, deleted;
+            std::optional<StorageRef> overlay;
             size_t count = 0;
-            uint32_t width = 0, height = 0, channels = 3, transform_count = 0, visibility_count = 0, flags = 0;
+            uint32_t width = 0, height = 0, transform_count = 0, visibility_count = 0, flags = 0;
             float ortho_scale = 1.0f, focal_y = 1.0f, voxel_size = 0.0f, far_plane = 0.0f;
         };
 
@@ -361,6 +386,12 @@ namespace lfs::core {
             StorageRef src;
             StorageRef dst;
             size_t bytes = 0;
+            // What a copy promises when the call returns. Either way it is ordered on its queue: GPU work queued
+            // after it, and host reads of a device destination through its backend, see the bytes.
+            // - Asynchronous: nothing more. A host source has to stay valid until the copy has run.
+            // - Synchronous: the caller also has its source back, so a host source may be freed or reused, and a
+            //   host destination holds the bytes. A device destination need not hold them yet: a backend may stage
+            //   an upload into storage the GPU still uses instead of waiting for that use, as Metal and Vulkan do.
             bool synchronous = false;
             ExecContext context{};
             const char* operation = "tensor.copy";

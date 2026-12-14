@@ -22,7 +22,8 @@ except ImportError:
 class WindowsBuildPreflightTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary_directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary_directory.name)
+        # The tool resolves paths; resolve the root too (macOS /var is /private/var).
+        self.root = Path(self.temporary_directory.name).resolve()
         (self.root / ".git").mkdir()
         (self.root / "src" / "visualizer" / "gui").mkdir(parents=True)
         (self.root / "tests").mkdir()
@@ -131,6 +132,61 @@ class WindowsBuildPreflightTests(unittest.TestCase):
         )
         self.assertEqual([], preflight.check_visualizer_test_exports(self.root))
 
+    def test_calls_in_header_bodies_are_not_declarations(self) -> None:
+        self.write(
+            "src/visualizer/gui/widget.hpp",
+            "namespace lfs::vis::gui {\n"
+            "inline int wrapper(int size) {\n"
+            "    if (!makeWidget(size))\n"
+            "        return makeWidget(0);\n"
+            "    const bool made = makeWidget(1) && makeWidget(2);\n"
+            "    return made ? 1 : 0;\n"
+            "}\n"
+            "}\n",
+        )
+        self.write(
+            "tests/test_widget.cpp",
+            '#include "gui/widget.hpp"\n'
+            "void test() { (void)lfs::vis::gui::makeWidget(3); }\n",
+        )
+        self.assertEqual([], preflight.check_visualizer_test_exports(self.root))
+
+    def test_pointer_and_template_return_types_stay_declarations(self) -> None:
+        self.write(
+            "src/visualizer/gui/widget.hpp",
+            "namespace lfs::vis::gui {\n"
+            "Widget* makeWidget(int size);\n"
+            "std::optional<int> widgetSize(int id);\n"
+            "}\n",
+        )
+        self.write(
+            "tests/test_widget.cpp",
+            '#include "gui/widget.hpp"\n'
+            "void test() { (void)lfs::vis::gui::makeWidget(3); (void)lfs::vis::gui::widgetSize(1); }\n",
+        )
+        findings = preflight.check_visualizer_test_exports(self.root)
+        self.assertEqual(["makeWidget", "widgetSize"], sorted(item.message.split()[2] for item in findings))
+
+    def test_calls_inside_inline_bodies_are_not_declarations(self) -> None:
+        self.write(
+            "src/visualizer/gui/widget.hpp",
+            "namespace lfs::vis::gui {\n"
+            "inline int wrapper(int size) {\n"
+            "    int area = 0;\n"
+            "    if (!makeWidget(size))\n"
+            "        return 0;\n"
+            "    const bool again = makeWidget(size + 1);\n"
+            "    return again ? area : 1;\n"
+            "}\n"
+            "}\n",
+        )
+        self.write(
+            "tests/test_widget.cpp",
+            '#include "gui/widget.hpp"\n'
+            "void test() { (void)lfs::vis::gui::makeWidget(3); }\n",
+        )
+        self.assertEqual([], preflight.check_visualizer_test_exports(self.root))
+
     def test_inline_definition_is_available_without_dll_export(self) -> None:
         self.write(
             "src/visualizer/gui/widget.hpp",
@@ -145,6 +201,60 @@ class WindowsBuildPreflightTests(unittest.TestCase):
             "void test() { (void)makeWidget(3); }\n",
         )
         self.assertEqual([], preflight.check_visualizer_test_exports(self.root))
+
+    def test_header_wrapper_calls_are_not_dll_declarations(self) -> None:
+        for statement in (
+            "if (!makeWidget(3)) return false;",
+            "auto result = makeWidget(3);",
+            "makeWidget(3);",
+            "return makeWidget(3);",
+            "auto deferred = [] { return makeWidget(3); };",
+        ):
+            with self.subTest(statement=statement):
+                self.write(
+                    "src/visualizer/gui/widget.hpp",
+                    "namespace lfs::vis::gui {\n"
+                    "inline bool wrapper() { " + statement + " }\n}\n",
+                )
+                self.write(
+                    "tests/test_widget.cpp",
+                    '#include "gui/widget.hpp"\n'
+                    "using lfs::vis::gui::makeWidget;\n",
+                )
+                self.assertEqual([], preflight.check_visualizer_test_exports(self.root))
+
+    def test_wrapper_does_not_hide_unexported_declaration(self) -> None:
+        self.write(
+            "src/visualizer/gui/widget.hpp",
+            "namespace lfs::vis::gui {\n"
+            "bool makeWidget(int size);\n"
+            "inline bool wrapper() { if (!makeWidget(3)) return false; return true; }\n"
+            "}\n",
+        )
+        self.write(
+            "tests/test_widget.cpp",
+            '#include "gui/widget.hpp"\nusing lfs::vis::gui::makeWidget;\n',
+        )
+        findings = preflight.check_visualizer_test_exports(self.root)
+        self.assertEqual(1, len(findings))
+        self.assertEqual(2, findings[0].line)
+
+    def test_nested_namespace_and_linkage_still_require_exports(self) -> None:
+        for opening, closing in (
+            ("namespace lfs { namespace vis {", "}}"),
+            ("namespace lfs::vis { namespace {", "}}"),
+            ('namespace lfs::vis { extern "C" {', "}}"),
+        ):
+            with self.subTest(opening=opening):
+                self.write(
+                    "src/visualizer/gui/widget.hpp",
+                    opening + "\nbool makeWidget(int size);\n" + closing,
+                )
+                self.write(
+                    "tests/test_widget.cpp",
+                    '#include "gui/widget.hpp"\nusing lfs::vis::makeWidget;\n',
+                )
+                self.assertEqual(1, len(preflight.check_visualizer_test_exports(self.root)))
 
     def test_compile_database_validation(self) -> None:
         database = self.write(
@@ -266,6 +376,21 @@ class WindowsBuildPreflightTests(unittest.TestCase):
         ]
         selected = preflight.select_compile_commands(
             self.root, commands, {deleted.resolve()}, False
+        )
+        self.assertEqual([source.resolve()], [item.file for item in selected])
+
+    def test_enclosing_repository_does_not_hide_fixture_sources(self) -> None:
+        enclosing = self.root / "enclosing"
+        root = enclosing / "fixture"
+        (root / ".git").mkdir(parents=True)
+        subprocess.run(["git", "init", "--quiet", str(enclosing)], check=True, capture_output=True)
+        (enclosing / ".gitignore").write_text("fixture/\n", encoding="utf-8")
+        source = root / "src" / "visualizer" / "widget.cpp"
+        source.parent.mkdir(parents=True)
+        source.write_text('#include "deleted.hpp"\n', encoding="utf-8")
+        commands = [preflight.CompileCommand(source.resolve(), root, "cl.exe /c widget.cpp")]
+        selected = preflight.select_compile_commands(
+            root, commands, {(source.parent / "deleted.hpp").resolve()}, False
         )
         self.assertEqual([source.resolve()], [item.file for item in selected])
 

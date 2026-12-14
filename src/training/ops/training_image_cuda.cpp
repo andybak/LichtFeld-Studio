@@ -25,13 +25,31 @@ namespace lfs::training {
                 latest.numel(), core::getCurrentCUDAStream());
         }
 
-        void roi(const Tensor& view, const Tensor& camera_position, Tensor& weights, const RoiParams& p) {
+        void roi(const Tensor& view, const Tensor& camera_position, const Tensor& camera_rays,
+                 const Tensor& surface_depth, const Tensor& surface_alpha, Tensor& weights, const RoiParams& p) {
+            const auto optional = [](const Tensor& t) { return t.is_valid() && t.numel() > 0 ? t.ptr<float>() : nullptr; };
+            const bool surface = optional(surface_depth) && optional(surface_alpha);
+            if (!p.polygon.empty()) {
+                kernels::launch_roi_weight_map(
+                    view.ptr<float>(), camera_position.ptr<float>(),
+                    p.intrinsics.fx, p.intrinsics.fy, p.intrinsics.cx, p.intrinsics.cy,
+                    p.image.w, p.image.h, glm::make_mat4(p.world_to_cropbox.data()),
+                    kernels::RoiPolygon{.vertices = reinterpret_cast<const glm::vec2*>(p.polygon.data()),
+                                        .count = static_cast<int>(p.polygon.size() / 2),
+                                        .half_depth = p.maximum[2]},
+                    p.inverse, p.outside_weight, optional(camera_rays),
+                    surface ? surface_depth.ptr<float>() : nullptr, surface ? surface_alpha.ptr<float>() : nullptr,
+                    weights.ptr<float>(), core::getCurrentCUDAStream());
+                return;
+            }
             kernels::launch_roi_weight_map(
                 view.ptr<float>(), camera_position.ptr<float>(),
                 p.intrinsics.fx, p.intrinsics.fy, p.intrinsics.cx, p.intrinsics.cy,
                 p.image.w, p.image.h, glm::make_mat4(p.world_to_cropbox.data()),
                 glm::make_vec3(p.minimum.data()), glm::make_vec3(p.maximum.data()),
-                p.inverse, p.outside_weight, weights.ptr<float>(), core::getCurrentCUDAStream());
+                p.inverse, p.outside_weight, optional(camera_rays),
+                surface ? surface_depth.ptr<float>() : nullptr, surface ? surface_alpha.ptr<float>() : nullptr,
+                weights.ptr<float>(), core::getCurrentCUDAStream());
         }
 
         void resize_background(const Tensor& source, Tensor& destination) {
@@ -46,14 +64,21 @@ namespace lfs::training {
                                               destination.shape()[2], seed, core::getCurrentCUDAStream());
         }
 
-        void canny(const Tensor& image, Tensor& edges) {
+        void canny(const Tensor& image, const Tensor& photometric_weight, Tensor& edges) {
             const int height = image.shape()[1];
             const int width = image.shape()[2];
             const auto stream = core::getCurrentCUDAStream();
+            const float* mask = photometric_weight.is_valid() ? photometric_weight.ptr<float>() : nullptr;
             if (image.dtype() == core::DataType::UInt8) {
-                kernels::launch_fused_canny_edge_filter_chw(image.ptr<uint8_t>(), edges.ptr<float>(), height, width, stream);
+                if (mask)
+                    kernels::launch_fused_canny_edge_filter_chw(image.ptr<uint8_t>(), mask, edges.ptr<float>(), height, width, stream);
+                else
+                    kernels::launch_fused_canny_edge_filter_chw(image.ptr<uint8_t>(), edges.ptr<float>(), height, width, stream);
             } else {
-                kernels::launch_fused_canny_edge_filter_chw(image.ptr<float>(), edges.ptr<float>(), height, width, stream);
+                if (mask)
+                    kernels::launch_fused_canny_edge_filter_chw(image.ptr<float>(), mask, edges.ptr<float>(), height, width, stream);
+                else
+                    kernels::launch_fused_canny_edge_filter_chw(image.ptr<float>(), edges.ptr<float>(), height, width, stream);
             }
         }
 
@@ -73,6 +98,7 @@ namespace lfs::training {
             .quantize_to_grid = kernels::quantize_to_grid,
             .flip_error_map = cuda_flip_error_map,
             .flip_error_image = cuda_flip_error_image,
+            .roi_polygon = true,
         };
     } // namespace
 

@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/gallery_scene_publication.hpp"
+#include "core/native_fs.hpp"
 
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_completion.hpp"
 #include "core/uuid.hpp"
@@ -76,7 +78,7 @@ namespace lfs::vis::gui {
         // Each gallery SSOG level halves the splats until the coarsest fits half of a phone's 1M performance budget.
         constexpr std::uint64_t kGalleryCoarsestRows = 500'000;
         constexpr int kGalleryMaxLodLevels = 8;
-        constexpr int kGalleryChunkCountK = 256;
+        constexpr int kGalleryChunkCountK = 64;
 
         [[nodiscard]] int galleryLodLevels(const std::uint64_t rows) noexcept {
             int levels = 1;
@@ -275,18 +277,14 @@ namespace lfs::vis::gui {
             node.name = record.name;
             node.snapshot.world_transform = world;
             node.metadata_known = false;
-            const auto element = document->scene_graph().dom().array_find("nodes", record.uuid.to_string());
-            if (element) {
-                const auto metadata = element->get_json("publication");
-                if (dsrc && metadata && metadata->is_object() && metadata->contains("count") && metadata->contains("sh_degree") &&
-                    metadata->at("count").is_number_integer() && metadata->at("sh_degree").is_number_integer()) {
-                    const auto count = metadata->at("count").get<int64_t>();
-                    const auto degree = metadata->at("sh_degree").get<int64_t>();
-                    if (count > 0 && degree >= 0 && degree <= 3) {
-                        node.snapshot.row_count = static_cast<size_t>(count);
-                        node.snapshot.active_sh_degree = static_cast<int>(degree);
-                        node.metadata_known = !record.payload_diverged;
-                    }
+            if (dsrc && !record.payload_diverged) {
+                const auto metadata = document->scene_graph().published_splat_metadata(record.uuid);
+                if (!metadata)
+                    throw std::runtime_error("gallery_project_not_supported: " + std::string(metadata.error().user_message()));
+                if (*metadata) {
+                    node.snapshot.row_count = static_cast<size_t>((*metadata)->count);
+                    node.snapshot.active_sh_degree = (*metadata)->sh_degree;
+                    node.metadata_known = true;
                 }
             }
             if (dsrc && galleryEncodedAssetReusable(source.payload_format, binding.source_kind, record.payload_diverged)) {
@@ -352,6 +350,7 @@ namespace lfs::vis::gui {
                 if (camera.value("panel", "") == "primary")
                     publication.published_camera = camera;
         }
+        publication.shaders_omitted = !document->shaders().dom().get_json("assets")->empty();
         publication.published_timeline = document->sequencer().dom().get_json("timeline").value_or(project::SessionJson());
         publication.published_loop_mode = document->sequencer().dom().get<std::string>("loop_mode").value_or("once");
         publication.published_playback_speed = document->sequencer().dom().get<float>("playback_speed").value_or(1.0f);
@@ -374,7 +373,7 @@ namespace lfs::vis::gui {
                     } else if (const auto path = pj::resolve_path_reference(document->references(),
                                                                             source.source_path.parent_path(),
                                                                             reference.uuid);
-                               path && std::filesystem::is_regular_file(*path)) {
+                               path && lfs::core::native_fs::is_regular_file(*path)) {
                         publication.environment_source = *path;
                     }
                     break;
@@ -391,7 +390,7 @@ namespace lfs::vis::gui {
     void copyLazyChunkToFile(const lfs::io::project::LazyChunkValue& source,
                              const std::filesystem::path& destination,
                              const std::function<bool()>& canceled) {
-        std::ofstream output(destination, std::ios::binary | std::ios::trunc);
+        std::ofstream output(lfs::core::native_fs::native_path(destination), std::ios::binary | std::ios::trunc);
         output.exceptions(std::ios::badbit | std::ios::failbit);
         const auto copied = source.visit_stream([&](std::istream& input, const std::uint64_t size) -> lfs::Result<void> {
             std::vector<char> buffer(1024 * 1024);
@@ -418,16 +417,23 @@ namespace lfs::vis::gui {
                                       const std::function<bool()>& canceled) {
         // This also settles partial extraction work during cancellation/failure.
         core::TensorCompletion completion;
+        if (request.published_timeline.is_object()) {
+            const auto clip = request.published_timeline.find("reveal_clip");
+            if (clip != request.published_timeline.end() && clip->is_object() && clip->contains("effect") && (*clip)["effect"] == 12) {
+                request.published_timeline.erase(clip);
+                request.shaders_omitted = true;
+            }
+        }
         const auto preparation_started = std::chrono::steady_clock::now();
         LOG_INFO("gallery stage=preparation_start node_count={} staging_path={} format={}",
                  request.nodes.size(), lfs::core::path_to_utf8(request.path),
                  static_cast<int>(request.format));
         throwIfCanceled(canceled, "Scene preparation canceled.");
-        if (!std::filesystem::create_directory(request.path))
+        if (!lfs::core::native_fs::create_directory(request.path))
             throw std::runtime_error("The gallery preparation directory already exists.");
         request.created_directory = true;
-        std::filesystem::permissions(request.path, std::filesystem::perms::owner_all,
-                                     std::filesystem::perm_options::replace);
+        lfs::core::native_fs::permissions(request.path, std::filesystem::perms::owner_all,
+                                          std::filesystem::perm_options::replace);
         auto nodes = nlohmann::json::array();
         std::vector<std::pair<core::Uuid, std::filesystem::path>> embedded_files;
         namespace pj = lfs::io::project;
@@ -473,6 +479,12 @@ namespace lfs::vis::gui {
                                   "Preparing scene for upload"))
                 throw std::runtime_error("Scene preparation canceled.");
             auto& published = request.nodes[i];
+            if (auto& live = published.snapshot; live.data && live.row_count == static_cast<size_t>(live.data->size())) {
+                if (auto without_noise = core::without_noise_infill(*live.data)) {
+                    live.row_count = without_noise->size();
+                    live.data = std::make_shared<core::SplatData>(std::move(*without_noise));
+                }
+            }
             // Metadata-only DSRC snapshots never need tensors. Decode one node
             // at a time when its metadata is absent or its encoding must change.
             std::shared_ptr<core::SplatData> loaded_payload;
@@ -482,10 +494,13 @@ namespace lfs::vis::gui {
                     if (const auto backend = core::gpu_backend_of(published.snapshot.data->means_raw()))
                         completion.include(*backend);
                 if (published.load_payload) {
-                    if (!loaded_payload)
+                    if (!loaded_payload) {
                         loaded_payload = published.load_payload(completion);
-                    if (!loaded_payload)
-                        throw std::runtime_error("Embedded asset is not splat data.");
+                        if (!loaded_payload)
+                            throw std::runtime_error("Embedded asset is not splat data.");
+                        if (auto without_noise = core::without_noise_infill(*loaded_payload))
+                            loaded_payload = std::make_shared<core::SplatData>(std::move(*without_noise));
+                    }
                     if (const auto backend = core::gpu_backend_of(loaded_payload->means_raw()))
                         completion.include(*backend);
                     published.snapshot.row_count = loaded_payload->size();
@@ -599,7 +614,7 @@ namespace lfs::vis::gui {
                 uint64_t(image.width) * image.height > 8'388'608)
                 throw std::runtime_error("Choose an HDR background with at most 8 million pixels for gallery upload.");
             static_assert(std::endian::native == std::endian::little);
-            std::ofstream background(request.path / "environment.lfsenv", std::ios::binary);
+            std::ofstream background(lfs::core::native_fs::native_path(request.path / "environment.lfsenv"), std::ios::binary);
             background.exceptions(std::ios::badbit | std::ios::failbit);
             background.write("LFSENV1\0", 8);
             const uint32_t width = image.width, height = image.height;
@@ -633,7 +648,7 @@ namespace lfs::vis::gui {
         checked(writer->plan_commit(commit_options));
         uint64_t planned_bytes = 4 * 1024 * 1024;
         for (const auto& [id, file] : embedded_files)
-            planned_bytes += std::filesystem::file_size(file);
+            planned_bytes += lfs::core::native_fs::file_size(file);
         checked(writer->preflight(planned_bytes));
         const auto chapter = [&](pj::Fourcc type, const auto& value) {
             const auto bytes = value.to_bytes();
@@ -660,11 +675,11 @@ namespace lfs::vis::gui {
         chapter(pj::FOURCC_NODE, document.nodes());
         chapter(pj::FOURCC_METR, document.metrics());
         for (const auto& [id, file] : embedded_files) {
-            const auto bytes = std::filesystem::file_size(file);
+            const auto bytes = lfs::core::native_fs::file_size(file);
             auto target = writer->begin_chunk({pj::FOURCC_DSRC, id}, {.expected_stream_bytes = bytes});
             if (!target)
                 throw std::runtime_error(std::string(target.error().user_message()));
-            std::ifstream input(file, std::ios::binary);
+            std::ifstream input(lfs::core::native_fs::native_path(file), std::ios::binary);
             input.exceptions(std::ios::badbit);
             std::vector<char> buffer(1024 * 1024);
             uint64_t copied = 0;
@@ -683,16 +698,16 @@ namespace lfs::vis::gui {
         if (!verified_project)
             throw std::runtime_error(std::string(verified_project.error().user_message()));
         completion.wait();
-        std::ofstream manifest(request.path / "manifest.json.tmp", std::ios::binary | std::ios::trunc);
+        std::ofstream manifest(lfs::core::native_fs::native_path(request.path / "manifest.json.tmp"), std::ios::binary | std::ios::trunc);
         manifest.exceptions(std::ios::badbit | std::ios::failbit);
         manifest << metadata.dump();
         manifest.close();
-        std::filesystem::rename(request.path / "manifest.json.tmp", request.path / "manifest.json");
+        lfs::core::native_fs::rename(request.path / "manifest.json.tmp", request.path / "manifest.json");
         const auto elapsed = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - preparation_started)
                                  .count();
         LOG_INFO("gallery stage=preparation_end node_count={} payload_bytes={} staging_path={} elapsed_ms={:.1f}",
-                 nodes.size(), std::filesystem::file_size(request.path / "project.licht"),
+                 nodes.size(), lfs::core::native_fs::file_size(request.path / "project.licht"),
                  lfs::core::path_to_utf8(request.path), elapsed);
     }
 

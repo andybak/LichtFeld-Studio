@@ -42,6 +42,12 @@ class PortableProjectTests(unittest.TestCase):
     def fixture(self, format='sog'):
         return (FIXTURES / ('portable-'+format+'.licht')).read_bytes()
 
+    def test_custom_shader_clip_is_rejected_even_in_valid_container(self):
+        changed = rewrite_chapter(self.fixture(), b'SEQR', lambda chapter: chapter['timeline'].update(
+            reveal_clip={'effect': 12, 'shader_id': '11111111-1111-4111-8111-111111111111'}))
+        with self.assertRaisesRegex(ValueError, 'Custom shader clips'):
+            codec.ProjectFile(io.BytesIO(changed))
+
     def test_real_native_exports_keep_compression_and_hdr(self):
         for format in ('ply','sog','ssog'):
             with self.subTest(format=format):
@@ -142,6 +148,26 @@ class PortableProjectTests(unittest.TestCase):
 from lfs_plugins import portable_project as codec
 FIXTURES = Path(__file__).parents[1] / "data"
 NATIVE_SPZ = Path(__file__).parents[1] / "data" / "spz"
+
+
+def test_large_ply_header_still_requires_matching_payload_size():
+    count = 200_000_000
+    properties = codec.codec._properties(0)
+    header = ("ply\nformat binary_little_endian 1.0\nelement vertex " + str(count) + "\n" +
+              "".join("property float " + name + "\n" for name in properties) + "end_header\n").encode()
+    size = len(header) + count * len(properties) * 4
+    assert codec.codec._ply_header(io.BytesIO(header), size) == (count, 0)
+    with unittest.TestCase().assertRaisesRegex(ValueError, "size does not match"):
+        codec.codec._ply_header(io.BytesIO(header), size - 1)
+
+
+def test_invalid_publication_reports_validation_error():
+    source = (FIXTURES / 'portable-ply.licht').read_bytes()
+    for publication in (None, {}, {'count': 1}):
+        data = rewrite_chapter(source, b'SCNG',
+                               lambda graph: graph['nodes'][0].update(publication=publication))
+        with unittest.TestCase().assertRaises(ValueError):
+            codec.ProjectFile(io.BytesIO(data))
 
 
 def test_gallery_publishing_corpus():

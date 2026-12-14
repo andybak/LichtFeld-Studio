@@ -2,9 +2,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "metal_viewport_renderer.hpp"
 #include "float_color_readback.hpp"
+#include "gpu_lod_target_feedback.hpp"
 #include "core/logger.hpp"
 #include "core/gpu_elapsed.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_metal_reader.hpp"
 #include "core/tensor_upload.hpp"
@@ -28,6 +30,7 @@
 #include <simd/simd.h>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -113,6 +116,21 @@ namespace lfs::vis {
                     return (uint64_t{1} << 63) | (value + 1);
             }
         }
+        // Waits in short steps. A frame command that still waits for the tensor work
+        // it reads has not started (MetalTensorReader), so only time after its commit
+        // counts toward the 5 s stall deadline.
+        template <typename WaitStep>
+        bool waitWhileDeferred(id<MTLCommandBuffer> command, WaitStep step) {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!step()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (command && command.status == MTLCommandBufferStatusEnqueued)
+                    deadline = now + std::chrono::seconds(5);
+                else if (now >= deadline)
+                    return false;
+            }
+            return true;
+        }
 #ifdef LFS_GRAPHICS_VULKAN
         void check(VkResult r, const char* label) {
             if (r != VK_SUCCESS)
@@ -186,8 +204,9 @@ namespace lfs::vis {
                 view_info.format = format;
                 view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 check(vkCreateImageView(device, &view_info, nullptr, &view), "Native viewport image view");
+                // Preview and capture renders allocate slots while a GUI frame records.
                 if (!context.transitionImageLayoutImmediate(image, VK_IMAGE_LAYOUT_UNDEFINED,
-                                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {}))
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, { .new_image = true }))
                     throw std::runtime_error(context.lastError());
             }
         };
@@ -233,6 +252,10 @@ namespace lfs::vis {
             bool gpu_lod_active = false;
             uint64_t gpu_tree_signature = 0;
             uint32_t gpu_capacity = 0, gpu_source_count = 0, gpu_chunks = 0;
+            // The cut's request (base limit, no frame counters) and the
+            // pixel-scale feedback it was selected with.
+            rendering::SplatLodParameters lod_request{};
+            float lod_feedback = 1;
             uint32_t publication_count = 0;
             bool points = false;
             // Host copies of the tensor results, read after completion: the
@@ -252,6 +275,11 @@ namespace lfs::vis {
                 const auto counts = static_cast<const uint32_t*>(lod_counts.contents);
                 return {counts[0], counts[1], std::bit_cast<float>(counts[2])};
             }
+            // Touched chunks that were not resident.
+            size_t lodMisses() const {
+                const auto* touches = static_cast<const uint32_t*>(lod_touches.contents);
+                return size_t(std::count_if(touches, touches + gpu_chunks, [](uint32_t t) { return t != 0 && t != 0xffffffffu; }));
+            }
             Image color, depth;
         };
     } // namespace
@@ -265,6 +293,35 @@ namespace lfs::vis {
             uint32_t nodes = 0, chunks = 0, roots = 0;
         };
         std::map<const core::SplatLodTree*, LodTree> lod_trees;
+        struct ModelBounds {
+            const void* means = nullptr;
+            std::size_t count = 0;
+            std::uint64_t deleted_version = 0;
+            bool valid = false;
+            bool has_bounds = false;
+            glm::vec3 min{0.0f};
+            glm::vec3 max{0.0f};
+        };
+        ModelBounds orthographic_bounds;
+        float orthographicEyeSetback(const rendering::FrameView& frame_view, const core::SplatData& model,
+                                    const rendering::GaussianSceneState& scene, bool equirectangular, bool content_changed) {
+            auto& bounds = orthographic_bounds;
+            if (content_changed)
+                bounds.valid = false;
+            if (!frame_view.orthographic || equirectangular)
+                return 0.0f;
+            const auto& means = model.means_raw();
+            if (!bounds.valid || bounds.means != means.data_ptr() || bounds.count != model.size() ||
+                bounds.deleted_version != model.deleted_mask_version()) {
+                bounds.has_bounds = core::compute_bounds(model, bounds.min, bounds.max);
+                bounds.means = means.data_ptr();
+                bounds.count = model.size();
+                bounds.deleted_version = model.deleted_mask_version();
+                bounds.valid = true;
+            }
+            return bounds.has_bounds ? rendering::orthographicEyeSetback(frame_view, bounds.min, bounds.max, scene.model_transforms)
+                                     : 0.0f;
+        }
         std::unique_ptr<rendering::SplatSelectionQuery> selection_query;
         core::GpuBackend selection_backend{};
         // Selection requests carry their own camera, not a render-target ID.
@@ -320,6 +377,13 @@ namespace lfs::vis {
             // maps, all on the backend of the resident splats.
             std::unique_ptr<rendering::SplatRasterizer> raster;
             std::unique_ptr<rendering::SplatLodSelector> lod;
+            // Budget-fill feedback on the GPU LOD threshold, advanced once per
+            // completed cut of `lod_feedback_tree`. Settled once a cut of the
+            // current request, selected with the current feedback, left it unchanged.
+            float lod_feedback = 1;
+            uint64_t lod_feedback_tree = 0, lod_feedback_serial = 0;
+            rendering::SplatLodParameters lod_feedback_request{};
+            bool lod_feedback_settled = false;
             core::GpuBackend backend{};
             std::unique_ptr<rendering::SplatPointRenderer> points;
             core::GpuBackend point_backend{};
@@ -431,14 +495,16 @@ namespace lfs::vis {
                 vkDestroySemaphore(context->device(), completion, nullptr);
             }
         }
-        void wait(uint64_t value) const {
+        void wait(uint64_t value, id<MTLCommandBuffer> command = nil) const {
             if (!value)
                 return;
             VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
             info.semaphoreCount = 1;
             info.pSemaphores = &completion;
             info.pValues = &value;
-            check(vkWaitSemaphores(context->device(), &info, 5000000000ull), "Native viewport completion");
+            VkResult result = VK_TIMEOUT;
+            (void)waitWhileDeferred(command, [&] { return (result = vkWaitSemaphores(context->device(), &info, 100'000'000ull)) != VK_TIMEOUT; });
+            check(result, "Native viewport completion");
         }
         void initialize(VulkanContext& ctx) {
             if (context) {
@@ -490,10 +556,10 @@ namespace lfs::vis {
                 selection_pager.reset();
             }
         }
-        void wait(uint64_t value) const {
+        void wait(uint64_t value, id<MTLCommandBuffer> command = nil) const {
             if (!value)
                 return;
-            if (![event waitUntilSignaledValue:value timeoutMS:5000])
+            if (!waitWhileDeferred(command, [&] { return [event waitUntilSignaledValue:value timeoutMS:100]; }))
                 throw std::runtime_error(std::format("Native viewport completion timed out after 5 s (value={}, signaled={})", value, event.signaledValue));
         }
         void initialize(MetalViewportPresentation& ctx) {
@@ -633,11 +699,11 @@ namespace lfs::vis {
             // A failed encode has no readable status. Replace it transactionally
             // too, so an admission/allocation failure cannot discard owned slots.
             if (frame && frame->command) {
-                wait(frame->producer_value);
+                wait(frame->producer_value, frame->command);
                 if (frame->command.status == MTLCommandBufferStatusError)
                     throw std::runtime_error(std::format("Metal command failed while acquiring a viewport frame (status={}, producer={}, consumer={}, error_code={}, error={})", long(frame->command.status), frame->producer_value, frame->consumer_serial, long(frame->command.error.code), frame->command.error.localizedDescription.UTF8String ?: "none"));
                 waitForConsumer(frame->consumer_serial);
-                [frame->command waitUntilCompleted];
+                reader.waitUntilCompleted(frame->command);
                 if (const auto status = frame->rasterStatus(); status.error) {
                     if (status.required_instances > std::numeric_limits<uint32_t>::max())
                         throw std::runtime_error(std::format("Metal viewport instance count exceeds 32-bit indexing (required={}, capacity={})", status.required_instances, capacity));
@@ -678,7 +744,7 @@ namespace lfs::vis {
             return f;
         }
         id<MTLBuffer> readTexture(Frame& f, Image& image, size_t bytes_per_pixel, glm::ivec2 pixel = {-1, -1}) const {
-            wait(f.producer_value);
+            wait(f.producer_value, f.command);
             if (f.command.status == MTLCommandBufferStatusError)
                 throw std::runtime_error(std::format("Metal command failed before texture readback (status={}, producer={}, extent={}x{}, error_code={}, error={})", long(f.command.status), f.producer_value, f.size.x, f.size.y, long(f.command.error.code), f.command.error.localizedDescription.UTF8String ?: "none"));
             auto queue = readback_queue;
@@ -742,7 +808,7 @@ namespace lfs::vis {
                 indices->dtype() == core::DataType::Int32 && indices->bytes() >= size_t(model.size()) * 4);
     }
     lfs::Result<core::Tensor> MetalViewportRenderer::buildSelectionMask(MetalViewportPresentation& context, const core::SplatData& model,
-                                                                        const SceneRenderer::SelectionMaskRequest& request) {
+                                                                        const SceneRenderer::SelectionMaskRequest& request, bool content_changed) {
         try {
             auto& i = *impl_;
             std::lock_guard lock(i.readback_mutex);
@@ -788,6 +854,7 @@ namespace lfs::vis {
             rendering::SplatSelectionParameters parameters;
             auto view = glm::mat4(glm::transpose(rendering::dataCameraToWorldFromVisualizerRotation(request.frame_view.rotation)));
             view[3] = glm::vec4(-glm::mat3(view) * request.frame_view.translation, 1);
+            view[3][2] += i.orthographicEyeSetback(request.frame_view, model, request.scene, request.equirectangular, content_changed);
             std::memcpy(parameters.world_to_camera.data(), glm::value_ptr(view), sizeof(parameters.world_to_camera));
             const auto intrinsics = request.frame_view.getCameraIntrinsics();
             parameters.intrinsics = {intrinsics.focal_x, intrinsics.focal_y, intrinsics.center_x, intrinsics.center_y};
@@ -922,6 +989,7 @@ namespace lfs::vis {
             vkGetPhysicalDeviceProperties(context.physicalDevice(), &properties);
             p.counts[3] = uint32_t(std::min(511.0f, properties.limits.pointSizeRange[1]));
 #endif
+            const bool has_crop_polygon = !r.crop && !r.crop_ellipsoid && r.crop_polygon && r.crop_polygon->vertices.size() >= core::crop_polygon::kMinVertices && r.crop_polygon->vertices.size() <= core::crop_polygon::kMaxVertices;
             if (r.crop) {
                 p.counts[2] |= 1u | (r.crop->inverse ? 2u : 0u) | (r.crop->desaturate ? 4u : 0u);
                 store(p.crop_to_local, r.crop->to_local);
@@ -931,6 +999,11 @@ namespace lfs::vis {
                 p.counts[2] |= 1025u | (r.crop_ellipsoid->inverse ? 2u : 0u) | (r.crop_ellipsoid->desaturate ? 4u : 0u);
                 store(p.crop_to_local, r.crop_ellipsoid->to_local);
                 p.crop_min = {r.crop_ellipsoid->radii.x, r.crop_ellipsoid->radii.y, r.crop_ellipsoid->radii.z, 0};
+            }
+            if (has_crop_polygon) {
+                p.counts[2] |= 4097u | (r.crop_polygon->inverse ? 2u : 0u) | (r.crop_polygon->desaturate ? 4u : 0u);
+                store(p.crop_to_local, r.crop_polygon->to_local);
+                p.crop_min = {r.crop_polygon->half_depth, float(r.crop_polygon->vertices.size()), 0, 0};
             }
             p.crop_min[3] = r.depth_view_min;
             p.crop_max[3] = r.depth_view_max;
@@ -949,6 +1022,7 @@ namespace lfs::vis {
                 .deleted = r.deleted_mask,
                 .objects = std::as_bytes(std::span(objects)),
                 .selection_palette = std::as_bytes(std::span(palette)),
+                .crop_polygon = has_crop_polygon ? std::as_bytes(r.crop_polygon->vertices) : std::span<const std::byte>{},
             };
             if (auto rendered = state.points->render(inputs, p, uint32_t(r.size.x), uint32_t(r.size.y),
                                                      {r.background_color.x, r.background_color.y, r.background_color.z,
@@ -1031,7 +1105,7 @@ namespace lfs::vis {
                 model.non_sh_attrs_f16());
     }
     lfs::Result<SceneRenderer::RenderResult> MetalViewportRenderer::render(
-        MetalViewportPresentation& context, const core::SplatData& model, const rendering::ViewportRenderRequest& request, Slot slot, bool expected_depth, bool wait_for_pages) {
+        MetalViewportPresentation& context, const core::SplatData& model, const rendering::ViewportRenderRequest& request, Slot slot, bool expected_depth, bool wait_for_pages, bool content_changed) {
         try {
             auto& i = *impl_;
             std::lock_guard lock(i.readback_mutex);
@@ -1069,11 +1143,38 @@ namespace lfs::vis {
             }
             const bool gpu_lod = request.lod_gpu_traversal.enabled && (!pager || pager->rootReady());
             auto* gpu_tree = gpu_lod ? (pager ? &paged_tree : &i.prepareLodTree(model)) : nullptr;
+            if (gpu_lod) {
+                if (state.lod_feedback_tree != gpu_tree->signature) {
+                    state.lod_feedback = 1;
+                    state.lod_feedback_tree = gpu_tree->signature;
+                    state.lod_feedback_serial = 0;
+                    state.lod_feedback_settled = false;
+                }
+                std::array<const Frame*, std::tuple_size_v<decltype(state.frames)>> ready{};
+                size_t ready_count = 0;
+                for (const auto& candidate : state.frames)
+                    if (candidate && candidate->lodResultReady() && candidate->gpu_tree_signature == gpu_tree->signature && candidate->producer_value > state.lod_feedback_serial)
+                        ready[ready_count++] = candidate.get();
+                std::sort(ready.begin(), ready.begin() + ready_count, [](const Frame* a, const Frame* b) { return a->producer_value < b->producer_value; });
+                for (size_t n = 0; n < ready_count; ++n) {
+                    const auto& completed = *ready[n];
+                    const auto cut = completed.lodStatus();
+                    advanceGpuLodPixelScaleFeedback(state.lod_feedback,
+                                                    {.candidates = cut.selected,
+                                                     .capacity = completed.gpu_capacity,
+                                                     .overflow = cut.overflow,
+                                                     .threshold_scale = cut.threshold_multiplier,
+                                                     .converging = completed.lodMisses() > 0 || (pager && (pager->pending() || pager->cache().hasOutstandingWork())),
+                                                     .admission_frozen = pager && pager->frozen()});
+                    state.lod_feedback_serial = completed.producer_value;
+                    state.lod_feedback_request = completed.lod_request;
+                    state.lod_feedback_settled = completed.lod_feedback == state.lod_feedback;
+                }
+            }
             const uint32_t source_count = pager && gpu_lod ? pager->physicalNodes() : uint32_t(model.size());
             const uint32_t logical_count = pager ? pager->nodes() : source_count;
             const uint32_t draw_count = gpu_lod ? uint32_t(std::clamp<size_t>(request.lod_gpu_traversal.output_capacity, gpu_tree->roots, std::min(gpu_tree->nodes, source_count)))
-                                                : uint32_t(pager ? model.size() : request.lod_indices ? request.lod_count
-                                                                                                      : model.size());
+                                                : uint32_t(request.lod_indices ? request.lod_count : model.size());
             const int node_degree = request.scene.node_active_sh_degrees.empty() ? model.get_active_sh_degree() : *std::max_element(request.scene.node_active_sh_degrees.begin(), request.scene.node_active_sh_degrees.end());
             const int max_degree = std::clamp(node_degree, 0, std::min(3, model.get_max_sh_degree()));
             const uint32_t degree = static_cast<uint32_t>(std::clamp(request.sh_degree, 0, max_degree));
@@ -1131,6 +1232,8 @@ namespace lfs::vis {
             store(projection.model_to_world, glm::mat4(1));
             auto view = glm::mat4(glm::transpose(rendering::dataCameraToWorldFromVisualizerRotation(request.frame_view.rotation)));
             view[3] = glm::vec4(-glm::mat3(view) * request.frame_view.translation, 1);
+            const float eye_setback = i.orthographicEyeSetback(request.frame_view, model, request.scene, request.equirectangular, content_changed);
+            view[3][2] += eye_setback;
             store(projection.world_to_camera, view);
             const auto camera = request.frame_view.translation;
             projection.camera_local = {camera.x, camera.y, camera.z, 1};
@@ -1181,13 +1284,18 @@ namespace lfs::vis {
                 scene_count = transforms.size();
             }
             const size_t node_count = request.overlay.emphasis.emphasized_node_mask.size();
-            const bool needs_overlay = request.filters.crop_region || request.filters.ellipsoid_region || !request.filters.crop_regions.empty() || !request.filters.ellipsoid_regions.empty() || request.filters.view_volume || selection_enabled || preview_enabled || node_count || request.overlay.emphasis.dim_non_emphasized || request.overlay.emphasis.focused_gaussian_id >= 0 || request.overlay.cursor.enabled || request.overlay.markers.show_rings || request.overlay.markers.show_center_markers;
+            const bool has_crop_polygons = !request.filters.crop_polygon_regions.empty();
+            const bool needs_overlay = has_crop_polygons || request.filters.crop_region || request.filters.ellipsoid_region || !request.filters.crop_regions.empty() || !request.filters.ellipsoid_regions.empty() || request.filters.view_volume || selection_enabled || preview_enabled || node_count || request.overlay.emphasis.dim_non_emphasized || request.overlay.emphasis.focused_gaussian_id >= 0 || request.overlay.cursor.enabled || request.overlay.markers.show_rings || request.overlay.markers.show_center_markers;
             if (needs_overlay) {
                 static_assert(detail::ParamCount == 207);
+                static_assert(detail::CropPolygonBase == 207 && detail::CropPolygonParamStride == 38 && detail::CropPolygonCount == 16 && detail::TableParamCount == 815);
                 static_assert(detail::ViewWindow == 206 && detail::SelectionFlags == 24 && detail::EmphasisFlags == 20);
-                const auto params = detail::buildOverlayParamsCpuFloats(request, selection_enabled, preview_enabled, scene_count > 0, node_count, false);
+                auto params = detail::buildOverlayParamsCpuFloats(request, selection_enabled, preview_enabled, scene_count > 0, node_count, false);
                 if (!params)
                     throw std::runtime_error(params.error());
+                // Screen-window depth limits use the shifted raster camera.
+                (*params)[detail::ViewMin * 4 + 2] -= eye_setback;
+                (*params)[detail::ViewMax * 4 + 2] -= eye_setback;
                 allocate(f.overlay_parameters, params->size() * sizeof(float));
                 std::memcpy(f.overlay_parameters.contents, params->data(), params->size() * sizeof(float));
                 allocate(f.overlay_nodes, node_count);
@@ -1220,7 +1328,7 @@ namespace lfs::vis {
                 sources.object_indices = request.scene.transform_indices.get();
             }
             const bool transparent = request.transparent_background;
-            const rendering::SplatOverlayInputs overlay_inputs{needs_overlay ? host_bytes(f.overlay_parameters, 207 * 16) : std::span<const std::byte>{},
+            const rendering::SplatOverlayInputs overlay_inputs{needs_overlay ? host_bytes(f.overlay_parameters, (has_crop_polygons ? detail::TableParamCount : detail::ParamCount) * 16) : std::span<const std::byte>{},
                                                                node_count ? host_bytes(f.overlay_nodes, node_count) : std::span<const std::byte>{}};
             if (request.gut && (!i.gut_geometry.is_valid() || i.gut_geometry.bytes() < size_t(draw_count) * 64 || core::gpu_backend_of(i.gut_geometry) != *backend))
                 i.gut_geometry = core::Tensor::empty({std::max<size_t>(16, size_t(draw_count) * 64)}, core::Device::GPU, core::DataType::UInt8);
@@ -1268,7 +1376,7 @@ namespace lfs::vis {
                     const auto& t = gpu_tree->tensors;
                     tree = {&t[0], &t[1], &t[2], &t[3], &t[4], &t[5]};
                 }
-                lod_parameters.pixel_scale_limit = p.pixel_scale_limit;
+                lod_parameters.pixel_scale_limit = p.pixel_scale_limit * state.lod_feedback;
                 lod_parameters.object_scale = p.object_scale;
                 lod_parameters.behind_camera_penalty = p.behind_camera_penalty;
                 lod_parameters.cone_foveation = p.cone_foveation;
@@ -1298,6 +1406,10 @@ namespace lfs::vis {
                 f.gpu_source_count = source_count;
                 f.gpu_tree_signature = gpu_tree->signature;
                 f.gpu_chunks = gpu_tree->chunks;
+                f.lod_request = lod_parameters;
+                f.lod_request.pixel_scale_limit = p.pixel_scale_limit;
+                f.lod_request.current_frame = f.lod_request.fade_frames = 0;
+                f.lod_feedback = state.lod_feedback;
             }
             const auto* lod_cut = gpu_lod ? &gpu_cut : host_cut ? &host_cut_tensors : nullptr;
             // Projection flags of the native derivation: Spark opacity, portal edge math.
@@ -1347,6 +1459,7 @@ namespace lfs::vis {
             raster.render_origin = {render_origin[0], render_origin[1], 0, 0};
             raster.intrinsics = projection.intrinsics;
             raster.clip = {projection.clip_scale[0], expected_depth ? projection.rasterization[2] : projection.clip_scale[1], projection.clip_scale[2], projection.clip_scale[3]};
+            raster.depth_offset = eye_setback;
             raster.camera = projection.extent;
             raster.panorama = projection.panorama;
             const rendering::SplatRasterOverlay raster_overlay{&i.projector->overlay_parameters(), &i.projector->overlay_flags(),
@@ -1433,7 +1546,10 @@ namespace lfs::vis {
                         completion_retry();
                 }];
             });
-            const bool refine = pager && (pager->pending() || !pager->rootReady());
+            // Keep rendering until the budget-fill feedback settles for this request.
+            const bool lod_feedback_settled = state.lod_feedback_settled &&
+                                              std::memcmp(&state.lod_feedback_request, &f.lod_request, sizeof(f.lod_request)) == 0;
+            const bool refine = (pager && (pager->pending() || !pager->rootReady())) || (gpu_lod && !lod_feedback_settled);
             if (pager && gpu_lod)
                 pager->noteRendererCompletion(serial);
             f.producer_value = serial;
@@ -1460,8 +1576,8 @@ namespace lfs::vis {
             auto* f = i.latestFrame(slot);
             if (!f || !f->float_color.is_valid())
                 return nativeError("Float color was not captured for this render target", ErrorCode::FailedPrecondition);
-            i.wait(f->producer_value);
-            [f->command waitUntilCompleted];
+            i.wait(f->producer_value, f->command);
+            i.reader.waitUntilCompleted(f->command);
             if (f->command.status == MTLCommandBufferStatusError)
                 return nativeError(std::format("Metal float color producer failed: {}", f->command.error.localizedDescription.UTF8String ?: "none"));
             if (f->rasterStatus().error)
@@ -1517,7 +1633,7 @@ namespace lfs::vis {
     }
 #endif
     lfs::Result<uint64_t> MetalViewportRenderer::submitReadback(
-        Slot slot, core::Tensor& destination, int x, int y, bool depth) const {
+        Slot slot, core::Tensor& destination, int x, int y, bool depth, int source_y, int source_height) const {
         try {
             auto& i = *impl_;
             std::lock_guard lock(i.readback_mutex);
@@ -1529,30 +1645,34 @@ namespace lfs::vis {
                                                                       (entry.second.command.status == MTLCommandBufferStatusCompleted || entry.second.command.status == MTLCommandBufferStatusError); });
             if (i.readbacks.size() >= BasicReadbackTicketRing<void*>::kRingSize)
                 throw std::runtime_error(std::format("Metal readback ring is full; retire or abandon a ticket (active_tickets={}, capacity={}, target={})", i.readbacks.size(), BasicReadbackTicketRing<void*>::kRingSize, slot.value));
+            if (depth ? (source_y != 0 || source_height != 0)
+                      : (source_y < 0 || source_y >= f->size.y || source_height < 0 || source_height > f->size.y - source_y))
+                throw std::invalid_argument(std::format("Metal readback source rows are out of range (target={}, source_y={}, source_height={}, extent={}x{}, depth={})", slot.value, source_y, source_height, f->size.x, f->size.y, depth));
+            const int rows = source_height > 0 ? source_height : f->size.y - source_y;
             if (!destination.is_valid() || destination.device() != core::Device::CPU || !destination.is_contiguous() ||
-                x < 0 || y < 0 || (depth ? (destination.dtype() != core::DataType::Float32 || destination.ndim() != 2 || destination.size(0) != size_t(f->size.y) || destination.size(1) != size_t(f->size.x)) : (destination.ndim() != 3 || destination.size(2) < 3 || destination.size(2) > 4 || size_t(x) + f->size.x > destination.size(1) || size_t(y) + f->size.y > destination.size(0) || (destination.dtype() != core::DataType::Float32 && destination.dtype() != core::DataType::UInt8))))
-                throw std::invalid_argument(std::format("Invalid Metal readback destination (shape={}, dtype={}, device={}, contiguous={}, origin=[{},{}], extent={}x{}, depth={})", destination.shape().str(), int(destination.dtype()), int(destination.device()), destination.is_contiguous(), x, y, f->size.x, f->size.y, depth));
+                x < 0 || y < 0 || (depth ? (destination.dtype() != core::DataType::Float32 || destination.ndim() != 2 || destination.size(0) != size_t(f->size.y) || destination.size(1) != size_t(f->size.x)) : (destination.ndim() != 3 || destination.size(2) < 3 || destination.size(2) > 4 || size_t(x) + f->size.x > destination.size(1) || size_t(y) + rows > destination.size(0) || (destination.dtype() != core::DataType::Float32 && destination.dtype() != core::DataType::UInt8))))
+                throw std::invalid_argument(std::format("Invalid Metal readback destination (shape={}, dtype={}, device={}, contiguous={}, origin=[{},{}], extent={}x{}, depth={})", destination.shape().str(), int(destination.dtype()), int(destination.device()), destination.is_contiguous(), x, y, f->size.x, rows, depth));
             if (!i.readback_queue || !i.readback_event || i.next_readback == ((uint64_t{1} << 63) - 1))
                 throw std::runtime_error(std::format("Metal readback timeline unavailable or exhausted (queue_present={}, event_present={}, serial={})", i.readback_queue != nil, i.readback_event != nil, i.next_readback));
             const uint64_t serial = i.next_readback + 1;
             const auto command = [i.readback_queue commandBuffer];
             const size_t row = size_t(f->size.x) * 4;
-            const auto buffer = [i.reader.device() newBufferWithLength:row * f->size.y options:MTLResourceStorageModeShared];
+            const auto buffer = [i.reader.device() newBufferWithLength:row * rows options:MTLResourceStorageModeShared];
             if (!command || !buffer)
-                throw lfs::Exception(nativeError(std::format("Metal readback allocation failed (target={}, bytes={}, command_present={})", slot.value, row * f->size.y, command != nil), lfs::ErrorCode::ResourceExhausted));
+                throw lfs::Exception(nativeError(std::format("Metal readback allocation failed (target={}, bytes={}, command_present={})", slot.value, row * rows, command != nil), lfs::ErrorCode::ResourceExhausted));
             [command encodeWaitForEvent:i.event value:f->producer_value];
             auto blit = [command blitCommandEncoder];
             if (!blit)
-                throw std::runtime_error(std::format("Metal readback encoder unavailable (command_status={}, target={}, bytes={})", long(command.status), slot.value, row * f->size.y));
+                throw std::runtime_error(std::format("Metal readback encoder unavailable (command_status={}, target={}, bytes={})", long(command.status), slot.value, row * rows));
             [blit copyFromTexture:depth ? f->depth.texture : f->color.texture
                              sourceSlice:0
                              sourceLevel:0
-                            sourceOrigin:MTLOriginMake(0, 0, 0)
-                              sourceSize:MTLSizeMake(f->size.x, f->size.y, 1)
+                            sourceOrigin:MTLOriginMake(0, source_y, 0)
+                              sourceSize:MTLSizeMake(f->size.x, rows, 1)
                                 toBuffer:buffer
                        destinationOffset:0
                   destinationBytesPerRow:row
-                destinationBytesPerImage:row * f->size.y];
+                destinationBytesPerImage:row * rows];
             [blit endEncoding];
             const auto event = i.readback_event;
             [command encodeSignalEvent:event value:serial];
@@ -1561,7 +1681,7 @@ namespace lfs::vis {
                     event.signaledValue = serial;
             }];
             const uint64_t ticket = reserveNativeTicket();
-            i.readbacks.emplace(ticket, Impl::Readback{buffer, command, f->command, destination.data_ptr(), f->size,
+            i.readbacks.emplace(ticket, Impl::Readback{buffer, command, f->command, destination.data_ptr(), glm::ivec2(f->size.x, rows),
                                                        destination.size(1), depth ? 1 : destination.size(2), x, y, depth, destination.dtype() == core::DataType::Float32, slot});
             i.next_readback = serial;
             [command commit];
@@ -1699,10 +1819,11 @@ namespace lfs::vis {
         status.capacity = completed->gpu_capacity;
         status.selected = std::min(cut.selected, completed->gpu_capacity);
         status.overflow = cut.overflow;
-        status.pixel_scale_feedback = cut.threshold_multiplier;
+        const auto& state = i.target(slot);
+        status.pixel_scale_feedback = state.lod_feedback;
         const auto* touches = static_cast<const uint32_t*>(completed->lod_touches.contents);
         status.resident_chunks = status.chunk_count = status.pool_pages = completed->gpu_chunks;
-        const auto& pager = i.target(slot).pager;
+        const auto& pager = state.pager;
         if (pager && completed->rad_signature == pager->signature()) {
             status.resident_chunks = pager->cache().snapshot().resident_chunks;
             status.pool_pages = pager->cache().snapshot().physical_pages;
@@ -1771,8 +1892,8 @@ namespace lfs::vis {
             auto frame = impl_->latestFrame(slot);
             if (!frame)
                 throw lfs::Exception(nativeError(std::format("Metal output slot is empty (target={})", slot.value), lfs::ErrorCode::FailedPrecondition));
-            impl_->wait(frame->producer_value);
-            [frame->command waitUntilCompleted];
+            impl_->wait(frame->producer_value, frame->command);
+            impl_->reader.waitUntilCompleted(frame->command);
             if (frame->command.status != MTLCommandBufferStatusCompleted)
                 throw std::runtime_error(std::format("Metal output command failed (target={}, command_status={}, error={})", slot.value, long(frame->command.status), frame->command.error.localizedDescription.UTF8String ?: "none"));
             if (frame->rad_bootstrap)

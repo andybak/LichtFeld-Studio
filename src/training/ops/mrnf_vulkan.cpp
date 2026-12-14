@@ -28,6 +28,7 @@ namespace lfs::training {
         using namespace lfs::core::internal;
         using namespace lfs::gpu_ops;
         constexpr uint32_t kNoise = 0, kDecay = 1, kFoldError = 3, kPrune = 11, kParent = 12, kGumbel = 13, kGatherIndices = 14;
+        constexpr uint32_t kLowestRows = 21;
         struct Push {
             uint64_t a, b, c, d, e, f, g, h, i, j, k, l, seed;
             uint32_t count, count_a, count_b, count_c, count_d, width, height, channels;
@@ -144,6 +145,7 @@ namespace lfs::training {
             p.count = n32(n);
             p.count_a = opt_count(frozen);
             p.d = args.rendered_count.is_valid() ? vk::address(ref(args.rendered_count)) : 0;
+            p.e = args.reach.is_valid() ? vk::address(ref(args.reach)) : 0;
             p.x = args.opacity_decay;
             p.y = args.scale_decay;
             p.w = args.train_t;
@@ -152,6 +154,8 @@ namespace lfs::training {
                 reads.push_back(ref(frozen));
             if (args.rendered_count.is_valid())
                 reads.push_back(ref(args.rendered_count));
+            if (args.reach.is_valid())
+                reads.push_back(ref(args.reach));
             reads.insert(reads.end(), rw.begin(), rw.end());
             launch(p, kDecay, reads, rw, groups(n));
         }
@@ -161,7 +165,7 @@ namespace lfs::training {
             LFS_ASSERT_MSG(finite(percentile) && percentile >= 0.0f && percentile <= 1.0f, "MRNF percentile must be finite and within [0,1]");
             auto values = read_floats(means);
             Bounds out{};
-            size_t low = static_cast<size_t>(std::floor((1.0f - percentile) * 0.5f * float(n - 1))), high = static_cast<size_t>(std::floor((1.0f - (1.0f - percentile) * 0.5f) * float(n - 1)));
+            const auto [low, high] = lfs::gpu_ops::percentile_bound_ranks(n, percentile);
             std::array<float, 3> ext{};
             for (size_t axis = 0; axis < 3; ++axis) {
                 std::vector<float> v(n);
@@ -294,7 +298,37 @@ namespace lfs::training {
                 reads.push_back(ref(edge));
             launch(p, kParent, reads, writes, groups(n));
         }
-        const MrnfOps kOps{.noise = noise, .decay = decay, .percentile_bounds = percentile_bounds, .gumbel = gumbel, .fold_error = fold_error, .compact_bool_indices = compact_bool, .prune_bounds = prune, .replace_parent_weights = parent_weights};
+        void lowest_rows(In score, In eligible, Out rows) {
+            if (!rows.numel())
+                return;
+            const size_t n = score.numel();
+            LFS_ASSERT_MSG(rows.numel() <= n && n <= INT_MAX, "Invalid MRNF selection size");
+            auto buffer = [n] { return Tensor::empty({n}, core::Device::GPU, core::DataType::UInt32); };
+            auto keys = buffer(), sorted_keys = buffer(), indices = buffer(), sorted_indices = buffer();
+            Push p{};
+            p.a = vk::address(ref(score));
+            p.b = vk::address(ref(eligible));
+            p.c = vk::address(ref(keys));
+            p.d = vk::address(ref(indices));
+            p.count = n32(n);
+            const std::array reads{ref(score), ref(eligible)}, writes{ref(keys), ref(indices)};
+            launch(p, kLowestRows, reads, writes, groups(n));
+            const bool original = vulkan_pair_sort({&keys, &sorted_keys, &indices, &sorted_indices}, n32(n), 0, 32, false);
+            const auto sorted = ref(original ? indices : sorted_indices);
+            const auto output = ref(rows);
+            p = {};
+            p.a = vk::address(sorted);
+            p.c = vk::address(output);
+            p.count = n32(rows.numel());
+            launch(p, kGatherIndices, std::array{sorted}, std::array{output}, groups(p.count));
+        }
+        // The portable program's growth operations, with lowest_rows in one pair sort.
+        const MrnfGrowthOps growth_ops = [] {
+            auto ops = portable_mrnf_growth_ops();
+            ops.lowest_rows = lowest_rows;
+            return ops;
+        }();
+        const MrnfOps kOps{.noise = noise, .decay = decay, .percentile_bounds = percentile_bounds, .gumbel = gumbel, .fold_error = fold_error, .compact_bool_indices = compact_bool, .prune_bounds = prune, .replace_parent_weights = parent_weights, .kth_largest = portable_mrnf_kth_largest, .rank_exchange_rows = portable_mrnf_rank_exchange_rows, .growth = &growth_ops};
     } // namespace
     const MrnfOps& vulkan_mrnf_ops() { return kOps; }
 } // namespace lfs::training

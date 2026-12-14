@@ -183,16 +183,25 @@ TEST_F(MeshDataTest, MaterialsAndSubmeshes) {
     Material mat;
     mat.metallic = 0.5f;
     mat.roughness = 0.8f;
+    mat.alpha_mode = AlphaMode::Mask;
+    mat.alpha_cutoff = 0.25f;
     mat.name = "test_material";
     mesh.materials.push_back(mat);
     mesh.submeshes.push_back({0, 6, 0});
 
     EXPECT_EQ(mesh.materials.size(), 1u);
     EXPECT_FLOAT_EQ(mesh.materials[0].metallic, 0.5f);
+    EXPECT_EQ(mesh.materials[0].alpha_mode, AlphaMode::Mask);
+    EXPECT_FLOAT_EQ(mesh.materials[0].alpha_cutoff, 0.25f);
     EXPECT_EQ(mesh.materials[0].name, "test_material");
     EXPECT_EQ(mesh.submeshes[0].start_index, 0u);
     EXPECT_EQ(mesh.submeshes[0].index_count, 6u);
     EXPECT_EQ(mesh.submeshes[0].material_index, 0u);
+
+    auto cpu_copy = mesh.to(Device::CPU);
+    ASSERT_EQ(cpu_copy.materials.size(), 1u);
+    EXPECT_EQ(cpu_copy.materials[0].alpha_mode, AlphaMode::Mask);
+    EXPECT_FLOAT_EQ(cpu_copy.materials[0].alpha_cutoff, 0.25f);
 }
 
 TEST_F(MeshDataTest, Mesh2SplatCpuTensorConverterProducesSplatData) {
@@ -212,6 +221,26 @@ TEST_F(MeshDataTest, Mesh2SplatCpuTensorConverterProducesSplatData) {
     EXPECT_EQ((*result)->sh0_raw().size(1), size_t{1});
     EXPECT_EQ((*result)->sh0_raw().size(2), size_t{3});
     EXPECT_EQ((*result)->opacity_raw().size(1), size_t{1});
+}
+
+// Catches a mesh with more surface than the first estimate of the output losing the splats past it, which leaves holes.
+TEST_F(MeshDataTest, Mesh2SplatKeepsEverySplatOfAMeshWithMuchSurface) {
+    constexpr int layers = 8;
+    std::vector<float> vertices;
+    std::vector<int> indices;
+    for (int layer = 0; layer < layers; ++layer) {
+        const float z = 0.1f * static_cast<float>(layer);
+        const int first = layer * 4;
+        vertices.insert(vertices.end(), {0.0f, 0.0f, z, 1.0f, 0.0f, z, 1.0f, 1.0f, z, 0.0f, 1.0f, z});
+        indices.insert(indices.end(), {first, first + 1, first + 2, first, first + 2, first + 3});
+    }
+    const MeshData mesh(Tensor::from_vector(vertices, {vertices.size() / 3, 3}, Device::CPU),
+                        Tensor::from_vector(indices, {indices.size() / 3, 3}, Device::CPU));
+    Mesh2SplatOptions options;
+    options.resolution_target = 64;
+    const auto result = lfs::rendering::mesh_to_splat(mesh, options);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    EXPECT_GT((*result)->size(), 6u * 64u * 64u);
 }
 
 // Catches the converter's Vulkan device being destroyed by an exit handler after the driver has already shut
@@ -290,4 +319,85 @@ TEST_F(MeshDataTest, DeviceCopyGetsItsOwnId) {
 
     EXPECT_EQ(copy.vertex_count(), mesh.vertex_count());
     EXPECT_NE(copy.id(), mesh.id()) << "a separate MeshData needs its own cache slot";
+}
+
+TEST_F(MeshDataTest, ComputeTangentsProducesOrthonormalRightHandedBasis) {
+    auto mesh = make_quad();
+    mesh.texcoords = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f},
+        {4, 2}, Device::CPU);
+
+    mesh.compute_tangents();
+
+    ASSERT_TRUE(mesh.has_normals());
+    ASSERT_TRUE(mesh.has_tangents());
+    ASSERT_EQ(mesh.tangents.shape()[0], 4u);
+    ASSERT_EQ(mesh.tangents.shape()[1], 4u);
+
+    auto tacc = mesh.tangents.accessor<float, 2>();
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_NEAR(tacc(i, 0), 1.0f, 1e-5f);
+        EXPECT_NEAR(tacc(i, 1), 0.0f, 1e-5f);
+        EXPECT_NEAR(tacc(i, 2), 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(tacc(i, 3), 1.0f);
+    }
+}
+
+TEST_F(MeshDataTest, ComputeTangentsDetectsFlippedUvHandedness) {
+    auto mesh = make_quad();
+    // Flip V relative to +Y so bitangent points along -Y -> handedness w = -1.
+    mesh.texcoords = Tensor::from_vector(
+        std::vector<float>{0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+        {4, 2}, Device::CPU);
+
+    mesh.compute_tangents();
+
+    auto tacc = mesh.tangents.accessor<float, 2>();
+    for (int64_t i = 0; i < 4; ++i) {
+        EXPECT_NEAR(tacc(i, 0), 1.0f, 1e-5f);
+        EXPECT_NEAR(tacc(i, 1), 0.0f, 1e-5f);
+        EXPECT_NEAR(tacc(i, 2), 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(tacc(i, 3), -1.0f);
+    }
+}
+
+TEST_F(MeshDataTest, ComputeTangentsRequiresTexcoords) {
+    auto mesh = make_triangle();
+    EXPECT_THROW(mesh.compute_tangents(), std::invalid_argument);
+}
+
+TEST_F(MeshDataTest, ComputeTangentsHandlesDegenerateUvsSafely) {
+    auto mesh = make_triangle();
+    mesh.texcoords = Tensor::zeros({3, 2}, Device::CPU, DataType::Float32);
+
+    mesh.compute_tangents();
+
+    ASSERT_TRUE(mesh.has_tangents());
+    auto nacc = mesh.normals.accessor<float, 2>();
+    auto tacc = mesh.tangents.accessor<float, 2>();
+    for (int64_t i = 0; i < 3; ++i) {
+        const float tx = tacc(i, 0), ty = tacc(i, 1), tz = tacc(i, 2);
+        const float len = std::sqrt(tx * tx + ty * ty + tz * tz);
+        const float dot = tx * nacc(i, 0) + ty * nacc(i, 1) + tz * nacc(i, 2);
+        EXPECT_NEAR(len, 1.0f, 1e-5f);
+        EXPECT_NEAR(dot, 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(std::abs(tacc(i, 3)), 1.0f);
+    }
+}
+
+TEST_F(MeshDataTest, ComputeTangentsOnGPUMesh) {
+    auto mesh = make_quad();
+    mesh.texcoords = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f},
+        {4, 2}, Device::CPU);
+    mesh = mesh.to(Device::GPU);
+
+    mesh.compute_tangents();
+
+    ASSERT_TRUE(mesh.has_tangents());
+    EXPECT_EQ(mesh.tangents.device(), Device::GPU);
+    auto cpu_t = mesh.tangents.to(Device::CPU);
+    auto tacc = cpu_t.accessor<float, 2>();
+    EXPECT_NEAR(tacc(0, 0), 1.0f, 1e-5f);
+    EXPECT_FLOAT_EQ(tacc(0, 3), 1.0f);
 }

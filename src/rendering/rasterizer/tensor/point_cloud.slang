@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../../../core/include/core/gpu_address.slangh"
 
 // Point-cloud rendering shared by the Metal and Vulkan tensor backends. Native
 // points are expanded to pixel-sized camera-facing quads because tensor raster
@@ -31,9 +32,11 @@ struct Parameters {
     Ptr<uint8_t, Access.ReadWrite> deleted;
     Ptr<float4, Access.ReadWrite> depthRgba;
     Ptr<float, Access.ReadWrite> linearDepth;
+    Ptr<float2, Access.Read> cropPolygon;
 #ifdef LFS_GPU_VULKAN
     Ptr<PointParameters, Access.Read> point;
 #else
+    uint64_t pointPadding;
     column_major float4x4 viewProjection;
     column_major float4x4 view;
     column_major float4x4 cropToLocal;
@@ -85,7 +88,7 @@ PointVertex pointVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     if ((flags & 512u) != 0u && p.deleted[source] != 0u)
         return rejectedPoint();
 
-    float3 world = float3(p.positions[source * 3u], p.positions[source * 3u + 1u], p.positions[source * 3u + 2u]);
+    float3 world = loadFloat3(p.positions, source);
     if (POINT.counts.x != 0u) {
         int node = (flags & 16u) != 0u ? p.transformIndices[source] : 0;
         node = clamp(node, 0, int(POINT.counts.x) - 1);
@@ -99,10 +102,28 @@ PointVertex pointVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     bool desaturate = false;
     if ((flags & 1u) != 0u) {
         const float3 local = mul(POINT.cropToLocal, float4(world, 1.0)).xyz;
-        const float3 radius = max(abs(POINT.cropMin.xyz), float3(1.0e-8));
-        const bool inside = (flags & 1024u) != 0u
-                                ? dot(local / radius, local / radius) <= 1.0
-                                : all(local >= POINT.cropMin.xyz) && all(local <= POINT.cropMax.xyz);
+        bool inside;
+        if ((flags & 1024u) != 0u) {
+            const float3 radius = max(abs(POINT.cropMin.xyz), float3(1.0e-8));
+            inside = dot(local / radius, local / radius) <= 1.0;
+        } else if ((flags & 4096u) != 0u) {
+            const uint count = uint(POINT.cropMin.y);
+            inside = abs(local.z) <= POINT.cropMin.x && count >= 3u;
+            if (inside) {
+                bool crossing = false;
+                float2 b = p.cropPolygon[count - 1u];
+                for (uint i = 0; i < count; ++i) {
+                    const float2 a = p.cropPolygon[i];
+                    if ((a.y > local.y) != (b.y > local.y) &&
+                        local.x < (b.x - a.x) * (local.y - a.y) / (b.y - a.y) + a.x)
+                        crossing = !crossing;
+                    b = a;
+                }
+                inside = crossing;
+            }
+        } else {
+            inside = all(local >= POINT.cropMin.xyz) && all(local <= POINT.cropMax.xyz);
+        }
         const bool visible = (flags & 2u) != 0u ? !inside : inside;
         if (!visible) {
             if ((flags & 4u) == 0u)
@@ -123,7 +144,7 @@ PointVertex pointVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     const float maxSize = float(POINT.counts.w);
     float diameter = clamp(2.0 * radiusPixels, 1.0, maxSize);
 
-    float3 color = saturate(float3(p.colors[source * 3u], p.colors[source * 3u + 1u], p.colors[source * 3u + 2u]));
+    float3 color = saturate(loadFloat3(p.colors, source));
     if (desaturate) {
         const float gray = dot(color, float3(0.299, 0.587, 0.114));
         color = lerp(color, float3(gray), 0.75);

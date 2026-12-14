@@ -48,6 +48,7 @@ namespace lfs::vis {
             params.grid_projection = desc.grid_projection;
             params.grid_view_projection = desc.grid_view_projection;
             params.grid_view_position = desc.grid_view_position;
+            params.grid_pivot = desc.grid_pivot;
             params.grid_plane = desc.grid_plane;
             params.grid_opacity = desc.grid_opacity;
             params.grid_orthographic = desc.grid_orthographic;
@@ -68,6 +69,11 @@ namespace lfs::vis {
             params.frustum_batches = desc.frustum_batches;
             params.mesh_view_projection = desc.mesh_view_projection;
             params.mesh_camera_position = desc.mesh_camera_position;
+            params.mesh_camera_backward = desc.mesh_camera_backward;
+            params.mesh_depth_view = desc.mesh_depth_view;
+            params.mesh_depth_view_min = desc.mesh_depth_view_min;
+            params.mesh_depth_view_max = desc.mesh_depth_view_max;
+            params.mesh_depth_grayscale = desc.mesh_depth_grayscale;
             params.mesh_items = desc.mesh_items;
             params.mesh_panels = desc.mesh_panels;
             params.environment = desc.environment;
@@ -84,6 +90,11 @@ namespace lfs::vis {
             auto temporal_frame = std::move(mesh_frame.temporal);
             params.mesh_view_projection = mesh_frame.view_projection;
             params.mesh_camera_position = mesh_frame.camera_position;
+            params.mesh_camera_backward = mesh_frame.camera_backward;
+            params.mesh_depth_view = mesh_frame.depth_view;
+            params.mesh_depth_view_min = mesh_frame.depth_view_min;
+            params.mesh_depth_view_max = mesh_frame.depth_view_max;
+            params.mesh_depth_grayscale = mesh_frame.depth_grayscale;
             params.mesh_items = std::move(mesh_frame.items);
             params.mesh_panels = std::move(mesh_frame.panels);
             params.environment = std::move(mesh_frame.environment);
@@ -351,7 +362,7 @@ namespace lfs::vis {
         desc.split_view.coordinate_extent = split.coordinate_extent;
         desc.split_view.background = split.background;
         const auto panel = [&](const VulkanSplitViewPanel& source, ViewportSplitPanel& dest, RenderTargetId target, size_t index) {
-            dest = {.target = target, .image = source.image, .start_position = source.start_position, .end_position = source.end_position, .normalize_x_to_panel = source.normalize_x_to_panel, .flip_y = source.flip_y, .spatial_filter = source.spatial_filter, .image_size = source.image_size, .allocation_size = source.allocation_size, .uv_scale = source.uv_scale, .uv_clamp_max = source.uv_clamp_max, .texcoord_scale = source.texcoord_scale, .texcoord_offset = source.texcoord_offset};
+            dest = {.target = target, .image = source.image, .start_position = source.start_position, .end_position = source.end_position, .normalize_x_to_panel = source.normalize_x_to_panel, .flip_y = source.flip_y, .spatial_filter = source.spatial_filter, .environment = source.environment, .image_size = source.image_size, .allocation_size = source.allocation_size, .uv_scale = source.uv_scale, .uv_clamp_max = source.uv_clamp_max, .texcoord_scale = source.texcoord_scale, .texcoord_offset = source.texcoord_offset};
             desc.scene_outputs.push_back({.target = target, .color = source.image, .size = source.image_size, .allocation_size = source.allocation_size, .generation = source.external_image_generation, .flip_y = source.flip_y});
             if (source.temporal_input) {
                 desc.split_temporal[index] = ViewportTemporalRequest{target, *source.temporal_input, source.temporal_settings, source.temporal_quality};
@@ -418,8 +429,34 @@ namespace lfs::vis {
             if (!restarted)
                 LOG_ERROR("Unable to restart dynamic rendering after viewport pre-render work: {}", context->lastError());
         }
-        if (ready)
+        if (!ready)
+            return;
+        if (!desc.capture_scene) {
             record(frame, desc);
+            return;
+        }
+        struct SceneCapture {
+            VulkanContext* context;
+            const VulkanContext::Frame* frame;
+        } capture{context, native};
+        context->requestSceneCapture();
+        impl_->params.scene_capture_context = &capture;
+        impl_->params.record_scene_capture = [](void* state, VkCommandBuffer command_buffer) {
+            const auto* scene = static_cast<const SceneCapture*>(state);
+            return scene->context->recordSceneCapture(command_buffer, *scene->frame);
+        };
+        const auto release_capture = [&] {
+            context->cancelSceneCaptureRequest();
+            impl_->params.scene_capture_context = nullptr;
+            impl_->params.record_scene_capture = nullptr;
+        };
+        try {
+            record(frame, desc);
+        } catch (...) {
+            release_capture();
+            throw;
+        }
+        release_capture();
     }
 
     void prepareViewportReference(GraphicsContext& graphics, ViewRenderState& view, bool export_locked, bool resize_deferring) {

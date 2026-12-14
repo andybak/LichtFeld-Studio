@@ -107,6 +107,8 @@ def _install_lf_stub(monkeypatch):
     lf_stub.read_checkpoint_params = lambda _path: object()
     lf_stub.load_file = lambda *_args, **_kwargs: None
     lf_stub.load_config_file = lambda *_args, **_kwargs: None
+    lf_stub.shaders = SimpleNamespace(list=lambda: [])
+    lf_stub.io = SimpleNamespace(inspect_project_details=lambda _path, **_kwargs: SimpleNamespace(chapters=[]))
     lf_stub._test_state = state
     monkeypatch.setitem(sys.modules, "lichtfeld", lf_stub)
 
@@ -132,6 +134,15 @@ def panel_module(monkeypatch):
     controller = getattr(controller_module, "_controller", None)
     if controller is not None:
         _stop_gallery_controller(controller)
+
+def _no_shaders_to_publish(monkeypatch, lf):
+    """Publish reviews warn about user shaders the upload leaves out; these projects have none."""
+    monkeypatch.setattr(lf, "shaders", SimpleNamespace(list=lambda: []), raising=False)
+    if not hasattr(lf, "io"):
+        monkeypatch.setattr(lf, "io", SimpleNamespace(), raising=False)
+    monkeypatch.setattr(lf.io, "inspect_project_details",
+                        lambda *_args, **_kwargs: SimpleNamespace(chapters=[]), raising=False)
+
 
 def _stop_gallery_controller(controller):
     """Stop fixture-owned timers after the singleton's test lifetime."""
@@ -3350,7 +3361,7 @@ def test_missing_thumbnails_use_the_project_icon(panel_module):
     rcss = (root / "src/visualizer/gui/rmlui/resources/asset_manager.rcss").read_text()
     theme = (root / "src/visualizer/gui/rmlui/resources/asset_manager.theme.rcss").read_text()
     assert 'data-if="asset.shows_placeholder"' in rml
-    assert rml.count('../icon/scene/splat.png') == 3  # gallery, list, and quick look
+    assert rml.count('../icon/lichtfeld.png') == 3  # gallery, list, and quick look
     assert "{{asset.placeholder_label}}" not in rml
     assert "{{quick_look_placeholder}}" not in rml
     assert ".asset-thumbnail-placeholder > img" in rcss
@@ -4010,6 +4021,7 @@ def test_publish_review_keeps_the_entered_details_for_the_next_attempt(panel_mod
     monkeypatch.setattr(panel_module.lf.ui, "set_panel_enabled", lambda *_args: None, raising=False)
     monkeypatch.setattr(panel_module.lf.ui, "request_redraw", lambda: None, raising=False)
     monkeypatch.setattr(panel_module.lf, "project_poll_write", lambda: {"path": ""}, raising=False)
+    _no_shaders_to_publish(monkeypatch, gallery_file_panel.lf)
     review = gallery_file_panel.GalleryFilePanel()
     review.show(controller=controller, asset=index.get_asset_dict(project_id), scene=None, action="publish",
                 fields={"title": "project-a", "description": "", "upload_format": "sog"})
@@ -4507,7 +4519,8 @@ def test_P13_inspector_follows_project_selection_and_closes_when_selection_is_cl
     assert ".asset-shell.inspector-expanded.is-medium .inspector-resize-handle { display: block; }" in rcss
     vertical_handle_rule = rcss.split(".inspector-resize-handle {", 1)[1].split("}", 1)[0]
     assert "width: 8dp;" in vertical_handle_rule
-    assert "margin-left: -4dp; margin-right: -4dp;" in vertical_handle_rule
+    # The results scrollbar runs along the inspector edge; the grab area must not cover it.
+    assert "margin-left: 0; margin-right: -8dp;" in vertical_handle_rule
     assert ".asset-shell.is-narrow .inspector-resize-handle, .asset-shell.is-compact .inspector-resize-handle { display: none; }" in rcss
     side_inspector_rule = rcss.split(
         ".asset-shell.is-wide .asset-inspector, .asset-shell.is-medium .asset-inspector {",
@@ -4705,8 +4718,8 @@ def test_scope_and_filter_controls_are_above_results():
     assert root.find('.//*[@id="asset-sidebar"]') is None
     assert root.find('.//*[@data-resize="navigator"]') is None
 
-@pytest.mark.parametrize('size,expected', [(0, '0.0 B'), (9, '9.0 B'), (10, '10 B'), (1024, '1.0 KB'),
-    (137114, '134 KB'), (10 * 1024, '10 KB'), (1024**2, '1.0 MB'), (42 * 1024**2, '42 MB'), (1024**3, '1.0 GB')])
+@pytest.mark.parametrize('size,expected', [(0, '0.0 B'), (9, '9.0 B'), (10, '10 B'), (999, '999 B'), (1000, '1.0 KB'),
+    (137114, '137 KB'), (10 * 1000, '10 KB'), (1000**2, '1.0 MB'), (42 * 1000**2, '42 MB'), (1000**3, '1.0 GB'), (281213248, '281 MB')])
 def test_A4_adaptive_sizes_match_overlay_cards_and_info(panel_module, monkeypatch, size, expected):
     from lfs_plugins.asset_format import format_size
     from lfs_plugins.gallery_transfer_ui import transfer_rows
@@ -5026,7 +5039,7 @@ def test_info_poster_is_inserted_updated_and_released(
     assert thumbnail.properties["flex-basis"] == f"{expected_height:.2f}dp"
     placeholder = thumbnail.children[0]
     assert placeholder.properties["display"] == "none"
-    assert thumbnail.children[0].children[0].attributes["src"] == "../icon/scene/splat.png"
+    assert thumbnail.children[0].children[0].attributes["src"] == "../icon/lichtfeld.png"
     assert panel._sync_info_thumbnail(doc) is False
     source = panel._info_thumbnail_source
     panel._selected_asset_ids.clear()

@@ -7,19 +7,24 @@
 #include "core/alloc_counter.hpp"
 #include "core/camera.hpp"
 #include "core/cuda/memory_arena.hpp"
+#include "core/cuda/sh_layout.cuh"
 #include "core/cuda/vmm_device_buffer.hpp"
 #include "core/environment.hpp"
+#include "core/image_io.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor_backend.hpp"
 #include "core/tensor_cuda_interop.hpp"
 #include "core/tensor_upload.hpp"
 #include "cuda_backend_test.hpp"
 #include "fast_raster_test_helpers.hpp"
 #include "gsplat_raster_test_helpers.hpp"
+#include "lfs/training/ops/registry.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "training/components/ppisp.hpp"
+#include "training/depth_anchor/depth_anchor_cache.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/depth_loss.hpp"
 #include "training/kernels/normal_consistency_loss.hpp"
@@ -31,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -716,7 +722,7 @@ TEST_F(GsplatRasterizerTest, GutModeSteadyStateAllocs) {
 }
 
 // gut/gsplat forward+backward with default quant ON + sh_degree>0.
-// Saves dequant temp in ctx so backward does not dtype-abort on q16 codes.
+// Forward and backward retain the resident q16 storage.
 class GsplatRasterizerQuantTest : public lfs::test::GsplatBackendTest {};
 
 TEST_F(GsplatRasterizerQuantTest, GutForwardBackwardWithDefaultQuantAndShDegree) {
@@ -761,10 +767,9 @@ TEST_F(GsplatRasterizerQuantTest, GutForwardBackwardWithDefaultQuantAndShDegree)
         /*use_gut=*/true);
     ASSERT_TRUE(result.has_value()) << result.error();
     auto& [output, ctx] = *result;
-    // ctx must hold float dequant, not raw Float16 codes.
     ASSERT_TRUE(ctx.shN.is_valid());
-    EXPECT_EQ(ctx.shN.dtype(), DataType::Float32)
-        << "backward requires float dequant temp in ctx under q16";
+    EXPECT_EQ(ctx.shN.dtype(), DataType::Float16);
+    EXPECT_EQ(ctx.shN.data_ptr(), splat.shN().data_ptr());
 
     auto grad_image = Tensor::ones_like(output.image);
     auto grad_alpha = Tensor::zeros_like(output.alpha);
@@ -943,6 +948,225 @@ TEST_F(GsplatRasterizerEdgeScores, GutAndFastGsHavePositiveScoreCorrelation) {
     ASSERT_GT(fast_variance, 0.0f);
     const float correlation = covariance / std::sqrt(gut_variance * fast_variance);
     EXPECT_GT(correlation, 0.75f);
+}
+
+namespace {
+    // Splats whose scales lie in [e^log_scale, e^(log_scale + 1.53)], in front of make_camera (f = 500, depth 2.7
+    // to 3.3), so their screen sigma is about 167 times the scale.
+    std::unique_ptr<SplatData> make_mixed_size_splat(int n, float log_scale, float log_scale_span) {
+        std::vector<float> means, sh0, scaling, rotation, opacity;
+        uint32_t s = 0x5EED3940u;
+        auto rnd = [&]() {
+            s = s * 1664525u + 1013904223u;
+            return static_cast<float>(s >> 8) * (1.0f / 16777216.0f);
+        };
+        for (int i = 0; i < n; ++i) {
+            means.insert(means.end(), {rnd() * 0.5f - 0.25f, rnd() * 0.34f - 0.17f, rnd() * 0.6f - 0.3f});
+            sh0.insert(sh0.end(), {rnd() * 0.8f + 0.1f, rnd() * 0.8f + 0.1f, rnd() * 0.8f + 0.1f});
+            const float base = log_scale + log_scale_span * rnd();
+            scaling.insert(scaling.end(), {base + rnd() * 0.6f, base + rnd() * 0.6f, base + rnd() * 0.6f});
+            rotation.insert(rotation.end(), {0.7f + rnd(), rnd() * 0.4f - 0.2f, rnd() * 0.4f - 0.2f, rnd() * 0.4f - 0.2f});
+            opacity.push_back(0.5f + rnd() * 2.0f);
+        }
+        const auto rows = static_cast<size_t>(n);
+        return std::make_unique<SplatData>(
+            0, Tensor::from_vector(means, {rows, 3}, Device::CUDA), Tensor::from_vector(sh0, {rows, 1, 3}, Device::CUDA),
+            Tensor::zeros({rows, 0, 3}, Device::CUDA), Tensor::from_vector(scaling, {rows, 3}, Device::CUDA),
+            Tensor::from_vector(rotation, {rows, 4}, Device::CUDA), Tensor::from_vector(opacity, {rows}, Device::CUDA), 1.0f);
+    }
+
+    double mean_abs_diff(const Tensor& a, const Tensor& b) {
+        const auto ac = a.cpu();
+        const auto bc = b.cpu();
+        EXPECT_EQ(ac.numel(), bc.numel());
+        double sum = 0.0;
+        for (size_t i = 0; i < ac.numel(); ++i)
+            sum += std::abs(static_cast<double>(ac.ptr<float>()[i]) - bc.ptr<float>()[i]);
+        return sum / static_cast<double>(ac.numel());
+    }
+
+    double image_sum(const Tensor& image) {
+        const auto host = image.cpu();
+        double sum = 0.0;
+        for (size_t i = 0; i < host.numel(); ++i)
+            sum += host.ptr<float>()[i];
+        return sum;
+    }
+
+    // A single splat; scales and quaternion as given, opacity logit 0.
+    SplatData make_single_splat(const std::array<float, 3>& mean, const std::array<float, 3>& log_scales,
+                                const std::array<float, 4>& quat) {
+        return SplatData(0, Tensor::from_vector({mean[0], mean[1], mean[2]}, {1, 3}, Device::CUDA),
+                         Tensor::full({1, 1, 3}, .5f, Device::CUDA), Tensor::zeros({1, 0, 3}, Device::CUDA),
+                         Tensor::from_vector({log_scales[0], log_scales[1], log_scales[2]}, {1, 3}, Device::CUDA),
+                         Tensor::from_vector({quat[0], quat[1], quat[2], quat[3]}, {1, 4}, Device::CUDA),
+                         Tensor::from_vector({0.f}, {1}, Device::CUDA), 1.f);
+    }
+} // namespace
+
+// GUT with the mip filter against FastGS with the filter, by splat size. The GUT kernel is the 3D Gaussian along
+// each pixel ray, FastGS splats the EWA 2D Gaussian, so the two never agree exactly; the filter must bring GUT
+// clearly closer to FastGS's filtered image than GUT ignoring the setting, most of all for sub-pixel splats.
+TEST_F(GsplatRasterizerTest, GutMipFilterMatchesFastGsMipFilter) {
+    auto camera = make_camera(96, 64);
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+    auto compare = [&](SplatData& model) {
+        auto render = [&](const bool gut, const bool mip_filter) {
+            auto output = gut ? gsplat_rasterize(camera, model, bg, 1.0f, mip_filter, GsplatRenderMode::RGB, true)
+                              : fast_rasterize(camera, model, bg, mip_filter);
+            return output.image.clone();
+        };
+        const auto fast_mip = render(false, true);
+        return std::array{mean_abs_diff(render(false, false), render(true, false)),
+                          mean_abs_diff(fast_mip, render(true, true)), mean_abs_diff(fast_mip, render(true, false))};
+    };
+    auto mixed = make_mixed_size_splat(400, -8.0f, 4.0f);
+    const auto [plain, filtered, ignored] = compare(*mixed);
+    std::cout << "mean |fastgs - gsplat|: plain=" << plain << " mip=" << filtered << " mip ignored=" << ignored << std::endl;
+    EXPECT_LE(filtered, plain);
+    EXPECT_GT(ignored, 2.0 * filtered);
+    for (float log_scale = -8.0f; log_scale < -2.5f; log_scale += 1.0f) {
+        auto band = make_mixed_size_splat(400, log_scale, 0.93f);
+        const auto [band_plain, band_filtered, band_ignored] = compare(*band);
+        const double sigma_px = 500.0 / 3.0 * std::exp(log_scale);
+        std::cout << "sigma " << sigma_px << " to " << sigma_px * std::exp(1.53) << " px: plain=" << band_plain
+                  << " mip=" << band_filtered << " mip ignored=" << band_ignored << std::endl;
+        EXPECT_LE(band_filtered, band_ignored) << "sigma from " << sigma_px << " px";
+        if (sigma_px * std::exp(1.53) < 2.0)
+            EXPECT_LE(2.0 * band_filtered, band_ignored) << "sigma from " << sigma_px << " px";
+    }
+}
+
+// What the filter is for: a sub-pixel splat moved across a pixel. Without the filter the pixel grid samples its
+// narrow kernel and the rendered sum swings with the offset; with it the swing shrinks to that of FastGS's filter
+// (a sampled Gaussian of variance v swings about 4 exp(-2 pi^2 v), 6 % at v = 0.35^2 + 0.1 px^2) and the sums match.
+TEST_F(GsplatRasterizerTest, GutMipFilterKeepsSubPixelSplatSumAcrossOffsets) {
+    auto camera = make_camera(16, 16); // f = 500, principal point (8, 8), splat depth 3
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+    const float log_scale = std::log(0.35f * 3.f / 500.f); // sigma 0.35 px
+    std::vector<double> plain, filtered, fast;
+    for (int k = 0; k < 8; ++k) {
+        const float offset_px = 0.125f * static_cast<float>(k);
+        auto splat = make_single_splat({offset_px * 3.f / 500.f, 0.25f * 3.f / 500.f, 0.f},
+                                       {log_scale, log_scale, log_scale}, {1.f, 0.f, 0.f, 0.f});
+        plain.push_back(image_sum(gsplat_rasterize(camera, splat, bg, 1.f, false, GsplatRenderMode::RGB, true).image));
+        filtered.push_back(image_sum(gsplat_rasterize(camera, splat, bg, 1.f, true, GsplatRenderMode::RGB, true).image));
+        fast.push_back(image_sum(fast_rasterize(camera, splat, bg, true).image));
+    }
+    auto swing = [](const std::vector<double>& v) {
+        const auto [lo, hi] = std::minmax_element(v.begin(), v.end());
+        return (*hi - *lo) / *hi;
+    };
+    std::cout << "sum swing over offsets: plain=" << swing(plain) << " mip=" << swing(filtered)
+              << " fastgs mip=" << swing(fast) << std::endl;
+    EXPECT_GT(swing(plain), 0.1);
+    EXPECT_LT(swing(filtered), 0.08);
+    EXPECT_LT(4.0 * swing(filtered), swing(plain));
+    for (size_t k = 0; k < fast.size(); ++k)
+        EXPECT_NEAR(filtered[k] / fast[k], 1.0, 0.02) << "offset " << 0.125 * static_cast<double>(k) << " px";
+}
+
+// Gradients with the filter on against central differences of the rendered, weighted image. The backward holds the
+// per-camera world variance sigma2 and the opacity compensation c constant, so the comparison removes what flows
+// through them: numeric = FD(loss) - dL/dc * FD(c) - dL/dsigma2 * FD(sigma2). dL/dc follows from the opacity
+// (the loss sees c only through sigmoid(o) * c), and dL/dsigma2 from the scales (it adds to every squared scale):
+// dL/dsigma2 = sum_i (FD_i(loss) - dL/dc * FD_i(c)) / (2 s_i^2) over the log scales i.
+TEST_F(GsplatRasterizerTest, GutMipFilterGradientsMatchFiniteDifferences) {
+    constexpr size_t w = 64, h = 64;
+    auto camera = make_camera(w, h); // f = 500
+    const std::array<float, 3> log_scales = {-5.5f, -6.2f, -4.8f};
+    auto splat = make_single_splat({.02f, -.015f, .3f}, log_scales, {1.f, .08f, -.05f, .3f});
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+
+    // Pixels near the 1/255 alpha cut get no weight: a step of the mean moves the cut across pixels, and the steps
+    // in the rendered sum would swamp the central differences. Weighted pixels keep alpha above 8/255.
+    const auto alpha0 = gsplat_rasterize(camera, splat, bg, 1.f, true, GsplatRenderMode::RGB, true).alpha.cpu();
+    std::vector<float> weights(3 * w * h);
+    for (size_t i = 0; i < weights.size(); ++i)
+        weights[i] = alpha0.ptr<float>()[i % (w * h)] > 8.f / 255.f
+                         ? std::sin(0.37f * static_cast<float>(i % w) + 0.23f * static_cast<float>(i / w % h) +
+                                    static_cast<float>(i / (w * h)))
+                         : 0.f;
+    const auto grad_image = Tensor::from_vector(weights, {3, h, w}, Device::CUDA);
+    auto objective = [&]() {
+        const auto image = gsplat_rasterize(camera, splat, bg, 1.f, true, GsplatRenderMode::RGB, true).image.cpu();
+        double sum = 0.0;
+        for (size_t i = 0; i < weights.size(); ++i)
+            sum += static_cast<double>(weights[i]) * image.ptr<float>()[i];
+        return sum;
+    };
+    auto mip_terms = [&]() {
+        auto result = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, true, GsplatRenderMode::RGB, true);
+        EXPECT_TRUE(result.has_value());
+        std::array<float, 2> values{};
+        EXPECT_NE(result->second.dilations_ptr, nullptr);
+        EXPECT_EQ(cudaMemcpy(&values[0], result->second.compensations_ptr, sizeof(float), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_EQ(cudaMemcpy(&values[1], result->second.dilations_ptr, sizeof(float), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        release_ctx_arena(result->second);
+        return values;
+    };
+    auto central_difference = [&](Tensor& param, const size_t j, auto&& f, const float eps = 1e-3f) {
+        const float original = param.cpu().ptr<float>()[j];
+        float v = original + eps;
+        EXPECT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+        const double plus = f();
+        v = original - eps;
+        EXPECT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+        const double minus = f();
+        EXPECT_EQ(cudaMemcpy(param.ptr<float>() + j, &original, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+        return (plus - minus) / (2.0 * eps);
+    };
+    auto compensation = [&]() { return static_cast<double>(mip_terms()[0]); };
+    auto sigma2 = [&]() { return static_cast<double>(mip_terms()[1]); };
+    const double compensation0 = compensation();
+    // Near the optical axis sigma2 is 0.1 px^2 at depth 3.3 and f = 500 (forward differences: 0.5 % slack).
+    const double expected_sigma2 = 0.1 * (3.3 / 500.0) * (3.3 / 500.0);
+    EXPECT_NEAR(sigma2(), expected_sigma2, 5e-3 * expected_sigma2);
+    EXPECT_LT(compensation0, 0.99);
+
+    AdamConfig cfg;
+    cfg.initial_capacity = 1;
+    AdamOptimizer opt(splat, cfg);
+    opt.allocate_gradients(1);
+    auto result = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, true, GsplatRenderMode::RGB, true);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    gsplat_rasterize_backward(result->second, grad_image, Tensor::zeros_like(result->first.alpha), splat, opt);
+
+    const double numeric_opacity = central_difference(splat.opacity_raw(), 0, objective);
+    std::cout << "opacity: analytic " << opt.get_grad(ParamType::Opacity).cpu().ptr<float>()[0] << ", numeric "
+              << numeric_opacity << "; sigma2 " << sigma2() << " (expected " << expected_sigma2 << "), c " << compensation0
+              << std::endl;
+    EXPECT_NEAR(opt.get_grad(ParamType::Opacity).cpu().ptr<float>()[0], numeric_opacity, 1e-3 * std::abs(numeric_opacity));
+    const double dloss_dcompensation = 2.0 * numeric_opacity / compensation0; // sigmoid(0) / sigmoid'(0) = 2
+    double dloss_dsigma2 = 0.0;
+    std::array<double, 3> scale_numeric{};
+    for (size_t j = 0; j < 3; ++j) {
+        scale_numeric[j] = central_difference(splat.scaling_raw(), j, objective) -
+                           dloss_dcompensation * central_difference(splat.scaling_raw(), j, compensation);
+        dloss_dsigma2 += scale_numeric[j] / (2.0 * std::exp(2.0 * log_scales[j]));
+    }
+    auto check = [&](ParamType type, const size_t j, const double numeric, const char* name) {
+        const float analytic = opt.get_grad(type).cpu().ptr<float>()[j];
+        std::cout << name << " " << j << ": analytic " << analytic << ", numeric " << numeric << std::endl;
+        // The floor is float noise: the ray distance cancels |o - mu| / s ~ 800 down to a few units.
+        EXPECT_NEAR(analytic, numeric, 5e-3 + .05 * std::abs(numeric)) << name << " component " << j;
+    };
+    for (size_t j = 0; j < 3; ++j)
+        check(ParamType::Scaling, j, scale_numeric[j], "log scale");
+    for (size_t j = 0; j < 4; ++j)
+        check(ParamType::Rotation, j,
+              central_difference(splat.rotation_raw(), j, objective) -
+                  dloss_dcompensation * central_difference(splat.rotation_raw(), j, compensation),
+              "rotation");
+    constexpr float mean_step = 2.5e-4f; // 0.04 px: the filtered splat is only 0.4 px wide along its thinnest axis
+    for (size_t j = 0; j < 3; ++j)
+        check(ParamType::Means, j,
+              central_difference(splat.means(), j, objective, mean_step) -
+                  dloss_dcompensation * central_difference(splat.means(), j, compensation, mean_step) -
+                  dloss_dsigma2 * central_difference(splat.means(), j, sigma2, mean_step),
+              "mean");
 }
 
 // These count checks do not allocate tensors or call CUDA.
@@ -1166,7 +1390,7 @@ TEST_F(GsplatRasterizerTest, ForwardWritesChwAndBackwardIsStable) {
     }
 }
 
-void run_gut_from_world_parity(Camera& camera, const char* dump_env, const char* ref_env) {
+void run_gut_from_world_parity(Camera& camera, const char* dump_env, const char* ref_env, const bool mip_filter = false) {
     lfs::test::GsplatTestRenderer renderer;
     constexpr int kN = 50000;
     auto splat = make_parity_splat(kN, 0xC0FFEE01u);
@@ -1183,7 +1407,7 @@ void run_gut_from_world_parity(Camera& camera, const char* dump_env, const char*
     Tensor image0, image1, alpha0, alpha1;
     auto run_once = [&](Tensor& image_out, Tensor& alpha_out) {
         auto r = renderer.gsplat_rasterize_forward(
-            camera, *splat, bg, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB,
+            camera, *splat, bg, 0, 0, 0, 0, 1.0f, mip_filter, GsplatRenderMode::RGB,
             /*use_gut=*/true);
         ASSERT_TRUE(r.has_value()) << r.error();
         auto output = std::move(r->first);
@@ -1283,6 +1507,16 @@ TEST_F(GsplatRasterizerTest, GutFromWorldFisheyeGradParity) {
     constexpr int kH = 64;
     auto camera = make_fisheye_camera(kW, kH);
     run_gut_from_world_parity(camera, "GUT_FISHEYE_GRAD_DUMP", "GUT_FISHEYE_GRAD_REF");
+}
+
+TEST_F(GsplatRasterizerTest, GutFromWorldMipFilterGradParity) {
+    auto camera = make_camera(96, 64);
+    run_gut_from_world_parity(camera, "GUT_MIP_GRAD_DUMP", "GUT_MIP_GRAD_REF", true);
+}
+
+TEST_F(GsplatRasterizerTest, GutFromWorldFisheyeMipFilterGradParity) {
+    auto camera = make_fisheye_camera(96, 64);
+    run_gut_from_world_parity(camera, "GUT_FISHEYE_MIP_GRAD_DUMP", "GUT_FISHEYE_MIP_GRAD_REF", true);
 }
 
 namespace {
@@ -2267,6 +2501,239 @@ TEST_F(GsplatRasterizerTest, GeometryAnchorsAndDepthNormalsFollowCameraRays) {
     }
 }
 
+class DepthAnchorSetupTest : public ::testing::Test {
+protected:
+    std::filesystem::path directory;
+    Tensor means;
+
+    auto geometry() const { return lfs::training::training_ops(lfs::core::default_gpu_backend()).geometry; }
+
+    void SetUp() override {
+        if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend()) || !geometry())
+            GTEST_SKIP() << "Training geometry backend unavailable";
+        directory = std::filesystem::temp_directory_path() /
+                    ("lfs_anchor_setup_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(directory);
+        means = Tensor::from_vector({0.f, 0.f, 2.f}, {1, 3}, Device::GPU);
+    }
+
+    void TearDown() override { std::filesystem::remove_all(directory); }
+
+    std::shared_ptr<Camera> camera(const std::filesystem::path& depth_path) {
+        auto rotation = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CPU);
+        auto cam = std::make_shared<Camera>(
+            rotation, Tensor::zeros({3}, Device::CPU), 50, 50, 32, 24, Tensor(), Tensor(),
+            lfs::core::CameraModelType::PINHOLE, "view.png", std::filesystem::path{}, std::filesystem::path{},
+            64, 48, 0, 0, depth_path);
+        cam->set_image_dimensions(64, 48);
+        return cam;
+    }
+};
+
+TEST_F(DepthAnchorSetupTest, FingerprintTracksDepthContentWithPreservedMetadata) {
+    const auto path = directory / "view.png";
+    std::vector<std::uint16_t> prior(64 * 48, 100);
+    ASSERT_TRUE(save_png(path, prior.data(), 64, 48, 1, 16, 0));
+    const auto cam = camera(path);
+    const auto original = computeAnchorFingerprint(means, {cam});
+    const auto size = std::filesystem::file_size(path);
+    const auto mtime = std::filesystem::last_write_time(path);
+    prior[100] = 200;
+    ASSERT_TRUE(save_png(path, prior.data(), 64, 48, 1, 16, 0));
+    std::filesystem::last_write_time(path, mtime);
+    ASSERT_EQ(std::filesystem::file_size(path), size);
+    EXPECT_NE(computeAnchorFingerprint(means, {cam}), original);
+}
+
+TEST_F(DepthAnchorSetupTest, FingerprintTracksObservedGeometry) {
+    const auto path = directory / "view.png";
+    std::ofstream(path) << "depth";
+    const auto cam = camera(path);
+    cam->set_sfm_observations({{0.f, 0.f, 0.f, 0.f, 2.f}});
+    const auto original = computeAnchorFingerprint(means, {cam});
+    cam->set_sfm_observations({{0.f, 0.f, 0.f, 0.f, 4.f}});
+    EXPECT_NE(computeAnchorFingerprint(means, {cam}), original);
+}
+
+TEST_F(DepthAnchorSetupTest, FingerprintTracksSeedGeometryAndPreservesDeviceParity) {
+    const auto path = directory / "view.png";
+    std::ofstream(path) << "depth";
+    const auto cam = camera(path);
+    const auto original = computeAnchorFingerprint(means, {cam});
+    EXPECT_EQ(computeAnchorFingerprint(means.cpu(), {cam}), original);
+    const auto changed = Tensor::from_vector({0.f, 0.f, 4.f}, {1, 3}, Device::CUDA);
+    const auto sidecar = depthAnchorSidecarPath({cam});
+    ASSERT_TRUE(writeDepthAnchorSidecar(sidecar, {}, original));
+    EXPECT_NE(computeAnchorFingerprint(changed, {cam}), original);
+    EXPECT_FALSE(readDepthAnchorSidecar(sidecar, computeAnchorFingerprint(changed, {cam})));
+    EXPECT_TRUE(readDepthAnchorSidecar(sidecar, computeAnchorFingerprint(means, {cam})));
+}
+
+TEST_F(DepthAnchorSetupTest, UnreadableDepthCannotReuseOrPublishSidecar) {
+    const auto path = directory / "missing.png";
+    const auto cam = camera(path);
+    const auto fingerprint = computeAnchorFingerprint(means, {cam});
+    const auto sidecar = depthAnchorSidecarPath({cam});
+    EXPECT_FALSE(writeDepthAnchorSidecar(sidecar, {}, fingerprint));
+    std::ofstream(sidecar) << R"({"schema_version":0,"fingerprint":"0000000000000000","anchors":{}})";
+    EXPECT_FALSE(readDepthAnchorSidecar(sidecar, fingerprint));
+}
+
+TEST_F(DepthAnchorSetupTest, FingerprintAndSidecarPreserveUnchangedInputs) {
+    const auto path = directory / "view.png";
+    std::ofstream(path) << "depth";
+    const auto cam = camera(path);
+    const auto original = computeAnchorFingerprint(means, {cam});
+    EXPECT_EQ(computeAnchorFingerprint(means, {nullptr, camera({}), cam}), original);
+    EXPECT_EQ(computeAnchorFingerprint(means, {camera(path)}), original);
+    const auto copy = directory / "copy.png";
+    std::filesystem::copy_file(path, copy);
+    std::filesystem::last_write_time(copy, std::filesystem::last_write_time(path));
+    EXPECT_EQ(computeAnchorFingerprint(means, {camera(copy)}), original);
+
+    kernels::DepthAnchor anchor;
+    anchor.valid = true;
+    anchor.model = 1;
+    anchor.scale = 3.25f;
+    anchor.shift = 0.5f;
+    anchor.floor = 0.01f;
+    anchor.corr = 0.98f;
+    anchor.samples = 250;
+    anchor.depth = {true, 3.25f, 0.5f, 0.98f, 250};
+    const auto sidecar = depthAnchorSidecarPath({cam});
+    ASSERT_TRUE(writeDepthAnchorSidecar(sidecar, {{cam->image_name(), anchor}}, original));
+    const auto cached = readDepthAnchorSidecar(sidecar, original);
+    ASSERT_TRUE(cached);
+    ASSERT_EQ(cached->size(), 1);
+    const auto& actual = cached->at(cam->image_name());
+    EXPECT_EQ(actual.valid, anchor.valid);
+    EXPECT_EQ(actual.model, anchor.model);
+    EXPECT_EQ(actual.scale, anchor.scale);
+    EXPECT_EQ(actual.shift, anchor.shift);
+    EXPECT_EQ(actual.floor, anchor.floor);
+    EXPECT_EQ(actual.corr, anchor.corr);
+    EXPECT_EQ(actual.samples, anchor.samples);
+    EXPECT_EQ(actual.depth.valid, anchor.depth.valid);
+    EXPECT_EQ(actual.depth.scale, anchor.depth.scale);
+    EXPECT_EQ(actual.depth.shift, anchor.depth.shift);
+    EXPECT_EQ(actual.depth.corr, anchor.depth.corr);
+    EXPECT_EQ(actual.depth.samples, anchor.depth.samples);
+    auto mismatch = original;
+    ++mismatch.hash;
+    EXPECT_FALSE(readDepthAnchorSidecar(sidecar, mismatch));
+    mismatch = original;
+    ++mismatch.version;
+    EXPECT_FALSE(readDepthAnchorSidecar(sidecar, mismatch));
+    std::ofstream(sidecar) << "{invalid";
+    EXPECT_FALSE(readDepthAnchorSidecar(sidecar, original));
+}
+
+TEST_F(DepthAnchorSetupTest, FingerprintStillTracksMetadataAndPose) {
+    const auto path = directory / "view.png";
+    std::ofstream(path) << "depth";
+    const auto cam = camera(path);
+    const auto original = computeAnchorFingerprint(means, {cam});
+    const auto mtime = std::filesystem::last_write_time(path);
+    std::filesystem::last_write_time(path, mtime + std::chrono::seconds(1));
+    EXPECT_NE(computeAnchorFingerprint(means, {cam}), original);
+    std::filesystem::last_write_time(path, mtime);
+    cam->translate(Tensor::from_vector({1.f, 0.f, 0.f}, {3}, Device::CPU));
+    EXPECT_NE(computeAnchorFingerprint(means, {cam}), original);
+}
+
+TEST_F(DepthAnchorSetupTest, DamagedDepthPropagatesDecodeError) {
+    const auto path = directory / "view.tiff";
+    std::ofstream(path) << "not an image\n";
+    auto cam = camera(path);
+    // The caller must receive the decoder error after the fit workers have joined.
+    EXPECT_THROW((void)computeRawDepthAnchors(*geometry(), means, {cam}, -1, 0), std::exception);
+}
+
+TEST_F(DepthAnchorSetupTest, ProgressFailurePropagatesWithIdleWorkers) {
+    const auto path = directory / "view.png";
+    std::vector<std::uint16_t> prior(64 * 48, 0);
+    ASSERT_TRUE(save_png(path, prior.data(), 64, 48, 1, 16, 1));
+    auto cam = camera(path);
+    EXPECT_THROW((void)computeRawDepthAnchors(*geometry(), means, {cam}, -1, 0,
+                                              [](std::size_t, std::size_t) { throw std::runtime_error("progress failed"); }),
+                 std::runtime_error);
+}
+
+TEST_F(DepthAnchorSetupTest, MissingAndZeroDepthRemainEmpty) {
+    EXPECT_TRUE(computeRawDepthAnchors(*geometry(), means, {nullptr, camera({})}, -1, 0).empty());
+    const auto path = directory / "view.png";
+    std::vector<std::uint16_t> prior(64 * 48, 0);
+    ASSERT_TRUE(save_png(path, prior.data(), 64, 48, 1, 16, 1));
+    std::size_t calls = 0;
+    EXPECT_TRUE(computeRawDepthAnchors(*geometry(), means, {nullptr, camera({}), camera(path)}, -1, 0,
+                                       [&](std::size_t completed, std::size_t total) {
+                                           EXPECT_EQ(completed, 1);
+                                           EXPECT_EQ(total, 1);
+                                           ++calls;
+                                       })
+                    .empty());
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(computeRawDepthAnchors(*geometry(), Tensor(), {camera(path)}, -1, 0).empty());
+}
+
+// The anchor must come from the surface the camera sees. The sparse cloud also holds points behind that surface on
+// the same rays; fitting the prior against them made every target too far. Here the hidden points are the
+// majority, so an anchor fitted against the whole cloud lands on them (shift near 3) instead of the surface.
+TEST(DepthAnchorFit, UsesOnlyThePointsTheCameraObserved) {
+    const auto* geometry = lfs::training::training_ops(lfs::core::default_gpu_backend()).geometry;
+    if (!geometry)
+        GTEST_SKIP() << "No geometry training ops on the default GPU backend";
+    constexpr int width = 64;
+    constexpr int height = 48;
+    constexpr float focal = 50.0f;
+    const auto surface_depth = [](const float u) { return 2.0f + 2.0f * u / width; };
+
+    const auto directory = std::filesystem::temp_directory_path() / "lfs_depth_anchor_visible";
+    std::filesystem::create_directories(directory);
+    const auto depth_path = directory / "view.png";
+    std::vector<std::uint16_t> prior(static_cast<size_t>(width) * height);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            prior[static_cast<size_t>(y) * width + x] =
+                static_cast<std::uint16_t>(std::lround(surface_depth(x + 0.5f) / 10.0f * 65535.0f));
+    ASSERT_TRUE(lfs::core::save_png(depth_path, prior.data(), width, height, 1, 16, 1));
+
+    auto R = Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1}, {3, 3}, Device::CPU);
+    auto T = Tensor::zeros({3}, Device::CPU);
+    auto camera = std::make_shared<lfs::core::Camera>(
+        R, T, focal, focal, width / 2.0f, height / 2.0f, Tensor(), Tensor(), lfs::core::CameraModelType::PINHOLE,
+        "view.png", std::filesystem::path{}, std::filesystem::path{}, width, height, 0, 0, depth_path);
+    camera->set_image_dimensions(width, height);
+
+    std::vector<lfs::core::Camera::SfmObservation> observations;
+    std::vector<float> cloud;
+    for (int y = 1; y < height; y += 2) {
+        for (int x = 1; x < width; x += 2) {
+            const float u = x + 0.5f;
+            const float v = y + 0.5f;
+            const float rx = (u - width / 2.0f) / focal;
+            const float ry = (v - height / 2.0f) / focal;
+            const float z = surface_depth(u);
+            observations.push_back({u, v, rx * z, ry * z, z});
+            cloud.insert(cloud.end(), {rx * z, ry * z, z});
+            for (int k = 0; k < 3; ++k) {
+                const float hidden = z + 3.0f + 0.01f * k;
+                cloud.insert(cloud.end(), {rx * hidden, ry * hidden, hidden});
+            }
+        }
+    }
+    camera->set_sfm_observations(std::move(observations));
+    const auto means = Tensor::from_vector(cloud, {cloud.size() / 3, size_t{3}}, Device::GPU);
+
+    const auto anchors = lfs::training::computeRawDepthAnchors(*geometry, means, {camera}, -1, 0);
+    std::filesystem::remove_all(directory);
+    ASSERT_TRUE(anchors.contains("view.png"));
+    const auto& depth = anchors.at("view.png").depth;
+    ASSERT_TRUE(depth.valid);
+    EXPECT_NEAR(depth.scale, 10.0f, 0.1f);
+    EXPECT_NEAR(depth.shift, 0.0f, 0.05f);
+}
+
 TEST_F(GsplatRasterizerTest, ExpectedRadialDepthBehindCameraHasCorrectGradients) {
     for (const auto model : {lfs::core::CameraModelType::EQUIRECTANGULAR, lfs::core::CameraModelType::FISHEYE, lfs::core::CameraModelType::THIN_PRISM_FISHEYE}) {
         SCOPED_TRACE(static_cast<int>(model));
@@ -2313,5 +2780,254 @@ TEST_F(GsplatRasterizerTest, ExpectedRadialDepthBehindCameraHasCorrectGradients)
             EXPECT_NEAR(gs.ptr<float>()[1], 0.f, 1e-5f);
             EXPECT_NEAR(gs.ptr<float>()[2], .6f * std::exp(-1.5f), 1e-5f);
         }
+    }
+}
+
+namespace {
+
+    struct GutQuantGuard {
+        GutQuantGuard() { sh_value::set_sh_value_quant_enabled_for_testing(true); }
+        ~GutQuantGuard() { sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt); }
+    };
+
+    std::vector<uint8_t> gut_tensor_bytes(const Tensor& tensor) {
+        const auto host = tensor.cpu().contiguous();
+        const auto* data = static_cast<const uint8_t*>(host.data_ptr());
+        return {data, data + host.bytes()};
+    }
+
+    // Fisheye distortion with the pinhole fixture's focal length, so the
+    // millimetre-sized SH fixture covers pixels of a single 16x16 tile.
+    Camera make_narrow_fisheye_camera(int w, int h) {
+        auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+        auto T = Tensor::from_vector({0.f, 0.f, 3.f}, {3}, Device::GPU);
+        auto radial = Tensor::from_vector(
+            {0.03556234340872849f, 0.007709264733622488f,
+             0.0006652110074087792f, -0.0003144582282973898f},
+            {4}, Device::CPU);
+        return Camera(
+            R, T,
+            500.f, 500.f,
+            static_cast<float>(w) * 0.5f, static_cast<float>(h) * 0.5f,
+            radial, Tensor(),
+            lfs::core::CameraModelType::FISHEYE,
+            "test_narrow_fisheye",
+            "",
+            std::filesystem::path{},
+            w, h,
+            0);
+    }
+
+    SplatData make_sh_storage_fixture(size_t n, int degree) {
+        const size_t rest = sh_rest_coefficients_for_degree(degree);
+        std::vector<float> means(n * 3), rotation(n * 4, 0.f), sh(n * rest * 3);
+        std::vector<float> opacity(n, -100.f);
+        for (size_t i = 0; i < n; ++i) {
+            means[3 * i] = (static_cast<float>(i % 17) - 8.f) * 0.001f;
+            means[3 * i + 1] = (static_cast<float>(i % 13) - 6.f) * 0.001f;
+            rotation[4 * i] = 1.f;
+            for (size_t j = 0; j < rest * 3; ++j)
+                sh[i * rest * 3 + j] = (static_cast<float>((i * 7 + j * 11) % 43) - 21.f) *
+                                       (0.003f + 0.001f * static_cast<float>(i / 256));
+        }
+        opacity[0] = 2.f;
+        opacity[256] = 1.f;
+        return SplatData(degree,
+                         Tensor::from_vector(means, {n, 3}, Device::GPU),
+                         Tensor::full({n, 1, 3}, 0.3f, Device::GPU),
+                         Tensor::from_vector(sh, {n, rest, 3}, Device::GPU),
+                         Tensor::full({n, 3}, -4.f, Device::GPU),
+                         Tensor::from_vector(rotation, {n, 4}, Device::GPU),
+                         Tensor::from_vector(opacity, {n, 1}, Device::GPU), 1.f);
+    }
+
+    SplatData decoded_sh_reference(const SplatData& quantized) {
+        auto reference = quantized.clone();
+        reference.shN() = Tensor::zeros(
+            {sh_swizzled_float_count(quantized.size(), quantized.max_sh_coeffs_rest())}, Device::GPU);
+        // The decode runs on the legacy stream; order it after the tensor-stream work.
+        if (cudaDeviceSynchronize() != cudaSuccess)
+            throw std::runtime_error("q16 reference inputs failed");
+        sh_value::decode_shN_u16_to_float4(
+            reinterpret_cast<const uint16_t*>(quantized.shN().data_ptr()),
+            quantized.shN_value_bounds().ptr<float>(), reference.shN().ptr<float>(),
+            quantized.size(), quantized.max_sh_coeffs_rest());
+        if (cudaDeviceSynchronize() != cudaSuccess)
+            throw std::runtime_error("q16 reference decode failed");
+        reference.shN_value_bounds() = {};
+        return reference;
+    }
+
+} // namespace
+
+TEST_F(GsplatRasterizerQuantTest, DecodedFp32AndQ16AreBitwiseEqualAcrossBandsAndWarmup) {
+    GutQuantGuard guard;
+    constexpr size_t n = 257;
+    for (const int layout_degree : {1, 2, 3}) {
+        auto seed = make_sh_storage_fixture(n, layout_degree);
+        ASSERT_TRUE(sh_value::apply_shN_value_quant(seed));
+        auto decoded = decoded_sh_reference(seed);
+        for (bool fisheye : {false, true}) {
+            auto camera = fisheye ? make_narrow_fisheye_camera(16, 16) : make_camera(16, 16);
+            auto bg = Tensor::full({3}, 0.2f, Device::GPU);
+            for (int active_degree = 0; active_degree <= layout_degree; ++active_degree) {
+                for (const int iteration : {999, 1000, 1001}) {
+                    SCOPED_TRACE(::testing::Message() << layout_degree << '/' << active_degree
+                                                      << " fisheye=" << fisheye << " iteration=" << iteration);
+                    Tensor reference_image, reference_alpha, reference_grad, reference_moments, reference_bounds;
+                    for (int arm = 0; arm < 2; ++arm) {
+                        auto model = arm ? seed.clone() : decoded.clone();
+                        model.set_active_sh_degree(active_degree);
+                        AdamConfig cfg;
+                        cfg.initial_capacity = n + 256;
+                        AdamOptimizer opt(model, cfg);
+                        opt.allocate_gradients();
+                        auto result = gsplat_rasterize_forward(
+                            camera, model, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, true);
+                        ASSERT_TRUE(result.has_value()) << result.error();
+                        ASSERT_GT(result->second.n_isects, 0);
+                        EXPECT_GT(result->first.alpha.max().item<float>(), 0.f);
+                        if (!arm) {
+                            reference_image = result->first.image.clone();
+                            reference_alpha = result->first.alpha.clone();
+                        } else {
+                            EXPECT_EQ(gut_tensor_bytes(result->first.image), gut_tensor_bytes(reference_image));
+                            EXPECT_EQ(gut_tensor_bytes(result->first.alpha), gut_tensor_bytes(reference_alpha));
+                            EXPECT_EQ(result->second.shN.data_ptr(), model.shN().data_ptr());
+                            EXPECT_EQ(result->second.shN.dtype(), DataType::Float16);
+                        }
+                        auto grad_image = Tensor::full(result->first.image.shape(), 0.7f, Device::GPU);
+                        auto grad_alpha = Tensor::full(result->first.alpha.shape(), 0.3f, Device::GPU);
+                        gsplat_rasterize_backward(result->second, grad_image, grad_alpha, model, opt, Tensor{});
+                        auto& grad = opt.get_grad(ParamType::ShN);
+                        if (!arm) {
+                            reference_grad = grad.clone();
+                        } else {
+                            // Color gradients are summed with atomics across warps, so the
+                            // arms differ only in rounding; step both from one gradient.
+                            const float scale = reference_grad.abs().max().item<float>();
+                            EXPECT_LE((grad - reference_grad).abs().max().item<float>(), 1e-5f * scale);
+                            grad.copy_from(reference_grad);
+                        }
+                        const auto params_before = gut_tensor_bytes(model.shN());
+                        opt.step(iteration);
+                        const auto* state = opt.get_state(ParamType::ShN);
+                        ASSERT_NE(state, nullptr);
+                        EXPECT_EQ(state->step_count, active_degree > 0 && iteration > 1000 ? 1 : 0);
+                        if (iteration <= 1000 || active_degree == 0)
+                            EXPECT_EQ(gut_tensor_bytes(model.shN()), params_before);
+                        if (!arm) {
+                            reference_moments = state->exp_avg.clone();
+                            reference_bounds = state->joint_bounds.clone();
+                        } else {
+                            EXPECT_EQ(gut_tensor_bytes(state->exp_avg), gut_tensor_bytes(reference_moments));
+                            EXPECT_EQ(gut_tensor_bytes(state->joint_bounds), gut_tensor_bytes(reference_bounds));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_F(GsplatRasterizerQuantTest, ShBackwardWithoutDirectionGradNeedsNoCoefficientStorage) {
+    GutQuantGuard guard;
+    constexpr size_t n = 257;
+    auto model = make_sh_storage_fixture(n, 3);
+    ASSERT_TRUE(sh_value::apply_shN_value_quant(model));
+    auto reference = decoded_sh_reference(model);
+    auto dirs = Tensor::full({n, 3}, 0.3f, Device::GPU);
+    auto v_colors = Tensor::full({n, 3}, 0.7f, Device::GPU);
+    for (uint32_t degree = 0; degree <= 3; ++degree) {
+        auto expected = Tensor::zeros({n, 16, 3}, Device::GPU);
+        auto actual = Tensor::zeros_like(expected);
+        auto without_values = Tensor::zeros_like(expected);
+        auto expected_dirs = Tensor::zeros({n, 3}, Device::GPU);
+        auto actual_dirs = Tensor::zeros_like(expected_dirs);
+        // The SH kernels run on the legacy stream; order them against the tensor stream.
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        gsplat_lfs::spherical_harmonics_swizzled_bwd(
+            16, degree, 3, dirs.ptr<float>(), reference.sh0().ptr<float>(), reference.shN().ptr<float>(),
+            nullptr, v_colors.ptr<float>(), n, true, expected.ptr<float>(), expected_dirs.ptr<float>());
+        gsplat_lfs::spherical_harmonics_swizzled_bwd(
+            16, degree, 3, dirs.ptr<float>(), model.sh0().ptr<float>(),
+            reinterpret_cast<const float*>(model.shN().data_ptr()), nullptr, v_colors.ptr<float>(), n,
+            true, actual.ptr<float>(), actual_dirs.ptr<float>(), 3, nullptr, model.shN_value_bounds().ptr<float>());
+        gsplat_lfs::spherical_harmonics_swizzled_bwd(
+            16, degree, 3, dirs.ptr<float>(), nullptr, nullptr, nullptr, v_colors.ptr<float>(), n,
+            false, without_values.ptr<float>(), nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(gut_tensor_bytes(actual), gut_tensor_bytes(expected));
+        EXPECT_EQ(gut_tensor_bytes(without_values), gut_tensor_bytes(expected));
+        EXPECT_LT(max_abs_diff_tensors(actual_dirs, expected_dirs), 1e-6f);
+    }
+}
+
+TEST_F(GsplatRasterizerQuantTest, FirstQ16AndSteadyForwardsAllocateNoDecodedShTensor) {
+    GutQuantGuard guard;
+    ASSERT_TRUE(release_gsplat_caches());
+    auto model = make_sh_storage_fixture(4097, 3);
+    ASSERT_TRUE(sh_value::apply_shN_value_quant(model));
+    auto reference = decoded_sh_reference(model);
+    model.set_active_sh_degree(3);
+    reference.set_active_sh_degree(3);
+    auto camera = make_camera(16, 16);
+    auto bg = Tensor::zeros({3}, Device::GPU);
+    for (int i = 0; i < 5; ++i) {
+        auto result = gsplat_rasterize_forward(
+            camera, reference, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, true);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        release_ctx_arena(result->second);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    Tensor::trim_memory_pool();
+    for (int i = 0; i < 30; ++i) {
+        const auto before = alloc_counter::snapshot();
+        auto result = gsplat_rasterize_forward(
+            camera, model, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, true);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        ASSERT_GT(result->second.n_isects, 0);
+        EXPECT_EQ(result->second.shN.data_ptr(), model.shN().data_ptr());
+        EXPECT_EQ(result->second.shN.dtype(), DataType::Float16);
+        release_ctx_arena(result->second);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        EXPECT_EQ(alloc_counter::delta_since(before), 0u) << "q16 forward " << i;
+    }
+}
+
+class RasterizerBackgroundImage : public lfs::test::GsplatBackendTest {};
+
+TEST_F(RasterizerBackgroundImage, RejectsBackgroundOfAnotherSize) {
+    // The blend reads a background image with the strides of the rendered region; a background made at
+    // another size (for example the camera's full resolution while training renders a downscaled image)
+    // must be refused instead of mixing up pixels and colour planes.
+    constexpr int width = 32;
+    constexpr int height = 24;
+    auto camera = make_camera(width, height);
+    auto model = make_visible_splat(4);
+    auto background = Tensor::zeros({3}, Device::GPU);
+    const auto wrong = Tensor::full({size_t{3}, size_t{height * 2}, size_t{width * 2}}, 0.5f, Device::GPU);
+    const auto right = Tensor::full({size_t{3}, size_t{height}, size_t{width}}, 0.5f, Device::GPU);
+
+    auto rejected = fast_rasterize_forward(camera, *model, background, 0, 0, 0, 0, false, wrong);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error().code(), lfs::ErrorCode::InvalidArgument);
+
+    auto accepted = fast_rasterize_forward(camera, *model, background, 0, 0, 0, 0, false, right);
+    ASSERT_TRUE(accepted.has_value()) << lfs::format_for_developer(accepted.error());
+    accepted->second.release_forward_context();
+
+    for (const bool use_gut : {false, true}) {
+        try {
+            (void)gsplat_rasterize_forward(
+                camera, *model, background, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB, use_gut, wrong);
+            FAIL() << "gsplat accepted a background of another size (gut=" << use_gut << ")";
+        } catch (const std::runtime_error& error) {
+            EXPECT_NE(std::string_view(error.what()).find("does not match"), std::string_view::npos);
+        }
+        auto ok = gsplat_rasterize_forward(
+            camera, *model, background, 0, 0, 0, 0, 1.0f, false, GsplatRenderMode::RGB, use_gut, right);
+        ASSERT_TRUE(ok.has_value()) << ok.error();
+        release_ctx_arena(ok->second);
     }
 }

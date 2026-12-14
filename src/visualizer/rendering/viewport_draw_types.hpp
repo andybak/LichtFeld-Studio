@@ -11,7 +11,8 @@
 #include <vector>
 namespace lfs::core {
     struct MeshData;
-}
+    struct CollisionVolume;
+} // namespace lfs::core
 namespace lfs::vis {
     struct ViewportOverlayVertex {
         glm::vec2 position{0.0f};
@@ -60,6 +61,7 @@ namespace lfs::vis {
         glm::mat4 projection{1.0f};
         glm::mat4 view_projection{1.0f};
         glm::vec3 view_position{0.0f, 0.0f, 0.0f};
+        glm::vec3 pivot{0.0f, 0.0f, 0.0f};
         int plane = 2;
         float opacity = 1.0f;
         bool orthographic = false;
@@ -95,8 +97,11 @@ namespace lfs::vis {
 
     struct ViewportMeshDrawItem {
         const lfs::core::MeshData* mesh = nullptr;
+        std::shared_ptr<const lfs::core::CollisionVolume> collision{};
+        float collision_opacity = 1.0f;
         glm::mat4 model{1.0f};
         glm::vec3 light_dir{0.3f, 1.0f, 0.5f};
+        bool camera_relative_light = false;
         float light_intensity = 0.7f;
         float ambient = 0.4f;
         bool backface_culling = true;
@@ -110,26 +115,41 @@ namespace lfs::vis {
         // Shadow map: depth-only pre-pass per mesh, then sampler2DShadow read in main shader.
         bool shadow_enabled = false;
         int shadow_map_resolution = 2048;
+        // Bit i set: drawn in viewport panel i (split view sides compare different meshes).
+        std::uint32_t panel_mask = ~0u;
+    };
+
+    struct ViewportMeshPanel {
+        float start_position = 0.0f;
+        float end_position = 1.0f;
+        glm::mat4 view_projection{1.0f};
+        glm::mat4 view{1.0f};
+        glm::mat4 projection{1.0f};
+        glm::vec3 camera_position{0.0f};
+        glm::vec3 camera_backward{0.0f, 0.0f, 1.0f};
+        bool equirectangular = false;
+        // The projection spans the whole viewport; the panel range only clips.
+        bool full_viewport_projection = false;
     };
 
     struct ViewportMeshPassDesc {
         glm::mat4 view_projection{1.0f};
         glm::vec3 camera_position{0.0f};
+        glm::vec3 camera_backward{0.0f, 0.0f, 1.0f};
+        bool depth_view = false;
+        float depth_view_min = 0.0f;
+        float depth_view_max = 1.0f;
+        bool depth_grayscale = false;
         std::vector<ViewportMeshDrawItem> items;
+        std::vector<ViewportMeshPanel> panels;
         std::size_t frame_slot = 0;
         std::size_t draw_group = 0;
         std::size_t draw_group_count = 1;
     };
-    struct ViewportMeshPanel {
-        float start_position = 0.0f;
-        float end_position = 1.0f;
-        glm::mat4 view_projection{1.0f};
-        glm::vec3 camera_position{0.0f};
-    };
 
     struct ViewportEnvironment {
         bool enabled = false;
-        std::filesystem::path map_path;
+        std::shared_ptr<const std::filesystem::path> map_path;
         glm::mat3 camera_to_world{1.0f};
         glm::vec4 intrinsics{0.0f}; // focal_x, focal_y, cx, cy
         glm::vec2 viewport_size{0.0f};

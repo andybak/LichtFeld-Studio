@@ -6,6 +6,7 @@
 #include "coordinate-system-adobe.h"
 #include "core/error.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
 #include "core/splat_data_transform.hpp"
@@ -219,7 +220,9 @@ namespace lfs::io {
                 shN = decoded.contiguous().to_pageable_host();
             }
 
-            const auto num_points = static_cast<int>(means.size(0));
+            // Sizes in size_t: at SH 3 the SH values pass 2^31 at 47.7M points.
+            const size_t point_count = means.size(0);
+            const auto num_points = static_cast<int>(point_count);
 
             spz::GaussianCloud cloud;
             cloud.numPoints = num_points;
@@ -227,13 +230,13 @@ namespace lfs::io {
             cloud.antialiased = false;
 
             LOG_TIMER_DEBUG("SPZ export: pack");
-            cloud.positions.resize(num_points * 3);
-            cloud.scales.resize(num_points * 3);
-            cloud.rotations.resize(num_points * 4);
-            cloud.alphas.resize(num_points);
-            cloud.colors.resize(num_points * 3);
+            cloud.positions.resize(point_count * 3);
+            cloud.scales.resize(point_count * 3);
+            cloud.rotations.resize(point_count * 4);
+            cloud.alphas.resize(point_count);
+            cloud.colors.resize(point_count * 3);
             if (sh_coeffs > 0 && shN.is_valid() && shN.numel() > 0) {
-                cloud.sh.resize(num_points * sh_coeffs * 3);
+                cloud.sh.resize(point_count * static_cast<size_t>(sh_coeffs) * 3);
             }
 
             const auto* const means_ptr = static_cast<const float*>(means.data_ptr());
@@ -857,7 +860,7 @@ namespace lfs::io {
             std::chrono::high_resolution_clock::now() - start);
 
         // Get file size
-        auto file_size = std::filesystem::file_size(options.output_path);
+        auto file_size = lfs::core::native_fs::file_size(options.output_path);
         LOG_INFO("SPZ saved: {} gaussians, {:.1f} MB in {}ms",
                  splat_data.size(),
                  static_cast<double>(file_size) / (1024.0 * 1024.0),

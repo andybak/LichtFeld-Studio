@@ -4,15 +4,25 @@
 
 #include "media/video_frame_extractor.hpp"
 #include "core/atomic_file.hpp"
+#include "core/image_avif.hpp"
+#include "core/image_jxl.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "decoded_video_frame_ffmpeg.hpp"
+#include "image_metadata.hpp"
+#include "io/video/probed_stream_rewind.hpp"
 #include "linear_frame.hpp"
 #include "media/file_frame_sink.hpp"
+#include "media/frame_color_range.hpp"
 #include "media/hdr_renderer.hpp"
 #include "media/hdr_tonemap.hpp"
 #include "media/media_backends.hpp"
+#include "media/media_json.hpp"
+#include "media/media_options.hpp"
 #include "media/media_probe_ffmpeg.hpp"
+#include "media/sws_packed_rgb.hpp"
+#include "source_metadata_internal.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -20,6 +30,7 @@ extern "C" {
 #include <libavutil/dovi_meta.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -36,6 +47,7 @@ extern "C" {
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
@@ -47,6 +59,18 @@ namespace lfs::io {
         // Extraction runs off the UI thread and benefits from more parallel
         // HEVC decoding than the latency-sensitive preview path.
         constexpr int MAX_SW_DECODE_THREADS = 8;
+        std::string_view embeddedMetadataPolicy(ImageFormat format) {
+            switch (format) {
+            case ImageFormat::PNG: return media::detail::embeddedMetadataPolicy(media::FrameFileFormat::PNG);
+            case ImageFormat::JPG: return media::detail::embeddedMetadataPolicy(media::FrameFileFormat::JPEG);
+            case ImageFormat::EXR: return media::detail::embeddedMetadataPolicy(media::FrameFileFormat::EXR);
+            case ImageFormat::TIFF16: return media::detail::embeddedMetadataPolicy(media::FrameFileFormat::TIFF16);
+            case ImageFormat::JXL: return media::detail::embeddedMetadataPolicy(media::FrameFileFormat::JXL);
+            case ImageFormat::AVIF: return media::detail::embeddedMetadataPolicy(media::FrameFileFormat::AVIF);
+            }
+            return {};
+        }
+
         template <size_t Bytes, int Rotation>
         void rotatePackedPixels(const uint8_t* input, std::vector<uint8_t>& output, int width, int height) {
             output.resize(static_cast<size_t>(width) * height * Bytes);
@@ -146,6 +170,67 @@ namespace lfs::io {
             [[nodiscard]] const char* what() const noexcept override { return "Extraction stopped"; }
         };
 
+        // Adds the counts and timings of one extraction's `part` to `total`, field by field.
+        void addCounts(nlohmann::json& total, const nlohmann::json& part) {
+            for (const auto& [key, value] : part.items()) {
+                auto& sum = total[key];
+                if (value.is_object())
+                    addCounts(sum, value);
+                else if (value.is_number_integer() && sum.is_number_integer())
+                    sum = sum.get<std::int64_t>() + value.get<std::int64_t>();
+                else if (value.is_number() && sum.is_number())
+                    sum = sum.get<double>() + value.get<double>();
+            }
+        }
+
+        // Presents the kept segments of one extraction to a sink as one session:
+        // begin before the first segment, complete after the last.
+        class SegmentRunSink final : public media::FrameSink {
+        public:
+            explicit SegmentRunSink(media::FrameSink& target) : target_(target) {}
+            void setLast(const bool last) noexcept { last_ = last; }
+            media::SinkResult begin(const media::SinkSession& session) override {
+                if (open_)
+                    return {};
+                auto result = target_.begin(session);
+                open_ = static_cast<bool>(result);
+                return result;
+            }
+            media::SinkResult write(const media::FrameView& frame) override { return target_.write(frame); }
+            media::SinkResult prepareComplete(const media::SinkSummary& summary) override {
+                return last_ ? target_.prepareComplete(total(summary)) : media::SinkResult{};
+            }
+            std::string_view imageEncoderBackend() const noexcept override { return target_.imageEncoderBackend(); }
+            media::SinkResult complete(const media::SinkSummary& summary) override {
+                if (!last_) {
+                    accepted_ += summary.frames_accepted;
+                    return {};
+                }
+                auto result = target_.complete(total(summary));
+                open_ = false;
+                return result;
+            }
+            void abort(const media::SinkSummary& summary) noexcept override {
+                if (open_)
+                    target_.abort(total(summary));
+                open_ = false;
+            }
+            // Ends a session a later segment failed to resume before its own begin.
+            void abortOpen(const media::SinkOutcome outcome, const std::string& error) noexcept {
+                abort({outcome, 0, error});
+            }
+
+        private:
+            [[nodiscard]] media::SinkSummary total(media::SinkSummary summary) const {
+                summary.frames_accepted += accepted_;
+                return summary;
+            }
+            media::FrameSink& target_;
+            std::size_t accepted_ = 0;
+            bool last_ = false;
+            bool open_ = false;
+        };
+
         constexpr int MAX_FILENAME_FRAME_WIDTH = 64;
 
         void appendFrameNumber(std::string& out, const int frame_number, const int min_width) {
@@ -176,14 +261,134 @@ namespace lfs::io {
                                                    const double time_base,
                                                    const int frame_index,
                                                    const double fallback_fps,
-                                                   const double stream_start_seconds) {
-            int64_t timestamp = frame->best_effort_timestamp;
-            if (timestamp == AV_NOPTS_VALUE)
+                                                   const int64_t stream_start_timestamp,
+                                                   const bool untimed_stream = false) {
+            int64_t timestamp = untimed_stream ? AV_NOPTS_VALUE : frame->best_effort_timestamp;
+            if (timestamp == AV_NOPTS_VALUE && !untimed_stream)
                 timestamp = frame->pts;
             if (timestamp != AV_NOPTS_VALUE && std::isfinite(time_base) && time_base > 0.0)
-                return static_cast<double>(timestamp) * time_base -
-                       stream_start_seconds;
+                // Subtract in ticks before scaling: fused multiply/subtract
+                // can otherwise turn the first frame into a negative epsilon.
+                // Widen first so opposite-sign int64 timestamps cannot overflow.
+                return static_cast<double>((static_cast<long double>(timestamp) -
+                                            static_cast<long double>(stream_start_timestamp)) *
+                                           time_base);
             return static_cast<double>(frame_index) / std::max(fallback_fps, 0.001);
+        }
+
+        [[nodiscard]] int64_t frameTimestampTicks(const AVFrame* const frame) {
+            if (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                return frame->best_effort_timestamp;
+            return frame->pts;
+        }
+
+        [[nodiscard]] int64_t timestampAtOrAfterTime(const double seconds,
+                                                     const AVRational stream_time_base,
+                                                     const int64_t stream_start_timestamp) {
+            const AVRational time = av_d2q(seconds, 1000000000);
+            if (time.den <= 0 || stream_time_base.num <= 0 || stream_time_base.den <= 0)
+                throw std::invalid_argument("Invalid extraction parameters: trim range exceeds stream timestamp limits");
+            const int64_t relative_timestamp = av_rescale_q_rnd(
+                1, time, stream_time_base,
+                static_cast<AVRounding>(AV_ROUND_UP | AV_ROUND_PASS_MINMAX));
+            if (relative_timestamp == std::numeric_limits<int64_t>::min() ||
+                relative_timestamp == std::numeric_limits<int64_t>::max() ||
+                (relative_timestamp > 0 &&
+                 stream_start_timestamp > std::numeric_limits<int64_t>::max() - relative_timestamp) ||
+                (relative_timestamp < 0 &&
+                 stream_start_timestamp < std::numeric_limits<int64_t>::min() - relative_timestamp))
+                throw std::invalid_argument("Invalid extraction parameters: trim range exceeds stream timestamp limits");
+            return stream_start_timestamp + relative_timestamp;
+        }
+
+        struct TimestampBoundary {
+            int64_t first_at_or_after;
+            bool exact_tick;
+        };
+
+        [[nodiscard]] TimestampBoundary timestampBoundary(
+            const double seconds, const AVRational stream_time_base,
+            const int64_t stream_start_timestamp) {
+            const AVRational time = av_d2q(seconds, 1000000000);
+            const int64_t ceil_timestamp = timestampAtOrAfterTime(
+                seconds, stream_time_base, stream_start_timestamp);
+            const int64_t floor_relative = av_rescale_q_rnd(
+                1, time, stream_time_base,
+                static_cast<AVRounding>(AV_ROUND_DOWN | AV_ROUND_PASS_MINMAX));
+            if ((floor_relative > 0 &&
+                 stream_start_timestamp > std::numeric_limits<int64_t>::max() - floor_relative) ||
+                (floor_relative < 0 &&
+                 stream_start_timestamp < std::numeric_limits<int64_t>::min() - floor_relative))
+                throw std::invalid_argument("Invalid extraction parameters: trim range exceeds stream timestamp limits");
+            const int64_t floor_timestamp = stream_start_timestamp + floor_relative;
+            return {ceil_timestamp, floor_timestamp == ceil_timestamp};
+        }
+
+        [[nodiscard]] AVRational fpsTargetTime(const double start_time,
+                                               const double target_fps,
+                                               const std::size_t sample_index) {
+            if (sample_index > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+                throw std::invalid_argument("Invalid extraction parameters: requested frame count exceeds supported limits");
+            const AVRational start = av_d2q(start_time, 1000000000);
+            const AVRational fps = av_d2q(target_fps, 1000000);
+            if (start.den <= 0 || fps.num <= 0 || fps.den <= 0)
+                throw std::invalid_argument("Invalid extraction parameters: trim range exceeds stream timestamp limits");
+            const AVRational sample = av_mul_q(
+                AVRational{static_cast<int>(sample_index), 1}, av_inv_q(fps));
+            return av_add_q(start, sample);
+        }
+
+        // Compare decoded PTS against the first stream tick at or after the
+        // rational FPS target; seconds remain presentation metadata only.
+        [[nodiscard]] int64_t fpsTargetTimestamp(const double start_time,
+                                                 const double target_fps,
+                                                 const std::size_t sample_index,
+                                                 const AVRational stream_time_base,
+                                                 const int64_t stream_start_timestamp) {
+            if (stream_time_base.num <= 0 || stream_time_base.den <= 0)
+                throw std::invalid_argument("Invalid extraction parameters: trim range exceeds stream timestamp limits");
+            const AVRational target_time = fpsTargetTime(start_time, target_fps, sample_index);
+            const int64_t relative_timestamp = av_rescale_q_rnd(
+                1, target_time, stream_time_base,
+                static_cast<AVRounding>(AV_ROUND_UP | AV_ROUND_PASS_MINMAX));
+            if (relative_timestamp == std::numeric_limits<int64_t>::min() ||
+                relative_timestamp == std::numeric_limits<int64_t>::max() ||
+                (relative_timestamp > 0 &&
+                 stream_start_timestamp > std::numeric_limits<int64_t>::max() - relative_timestamp) ||
+                (relative_timestamp < 0 &&
+                 stream_start_timestamp < std::numeric_limits<int64_t>::min() - relative_timestamp))
+                throw std::invalid_argument("Invalid extraction parameters: trim range exceeds stream timestamp limits");
+            return stream_start_timestamp + relative_timestamp;
+        }
+
+        [[nodiscard]] bool frameCoversFpsTarget(const double start_time,
+                                                const double target_fps,
+                                                const std::size_t sample_index,
+                                                const AVRational stream_time_base,
+                                                const int64_t stream_start_timestamp,
+                                                const int64_t frame_timestamp,
+                                                const int64_t frame_duration) {
+            if (frame_duration <= 0)
+                return false;
+            const AVRational target_time = fpsTargetTime(start_time, target_fps, sample_index);
+            const int64_t target_ceil = fpsTargetTimestamp(
+                start_time, target_fps, sample_index, stream_time_base,
+                stream_start_timestamp);
+            const int64_t target_floor_relative = av_rescale_q_rnd(
+                1, target_time, stream_time_base,
+                static_cast<AVRounding>(AV_ROUND_DOWN | AV_ROUND_PASS_MINMAX));
+            if ((target_floor_relative > 0 &&
+                 stream_start_timestamp > std::numeric_limits<int64_t>::max() - target_floor_relative) ||
+                (target_floor_relative < 0 &&
+                 stream_start_timestamp < std::numeric_limits<int64_t>::min() - target_floor_relative))
+                return false;
+            const int64_t target_floor = stream_start_timestamp + target_floor_relative;
+            if (frame_timestamp > std::numeric_limits<int64_t>::max() - frame_duration)
+                return false;
+            const int64_t frame_end = frame_timestamp + frame_duration;
+            return target_floor == target_ceil
+                       ? frame_timestamp <= target_ceil && target_ceil < frame_end
+                       : frame_timestamp < target_ceil && target_ceil <= frame_end;
         }
 
         [[nodiscard]] int pixelFormatBitDepth(const AVCodecParameters* const parameters) {
@@ -255,8 +460,11 @@ namespace lfs::io {
                 while (true) {
                     av_frame_unref(frame);
                     const int receive_result = avcodec_receive_frame(codec_context_, frame);
-                    if (receive_result == 0)
+                    if (receive_result == 0) {
+                        video::restoreCuvidFullRange(frame, codec_context_,
+                                                     format_context_->streams[stream_index_]->codecpar);
                         return DecoderPumpResult::Frame;
+                    }
                     if (receive_result == AVERROR_EOF)
                         return DecoderPumpResult::EndOfStream;
                     if (receive_result != AVERROR(EAGAIN)) {
@@ -350,20 +558,7 @@ namespace lfs::io {
             }
             if (!timestamps_available)
                 return {false, "timestamps_unavailable"};
-            return {true, "sparse_fps_keyframe_seek"};
-        }
-
-        void write_jpeg_to_file(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
-            std::ofstream file(path, std::ios::binary);
-            if (!file)
-                throw std::runtime_error("Failed to open JPEG output: " + lfs::core::path_to_utf8(path));
-            file.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-            file.flush();
-            if (!file)
-                throw std::runtime_error("Failed to write JPEG output: " + lfs::core::path_to_utf8(path));
-            file.close();
-            if (!file)
-                throw std::runtime_error("Failed to close JPEG output: " + lfs::core::path_to_utf8(path));
+            return {true, "sparse_fps_adaptive_keyframe_seek"};
         }
 
         const char* get_hw_decoder_name(AVCodecID codec_id) {
@@ -375,7 +570,9 @@ namespace lfs::io {
             case AV_CODEC_ID_VP8:
                 return "vp8_cuvid";
             case AV_CODEC_ID_VP9:
-                return "vp9_cuvid";
+                // Keep FFmpeg's VP9 presentation timing, including show-existing frames,
+                // while using its CUDA hardware acceleration instead of the CUVID parser.
+                return "vp9";
             case AV_CODEC_ID_AV1:
                 return "av1_cuvid";
             case AV_CODEC_ID_MPEG1VIDEO:
@@ -393,6 +590,7 @@ namespace lfs::io {
 
         struct HwDecoderState {
             AVPixelFormat pixel_format = AV_PIX_FMT_NONE;
+            bool* using_hardware = nullptr;
         };
 
         AVPixelFormat get_hw_format(AVCodecContext* context, const AVPixelFormat* pix_fmts) {
@@ -419,6 +617,22 @@ namespace lfs::io {
             return AV_PIX_FMT_NONE;
         }
 
+        AVPixelFormat get_vp9_format(AVCodecContext* context, const AVPixelFormat* formats) {
+            const auto& state = *static_cast<const HwDecoderState*>(context->opaque);
+            const auto hardware_format = get_hw_format(context, formats);
+            auto& using_hardware = *state.using_hardware;
+            using_hardware = hardware_format != AV_PIX_FMT_NONE && hardware_format == state.pixel_format;
+            if (using_hardware)
+                return hardware_format;
+            // Native decoders negotiate hardware support on the first frame, not at open.
+            for (const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
+                const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(*format);
+                if (descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL))
+                    return *format;
+            }
+            return AV_PIX_FMT_NONE;
+        }
+
         [[nodiscard]] AVPixelFormat hardwareFrameSoftwareFormat(const AVFrame* const frame) {
             if (!frame || !frame->hw_frames_ctx)
                 return AV_PIX_FMT_NONE;
@@ -434,57 +648,6 @@ namespace lfs::io {
         [[nodiscard]] const char* pixelFormatName(const AVPixelFormat format) {
             const char* const name = av_get_pix_fmt_name(format);
             return name ? name : "unknown";
-        }
-
-        [[nodiscard]] double computeSharpnessScore(const uint8_t* rgb,
-                                                   const int w,
-                                                   const int h,
-                                                   const SharpnessAlgorithm algo) {
-            const long long total_pixels = static_cast<long long>(w) * h;
-            // Laplacian threshold: pixel needs Laplacian > 10 to count as edge
-            // Tenengrad threshold: pixel needs Sobel energy > 40 to count as edge (4x)
-            const int lap_threshold = 10;
-            const int ten_threshold = 40;
-            long long edge_count = 0;
-
-            if (algo == SharpnessAlgorithm::COMBINED) {
-                // Single pass: count if EITHER condition is met (no double counting)
-                for (int y = 1; y < h - 1; ++y) {
-                    for (int x = 1; x < w - 1; ++x) {
-                        const uint8_t* const p = rgb + (y * w + x) * 3 + 1;
-                        const int lap = std::abs(static_cast<int>(p[0] * 4) - p[-w * 3] - p[3] - p[-3] - p[w * 3]);
-                        if (lap > lap_threshold) {
-                            ++edge_count;
-                            continue;
-                        }
-                        const int gx = -p[-w * 3 - 3] + p[-w * 3 + 3] - p[-3] * 2 + p[3] * 2 - p[+w * 3 - 3] + p[+w * 3 + 3];
-                        const int gy = -p[-w * 3 - 3] - p[-w * 3] * 2 - p[-w * 3 + 3] + p[+w * 3 - 3] + p[+w * 3] * 2 + p[+w * 3 + 3];
-                        if (std::abs(gx) + std::abs(gy) > ten_threshold)
-                            ++edge_count;
-                    }
-                }
-            } else if (algo == SharpnessAlgorithm::LAPLACIAN) {
-                for (int y = 1; y < h - 1; ++y) {
-                    for (int x = 1; x < w - 1; ++x) {
-                        const uint8_t* const p = rgb + (y * w + x) * 3 + 1;
-                        if (std::abs(static_cast<int>(p[0] * 4) - p[-w * 3] - p[3] - p[-3] - p[w * 3]) > lap_threshold)
-                            ++edge_count;
-                    }
-                }
-            } else { // TENENGRAD
-                for (int y = 1; y < h - 1; ++y) {
-                    for (int x = 1; x < w - 1; ++x) {
-                        const uint8_t* const p = rgb + (y * w + x) * 3 + 1;
-                        const int gx = -p[-w * 3 - 3] + p[-w * 3 + 3] - p[-3] * 2 + p[3] * 2 - p[+w * 3 - 3] + p[+w * 3 + 3];
-                        const int gy = -p[-w * 3 - 3] - p[-w * 3] * 2 - p[-w * 3 + 3] + p[+w * 3 - 3] + p[+w * 3] * 2 + p[+w * 3 + 3];
-                        if (std::abs(gx) + std::abs(gy) > ten_threshold)
-                            ++edge_count;
-                    }
-                }
-            }
-
-            // Edge ratio: percentage of pixels that are part of a sharp edge (0-100)
-            return static_cast<double>(edge_count) * 100.0 / static_cast<double>(total_pixels);
         }
 
     } // namespace
@@ -565,6 +728,10 @@ namespace lfs::io {
         }
         if (!std::isfinite(stream_time_base) || stream_time_base <= 0.0) {
             error = "Video stream time base must be finite and positive";
+            return false;
+        }
+        if (params.first_source_frame_number < 0) {
+            error = "First source frame number must be nonnegative";
             return false;
         }
         if (!std::isfinite(params.start_time) || params.start_time < 0.0 ||
@@ -700,106 +867,139 @@ namespace lfs::io {
         return true;
     }
 
-    std::string formatFrameFilenameStem(const std::string_view pattern, const int frame_number) {
-        const std::string_view effective_pattern = pattern.empty() ? std::string_view{"frame_%d"} : pattern;
-        std::string out;
-        out.reserve(effective_pattern.size() + 8);
-
-        bool consumed_value = false;
-        for (size_t i = 0; i < effective_pattern.size(); ++i) {
-            if (effective_pattern[i] != '%' || i + 1 >= effective_pattern.size()) {
-                out.push_back(effective_pattern[i]);
-                continue;
-            }
-
-            if (effective_pattern[i + 1] == '%') {
-                out.push_back('%');
-                ++i;
-                continue;
-            }
-
-            size_t j = i + 1;
+    namespace {
+        // A frame filename pattern as literal text and frame-number fields.
+        struct FrameNameSegment {
+            std::string literal;
+            bool number = false;
             int min_width = 0;
-            bool found_value = false;
+        };
 
-            if (effective_pattern[j] == 'd') {
-                found_value = true;
-            } else if (effective_pattern[j] == '0') {
-                size_t zero_count = 0;
-                while (j < effective_pattern.size() && effective_pattern[j] == '0') {
-                    ++zero_count;
-                    ++j;
+        std::vector<FrameNameSegment> parseFrameFilenamePattern(const std::string_view pattern) {
+            const std::string_view effective_pattern = pattern.empty() ? std::string_view{"frame_%d"} : pattern;
+            std::vector<FrameNameSegment> segments;
+            const auto literal = [&](const char c) {
+                if (segments.empty() || segments.back().number)
+                    segments.emplace_back();
+                segments.back().literal.push_back(c);
+            };
+
+            bool consumed_value = false;
+            for (size_t i = 0; i < effective_pattern.size(); ++i) {
+                if (effective_pattern[i] != '%' || i + 1 >= effective_pattern.size()) {
+                    literal(effective_pattern[i]);
+                    continue;
                 }
 
-                int parsed_width = 0;
-                while (j < effective_pattern.size() && std::isdigit(static_cast<unsigned char>(effective_pattern[j]))) {
-                    if (parsed_width < MAX_FILENAME_FRAME_WIDTH)
-                        parsed_width = std::min(parsed_width * 10 + (effective_pattern[j] - '0'),
-                                                MAX_FILENAME_FRAME_WIDTH);
-                    ++j;
+                if (effective_pattern[i + 1] == '%') {
+                    literal('%');
+                    ++i;
+                    continue;
                 }
 
-                const bool has_d_suffix = j < effective_pattern.size() && effective_pattern[j] == 'd';
-                const bool has_legacy_zero_run =
-                    parsed_width == 0 && zero_count > 1 &&
-                    (j >= effective_pattern.size() ||
-                     !std::isalpha(static_cast<unsigned char>(effective_pattern[j])));
-                found_value = has_d_suffix || has_legacy_zero_run;
+                size_t j = i + 1;
+                int min_width = 0;
+                bool found_value = false;
+
+                if (effective_pattern[j] == 'd') {
+                    found_value = true;
+                } else if (effective_pattern[j] == '0') {
+                    size_t zero_count = 0;
+                    while (j < effective_pattern.size() && effective_pattern[j] == '0') {
+                        ++zero_count;
+                        ++j;
+                    }
+
+                    int parsed_width = 0;
+                    while (j < effective_pattern.size() && std::isdigit(static_cast<unsigned char>(effective_pattern[j]))) {
+                        if (parsed_width < MAX_FILENAME_FRAME_WIDTH)
+                            parsed_width = std::min(parsed_width * 10 + (effective_pattern[j] - '0'),
+                                                    MAX_FILENAME_FRAME_WIDTH);
+                        ++j;
+                    }
+
+                    const bool has_d_suffix = j < effective_pattern.size() && effective_pattern[j] == 'd';
+                    const bool has_legacy_zero_run =
+                        parsed_width == 0 && zero_count > 1 &&
+                        (j >= effective_pattern.size() ||
+                         !std::isalpha(static_cast<unsigned char>(effective_pattern[j])));
+                    found_value = has_d_suffix || has_legacy_zero_run;
+
+                    if (found_value) {
+                        min_width = parsed_width > 0
+                                        ? parsed_width
+                                        : static_cast<int>(has_legacy_zero_run || zero_count > 1
+                                                               ? std::min<size_t>(zero_count + 1, MAX_FILENAME_FRAME_WIDTH)
+                                                               : 0);
+                        if (!has_d_suffix)
+                            --j;
+                    }
+                }
 
                 if (found_value) {
-                    min_width = parsed_width > 0
-                                    ? parsed_width
-                                    : static_cast<int>(has_legacy_zero_run || zero_count > 1
-                                                           ? std::min<size_t>(zero_count + 1, MAX_FILENAME_FRAME_WIDTH)
-                                                           : 0);
-                    if (!has_d_suffix)
-                        --j;
+                    segments.push_back({.number = true, .min_width = min_width});
+                    i = j;
+                    consumed_value = true;
+                    continue;
                 }
+
+                literal('%');
             }
 
-            if (found_value) {
-                appendFrameNumber(out, frame_number, min_width);
-                i = j;
-                consumed_value = true;
-                continue;
-            }
-
-            out.push_back('%');
+            if (!consumed_value)
+                segments.push_back({.number = true});
+            return segments;
         }
 
-        if (!consumed_value)
-            appendFrameNumber(out, frame_number, 0);
+        // Number fields accept any digit run that is not all zeros: earlier
+        // extractions may have used another padding width.
+        bool matchFrameNameSegments(const std::vector<FrameNameSegment>& segments, const size_t index,
+                                    const std::string_view name, const size_t pos, const bool allow_zero = false) {
+            if (index == segments.size())
+                return pos == name.size();
+            const auto& segment = segments[index];
+            if (!segment.number) {
+                return name.substr(pos, segment.literal.size()) == segment.literal &&
+                       matchFrameNameSegments(segments, index + 1, name, pos + segment.literal.size(), allow_zero);
+            }
+            bool nonzero = false;
+            for (size_t end = pos; end < name.size() && std::isdigit(static_cast<unsigned char>(name[end]));) {
+                nonzero |= name[end] != '0';
+                ++end;
+                if ((nonzero || (allow_zero && name.substr(pos, end - pos).find_first_not_of('0') == std::string_view::npos)) &&
+                    matchFrameNameSegments(segments, index + 1, name, end, allow_zero))
+                    return true;
+            }
+            return false;
+        }
+    } // namespace
 
+    std::string formatFrameFilenameStem(const std::string_view pattern, const int frame_number) {
+        std::string out;
+        out.reserve(pattern.size() + 8);
+        for (const auto& segment : parseFrameFilenamePattern(pattern)) {
+            if (segment.number)
+                appendFrameNumber(out, frame_number, segment.min_width);
+            else
+                out += segment.literal;
+        }
         return out;
     }
 
-    bool isGeneratedFrameFilename(const std::filesystem::path& path, std::string_view pattern) {
-        auto extension = path.extension().string();
-        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (extension != ".png" && extension != ".jpg" && extension != ".jpeg" && extension != ".exr")
+    bool isGeneratedFrameFilename(const std::string_view pattern, const std::string_view filename, const bool allow_zero) {
+        // The writer appends one of these lowercase extensions.
+        if (!filename.ends_with(".png") && !filename.ends_with(".jpg") && !filename.ends_with(".exr") && !filename.ends_with(".tif") && !filename.ends_with(".tiff") && !filename.ends_with(".jxl") && !filename.ends_with(".avif"))
             return false;
-        const auto stem = core::path_to_utf8(path.stem());
-        // Reuse the actual formatter, including padding, %% and legacy patterns.
-        for (size_t start = 0; start < stem.size(); ++start) {
-            int value = 0;
-            for (size_t end = start; end < stem.size() && std::isdigit(static_cast<unsigned char>(stem[end])); ++end) {
-                const int digit = stem[end] - '0';
-                if (value > (std::numeric_limits<int>::max() - digit) / 10)
-                    break;
-                value = value * 10 + digit;
-                if (value > 0 && formatFrameFilenameStem(pattern, value) == stem)
-                    return true;
-            }
-        }
-        return false;
+        return matchFrameNameSegments(parseFrameFilenamePattern(pattern), 0,
+                                      filename.substr(0, filename.find_last_of('.')), 0, allow_zero);
     }
 
     std::vector<std::filesystem::path> generatedExtractionFiles(
-        const std::filesystem::path& directory, std::string_view pattern, bool legacy_rgb) {
+        const std::filesystem::path& directory, std::string_view pattern) {
         const auto metadata = directory / "extraction_metadata.json";
         std::unordered_set<std::filesystem::path> previous;
-        if (std::filesystem::is_regular_file(std::filesystem::symlink_status(metadata))) {
-            std::ifstream stream(metadata, std::ios::binary);
+        if (lfs::core::native_fs::is_regular_file(lfs::core::native_fs::symlink_status(metadata))) {
+            std::ifstream stream(lfs::core::native_fs::native_path(metadata), std::ios::binary);
             const auto manifest = nlohmann::json::parse(stream, nullptr, false);
             if (manifest.is_object() && manifest.contains("frames") && manifest["frames"].is_array()) {
                 for (const auto& frame : manifest["frames"]) {
@@ -813,48 +1013,186 @@ namespace lfs::io {
             }
         }
         std::vector<std::filesystem::path> files;
-        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-            if (!std::filesystem::is_regular_file(entry.symlink_status()))
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(lfs::core::native_fs::traversal_path(directory), ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code type_ec;
+            if (!lfs::core::native_fs::is_regular_file(it->symlink_status(type_ec)))
                 continue;
-            auto extension = entry.path().extension().string();
-            std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            const bool image = extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".exr";
-            if (entry.path().filename() == "extraction_metadata.json" ||
-                (image && (previous.contains(entry.path().filename()) || isGeneratedFrameFilename(entry.path(), pattern) ||
-                           (legacy_rgb && extension != ".exr"))))
-                files.push_back(entry.path());
+            const auto name = it->path().filename();
+            if (name == "extraction_metadata.json" || previous.contains(name) ||
+                isGeneratedFrameFilename(pattern, core::path_to_utf8(name), true))
+                files.push_back(lfs::core::native_fs::entry_path(directory, it->path()));
         }
         return files;
     }
 
     class VideoFrameExtractor::Impl {
     public:
+        // Each kept segment is extracted on its own, so the decoder seeks to it and never decodes a cut stretch;
+        // progress, the sink session and one metadata file then cover them all.
         bool extract(const Params& params, std::string& error, media::FrameSink* provided_sink = nullptr, bool legacy_file_policy = false) {
+            if (params.segments.empty())
+                return extractRange(params, error, provided_sink, legacy_file_policy, nullptr);
+            outcome_ = ExtractionOutcome::Failed;
+            failure_.reset();
+            const auto segments = joinTouching(params.segments);
+            for (std::size_t i = 0; i < segments.size(); ++i) {
+                const auto& segment = segments[i];
+                const bool to_stream_end = segment.end == -1.0;
+                if (!std::isfinite(segment.start) || segment.start < 0.0 || !std::isfinite(segment.end) ||
+                    (to_stream_end ? i + 1 != segments.size() : segment.end <= segment.start) ||
+                    (i > 0 && segment.start < segments[i - 1].end)) {
+                    error = "Trim segments must be in time order without overlaps";
+                    failure_ = make_error({.code = ErrorCode::InvalidArgument, .domain = ErrorDomain::IO, .detail = error, .detection = LFS_SOURCE_SITE_CURRENT()});
+                    return false;
+                }
+            }
+            const auto planned = [&](const std::size_t from) {
+                int frames = 0;
+                if (params.mode == ExtractionMode::FPS)
+                    for (std::size_t i = from; i < segments.size(); ++i)
+                        if (segments[i].end >= 0.0)
+                            frames += static_cast<int>(
+                                calculateFpsSampleCount(segments[i].start, segments[i].end, params.fps));
+                return frames;
+            };
+            const bool writes_metadata = params.generate_metadata && (!provided_sink || legacy_file_policy);
+            std::optional<SegmentRunSink> run_sink;
+            if (provided_sink)
+                run_sink.emplace(*provided_sink);
+            int done = 0, discarded = 0;
+            nlohmann::json metadata;
+            for (std::size_t i = 0; i < segments.size(); ++i) {
+                Params part = params;
+                part.segments.clear();
+                part.start_time = segments[i].start;
+                part.end_time = segments[i].end;
+                int finished = 0, skipped = 0;
+                const int later = planned(i + 1);
+                part.progress_callback = [&](const int current, const int total, const int dropped) {
+                    finished = current;
+                    skipped = dropped;
+                    if (params.progress_callback)
+                        params.progress_callback(done + current, done + total + later, discarded + dropped);
+                };
+                if (run_sink)
+                    run_sink->setLast(i + 1 == segments.size());
+                nlohmann::json part_metadata;
+                if (!extractRange(part, error, run_sink ? &*run_sink : nullptr, legacy_file_policy,
+                                  writes_metadata ? &part_metadata : nullptr)) {
+                    if (run_sink)
+                        run_sink->abortOpen(outcome_ == ExtractionOutcome::Cancelled ? media::SinkOutcome::Cancelled
+                                                                                     : media::SinkOutcome::Failed,
+                                            error);
+                    return false;
+                }
+                done += finished;
+                discarded += skipped;
+                if (metadata.is_null()) {
+                    metadata = std::move(part_metadata);
+                } else if (!part_metadata.is_null()) {
+                    for (auto& frame : part_metadata["frames"])
+                        metadata["frames"].push_back(std::move(frame));
+                    addCounts(metadata["performance"], part_metadata["performance"]);
+                    const auto add = [](nlohmann::json& total, const nlohmann::json& part, const char* key) {
+                        total[key] = total.value(key, std::int64_t{0}) + part.value(key, std::int64_t{0});
+                    };
+                    add(metadata, part_metadata, "trimmed_source_frames");
+                    for (const char* key : {"keyframe_seek_count", "estimated_targets", "estimated_source_frames"})
+                        add(metadata["processing"]["frame_selection"], part_metadata["processing"]["frame_selection"], key);
+                }
+            }
+            if (!metadata.is_null()) {
+                for (const auto& segment : segments)
+                    metadata["segments"].push_back({{"start", segment.start}, {"end", segment.end}});
+                const auto path = params.output_dir / "extraction_metadata.json";
+                const bool float_output = params.output_format == media::FramePixelFormat::RGBFloat32;
+                const auto text = params.preserve_source_metadata
+                                      ? metadata.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)
+                                      : metadata.dump(2);
+                const auto result = core::writeTextFileAtomically(path, text,
+                                                                  {.overwrite = !float_output || params.overwrite_metadata,
+                                                                   .durable = false,
+                                                                   .create_directories = false,
+                                                                   .cancelled = params.cancel_requested});
+                if (!result) {
+                    failure_ = result.error();
+                    outcome_ = failure_->code() == ErrorCode::Cancelled ? ExtractionOutcome::Cancelled
+                                                                        : ExtractionOutcome::Failed;
+                    error = "Failed to write extraction metadata " + lfs::core::path_to_utf8(path) + ": " +
+                            std::string(failure_->detail());
+                    return false;
+                }
+            }
+            outcome_ = ExtractionOutcome::Completed;
+            return true;
+        }
+
+        // `metadata`, when given, receives the extraction metadata instead of extraction_metadata.json.
+        bool extractRange(const Params& params, std::string& error, media::FrameSink* provided_sink,
+                          const bool legacy_file_policy, nlohmann::json* const metadata) {
             outcome_ = ExtractionOutcome::Failed;
             failure_.reset();
             error.clear();
+            if (params.preserve_source_metadata && (!params.generate_metadata || (provided_sink && !legacy_file_policy))) {
+                failure_ = make_error({.code = ErrorCode::InvalidArgument, .domain = ErrorDomain::IO, .detail = "Source metadata preservation requires file extraction with a manifest", .detection = LFS_SOURCE_SITE_CURRENT()});
+                error = std::string(failure_->detail());
+                return false;
+            }
+            if (params.write_source_metadata_sidecars && (!provided_sink || !legacy_file_policy || !params.preserve_source_metadata || embeddedMetadataPolicy(params.format).empty())) {
+                failure_ = make_error({.code = ErrorCode::InvalidArgument, .domain = ErrorDomain::IO, .detail = "Source metadata sidecars require MediaIngest file extraction with source preservation", .detection = LFS_SOURCE_SITE_CURRENT()});
+                error = std::string(failure_->detail());
+                return false;
+            }
+            if (params.embed_source_metadata && (!params.preserve_source_metadata || embeddedMetadataPolicy(params.format).empty())) {
+                failure_ = make_error({.code = ErrorCode::InvalidArgument, .domain = ErrorDomain::IO, .detail = "Embedded source metadata requires JPEG, PNG, TIFF16, EXR, JXL or AVIF file extraction with preservation enabled", .detection = LFS_SOURCE_SITE_CURRENT()});
+                error = std::string(failure_->detail());
+                return false;
+            }
+            if (const auto valid = media::detail::validateFrameMetadata(params.srt_metadata, params.dji_metadata, params.embed_source_metadata || params.write_source_metadata_sidecars); !valid) {
+                failure_ = valid.error();
+                error = std::string(failure_->detail());
+                return false;
+            }
             const bool float_output = params.output_format == media::FramePixelFormat::RGBFloat32;
             const size_t pixel_bytes = float_output ? 12 : 3;
             if ((params.output_format != media::FramePixelFormat::RGB8 && !float_output) ||
                 (float_output && (!provided_sink || params.convert_hdr_to_sdr)) ||
-                (params.format == ImageFormat::EXR && !float_output)) {
-                failure_ = make_error({.code = ErrorCode::Unsupported, .domain = ErrorDomain::IO, .detail = "EXR requires float samples; float extraction requires a CPU sink and the SDR profile", .detection = LFS_SOURCE_SITE_CURRENT()});
+                ((params.format == ImageFormat::EXR || params.format == ImageFormat::TIFF16 || params.format == ImageFormat::JXL || params.format == ImageFormat::AVIF) && !float_output)) {
+                failure_ = make_error({.code = ErrorCode::Unsupported, .domain = ErrorDomain::IO, .detail = "Float image extraction requires Float32 samples, a CPU sink and no implicit HDR-to-SDR tone mapping", .detection = LFS_SOURCE_SITE_CURRENT()});
                 error = std::string(failure_->detail());
                 return false;
             }
+            if (params.format == ImageFormat::JXL) {
+                const auto valid = media::validateJxlOutputOptions({.lossless = params.jxl_lossless, .distance = params.jxl_distance, .effort = params.jxl_effort, .precision = params.jxl_precision, .transfer = params.jxl_transfer}, params.output_format);
+                if (!valid) {
+                    failure_ = valid.error();
+                    error = std::string(failure_->detail());
+                    return false;
+                }
+            }
             const bool external_sink = provided_sink != nullptr;
             const bool custom_sink = external_sink && !legacy_file_policy;
-            media::FileFrameSink file_sink({params.output_dir, params.filename_pattern,
-                                            params.format == ImageFormat::PNG ? media::FrameFileFormat::PNG : media::FrameFileFormat::JPEG,
-                                            params.jpg_quality});
+            media::FileFrameSinkOptions file_options{params.output_dir, params.filename_pattern, params.format == ImageFormat::PNG ? media::FrameFileFormat::PNG : media::FrameFileFormat::JPEG, params.jpg_quality, {}, false, false, {.overwrite = true, .durable = false, .create_directories = false}, params.first_source_frame_number};
+            file_options.embed_source_metadata = params.embed_source_metadata;
+            file_options.srt_metadata = params.srt_metadata;
+            file_options.dji_metadata = params.dji_metadata;
+            file_options.image_output = params.jpeg_metadata_output;
+            media::FileFrameSink file_sink(std::move(file_options));
             auto& sink = provided_sink ? *provided_sink : static_cast<media::FrameSink&>(file_sink);
             bool sink_started = false;
             size_t accepted_frames = 0;
-            const auto check_sink = [](const media::SinkResult& result) {
-                if (!result && result.error().code() == ErrorCode::Cancelled)
-                    throw ExtractionCancelled{};
-                if (!result)
+            const auto check_sink = [this](const media::SinkResult& result) {
+                if (!result) {
+                    failure_ = result.error();
+                    if (result.error().code() == ErrorCode::Cancelled)
+                        throw ExtractionCancelled{};
                     throw std::runtime_error("Frame sink failed: " + std::string(result.error().detail()));
+                }
+            };
+            const auto throw_if_cancelled = [&]() {
+                if (params.cancel_requested && params.cancel_requested())
+                    throw ExtractionCancelled{};
             };
             const auto abort_sink = [&](media::SinkOutcome outcome) {
                 if (sink_started) {
@@ -875,6 +1213,7 @@ namespace lfs::io {
             uint8_t* cpu_contiguous_buffer = nullptr;
             std::vector<uint8_t> rot_buf;
             std::unique_ptr<media::detail::GpuJpegEncoder> gpu_jpeg;
+            std::vector<uint8_t> rgb_scratch;
             bool using_hw_decode = false;
             AVHWDeviceType hw_device_type = AV_HWDEVICE_TYPE_NONE;
             HwDecoderState hw_decoder_state;
@@ -896,7 +1235,7 @@ namespace lfs::io {
             };
 
             try {
-                const std::string video_path_utf8 = lfs::core::path_to_utf8(params.video_path);
+                const std::string video_path_utf8 = lfs::core::path_to_native_utf8(params.video_path);
 
                 if (avformat_open_input(&fmt_ctx, video_path_utf8.c_str(), nullptr,
                                         nullptr) < 0) {
@@ -912,9 +1251,11 @@ namespace lfs::io {
                     return false;
                 }
                 AVStream* video_stream = fmt_ctx->streams[video_stream_idx];
+                (void)lfs::io::video::rewindProbedVideoStream(fmt_ctx, video_stream_idx);
+                const bool untimed_stream = fmt_ctx->iformat &&
+                                            (fmt_ctx->iformat->flags & AVFMT_NOTIMESTAMPS) != 0;
                 if (!probe.metadata_complete)
                     LOG_WARN("Could not complete video-only stream metadata probe; some source metadata may be unavailable");
-                av_seek_frame(fmt_ctx, video_stream_idx, 0, AVSEEK_FLAG_BACKWARD);
                 const AVCodecID codec_id = video_stream->codecpar->codec_id;
                 int dv_profile = 0;
                 int dv_compatibility = 0;
@@ -1011,7 +1352,7 @@ namespace lfs::io {
 #endif
 
                 if (!codec) {
-                    codec = avcodec_find_decoder(codec_id);
+                    codec = media::detail::softwareVideoDecoder(codec_id);
                     if (!codec) {
                         error = "Unsupported codec";
                         if (hw_device_ctx)
@@ -1054,6 +1395,11 @@ namespace lfs::io {
                         }
                         codec_ctx->opaque = &hw_decoder_state;
                         codec_ctx->get_format = get_hw_format;
+                        if (codec_id == AV_CODEC_ID_VP9) {
+                            codec_ctx->pkt_timebase = video_stream->time_base;
+                            hw_decoder_state.using_hardware = &using_hw_decode;
+                            codec_ctx->get_format = get_vp9_format;
+                        }
                     } else {
                         const unsigned int hardware_threads = std::max(1U, std::thread::hardware_concurrency());
                         codec_ctx->thread_count = std::min(MAX_SW_DECODE_THREADS,
@@ -1085,7 +1431,7 @@ namespace lfs::io {
                     hw_device_type = AV_HWDEVICE_TYPE_NONE;
                     hw_decoder_state.pixel_format = AV_PIX_FMT_NONE;
                     decoder_backend = "ffmpeg_software";
-                    codec = avcodec_find_decoder(codec_id);
+                    codec = media::detail::softwareVideoDecoder(codec_id);
                     if (!codec) {
                         error = "Unsupported codec";
                         avformat_close_input(&fmt_ctx);
@@ -1101,9 +1447,15 @@ namespace lfs::io {
                     video_fps = validFrameRate(video_stream->r_frame_rate);
                 if (video_fps <= 0.0)
                     video_fps = 30.0;
-                double video_duration = validDurationSeconds(fmt_ctx->duration, AVRational{1, AV_TIME_BASE});
+                // Untimed streams have no timestamp grid; use sequential decode cadence.
+                double source_frame_fps = untimed_stream ? video_fps : validFrameRate(video_stream->r_frame_rate);
+                if (source_frame_fps <= 0.0)
+                    source_frame_fps = video_fps;
+                // Audio can outlast the selected video. Sampling to the movie duration then asks the sparse
+                // decoder for frames beyond video EOF, so use the selected stream's duration when available.
+                double video_duration = validDurationSeconds(video_stream->duration, video_stream->time_base);
                 if (video_duration <= 0.0)
-                    video_duration = validDurationSeconds(video_stream->duration, video_stream->time_base);
+                    video_duration = validDurationSeconds(fmt_ctx->duration, AVRational{1, AV_TIME_BASE});
                 const double time_base = stream_time_base;
 
                 if ((src_width != video_stream->codecpar->width ||
@@ -1121,15 +1473,55 @@ namespace lfs::io {
                     throw std::runtime_error(std::string(failure_->detail()));
                 }
                 const std::size_t frame_size = layout.rgb_bytes * (float_output ? 4 : 1);
+                frame = av_frame_alloc();
+                sw_frame = av_frame_alloc();
+                packet = av_packet_alloc();
+                if (!frame || !sw_frame || !packet) {
+                    error = "Failed to allocate frame/packet";
+                    throw std::runtime_error(error);
+                }
+                DecoderPump decoder_pump(fmt_ctx, codec_ctx, packet, video_stream_idx);
+                bool prefetched_color_frame = false;
+                int discarded_color_probe_frames = 0;
+                const auto next_decoded_frame = [&]() {
+                    if (prefetched_color_frame) {
+                        prefetched_color_frame = false;
+                        return DecoderPumpResult::Frame;
+                    }
+                    return decoder_pump.next(frame, error);
+                };
                 std::unique_ptr<media::detail::LinearFrameConverter> linear_converter;
                 media::FrameColor output_color;
                 if (float_output) {
-                    if (dv_profile > 0 || video_stream->codecpar->color_trc == AVCOL_TRC_SMPTE2084 || video_stream->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67 ||
+                    if (dv_profile > 0 || (video_stream->codecpar->color_trc == AVCOL_TRC_SMPTE2084 && params.float_color_profile != media::FloatColorProfile::PqNits) || (video_stream->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67 && params.float_color_profile != media::FloatColorProfile::HlgScene) ||
                         video_stream->codecpar->color_trc == AVCOL_TRC_LOG || video_stream->codecpar->color_trc == AVCOL_TRC_LOG_SQRT) {
-                        failure_ = make_error({.code = ErrorCode::Unsupported, .domain = ErrorDomain::IO, .detail = "HDR/Dolby Vision is outside the float SDR profile", .detection = LFS_SOURCE_SITE_CURRENT()});
+                        failure_ = make_error({.code = ErrorCode::Unsupported, .domain = ErrorDomain::IO, .detail = "Source HDR transfer or Dolby Vision is outside the selected float profile", .detection = LFS_SOURCE_SITE_CURRENT()});
                         throw std::runtime_error(std::string(failure_->detail()));
                     }
-                    linear_converter = std::make_unique<media::detail::LinearFrameConverter>(*video_stream->codecpar, params.input_color);
+                    AVCodecParameters color_source = *video_stream->codecpar;
+                    if (params.float_color_profile != media::FloatColorProfile::Sdr) {
+                        // Some HEVC containers omit color tags carried by the
+                        // decoded frame. Read that declaration without losing the
+                        // first frame or inventing primaries/transfer metadata.
+                        if (params.cancel_requested && params.cancel_requested())
+                            throw ExtractionCancelled{};
+                        const auto first = decoder_pump.next(frame, error);
+                        if (first != DecoderPumpResult::Frame) {
+                            if (first == DecoderPumpResult::EndOfStream)
+                                error = "HDR float extraction requires a decoded source frame";
+                            throw std::runtime_error(error);
+                        }
+                        prefetched_color_frame = true;
+                        if (frame->color_trc != AVCOL_TRC_UNSPECIFIED)
+                            color_source.color_trc = frame->color_trc;
+                        if (frame->color_primaries != AVCOL_PRI_UNSPECIFIED)
+                            color_source.color_primaries = frame->color_primaries;
+                        if (frame->colorspace != AVCOL_SPC_UNSPECIFIED)
+                            color_source.color_space = frame->colorspace;
+                        if (frame->color_range != AVCOL_RANGE_UNSPECIFIED)
+                            color_source.color_range = frame->color_range;
+                    }
+                    linear_converter = std::make_unique<media::detail::LinearFrameConverter>(color_source, params.input_color, params.float_color_profile);
                     const auto color = linear_converter->outputColor();
                     if (!color) {
                         failure_ = color.error();
@@ -1142,38 +1534,24 @@ namespace lfs::io {
 
                 const int64_t stream_start_timestamp =
                     video_stream->start_time == AV_NOPTS_VALUE ? 0 : video_stream->start_time;
-                const double stream_start_seconds =
-                    static_cast<double>(stream_start_timestamp) * time_base;
                 const auto stream_timestamp_for_time =
                     [&](const double seconds) {
-                        const long double timestamp =
-                            static_cast<long double>(stream_start_timestamp) +
-                            std::round(static_cast<long double>(seconds) /
-                                       time_base);
-                        if (timestamp <
-                                static_cast<long double>(
-                                    std::numeric_limits<int64_t>::min()) ||
-                            timestamp >
-                                static_cast<long double>(
-                                    std::numeric_limits<int64_t>::max())) {
-                            throw std::invalid_argument(
-                                "Invalid extraction parameters: trim range "
-                                "exceeds stream timestamp limits");
-                        }
-                        return static_cast<int64_t>(timestamp);
+                        return timestampAtOrAfterTime(
+                            seconds, video_stream->time_base,
+                            stream_start_timestamp);
                     };
 
-                if (video_duration <= 0.0 && params.end_time < 0.0) {
+                if (video_duration <= 0.0 && params.end_time < 0.0 && !untimed_stream) {
                     error = "Could not determine video duration";
                     throw std::runtime_error(error);
                 }
 
                 const double start_time = params.start_time;
-                double end_time =
-                    params.end_time < 0.0 ? video_duration : params.end_time;
+                bool extract_to_stream_end = params.end_time < 0.0;
+                const bool unknown_stream_end = extract_to_stream_end && untimed_stream && video_duration <= 0.0;
+                double end_time = unknown_stream_end ? 0.0 : (extract_to_stream_end ? video_duration : params.end_time);
                 // Plain interval extraction can read to EOF when the duration estimate is short.
                 // FPS sampling and sharpness windows retain their existing time boundaries.
-                bool extract_to_stream_end = params.end_time < 0.0;
                 if (video_duration > 0.0) {
                     const double duration_tolerance =
                         std::max(1.0e-6, time_base);
@@ -1190,14 +1568,62 @@ namespace lfs::io {
                 }
                 extract_to_stream_end = extract_to_stream_end &&
                                         !(params.sharpness.enabled && params.sharpness.window_mode);
-                const double trim_duration = end_time - start_time;
-                if (!std::isfinite(trim_duration) || trim_duration <= 0.0) {
+                // Stream copies can report an end beyond the last frame's presentation interval.
+                // Bound FPS targets by decoded coverage before scheduling them.
+                if (params.mode == ExtractionMode::FPS &&
+                    !params.sharpness.enabled && !untimed_stream && fmt_ctx->pb &&
+                    (fmt_ctx->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
+                    av_seek_frame(fmt_ctx, video_stream_idx,
+                                  stream_timestamp_for_time(end_time) - 1,
+                                  AVSEEK_FLAG_BACKWARD) >= 0) {
+                    avcodec_flush_buffers(codec_ctx);
+                    decoder_pump.resetAfterSeek();
+                    // The probe reuses the frame an HDR color probe prefetched; the rewind decodes it again.
+                    if (prefetched_color_frame)
+                        ++discarded_color_probe_frames;
+                    prefetched_color_frame = false;
+                    double decoded_end_time = -1.0;
+                    while (true) {
+                        if (params.cancel_requested && params.cancel_requested())
+                            throw ExtractionCancelled{};
+                        const DecoderPumpResult result = decoder_pump.next(frame, error);
+                        if (result == DecoderPumpResult::Error)
+                            throw std::runtime_error(error);
+                        if (result == DecoderPumpResult::EndOfStream)
+                            break;
+                        if (frame->best_effort_timestamp == AV_NOPTS_VALUE && frame->pts == AV_NOPTS_VALUE) {
+                            decoded_end_time = end_time;
+                            break;
+                        }
+                        const double frame_time = frameTimestampSeconds(
+                            frame, time_base, 0, video_fps, stream_start_timestamp, false);
+                        if (frame_time >= end_time)
+                            break;
+                        const double frame_duration = frame->duration > 0
+                                                          ? static_cast<double>(frame->duration) * time_base
+                                                          : 1.0 / video_fps;
+                        decoded_end_time = std::max(decoded_end_time, frame_time + frame_duration);
+                    }
+                    if (decoded_end_time > start_time)
+                        end_time = std::min(end_time, decoded_end_time);
+                    if (av_seek_frame(fmt_ctx, video_stream_idx, stream_start_timestamp,
+                                      AVSEEK_FLAG_BACKWARD) < 0) {
+                        throw std::runtime_error("Failed to rewind video after checking its final frame");
+                    }
+                    avcodec_flush_buffers(codec_ctx);
+                    decoder_pump.resetAfterSeek();
+                    av_frame_unref(frame);
+                }
+                const double trim_duration = unknown_stream_end ? 0.0 : end_time - start_time;
+                if (!unknown_stream_end && (!std::isfinite(trim_duration) || trim_duration <= 0.0)) {
                     error = "Invalid extraction parameters: invalid video trim range";
                     throw std::invalid_argument(error);
                 }
 
                 int64_t total_frames = video_stream->nb_frames;
-                if (total_frames <= 0 || video_duration <= 0.0) {
+                if (unknown_stream_end) {
+                    total_frames = 0;
+                } else if (total_frames <= 0 || video_duration <= 0.0) {
                     const long double estimated_frames =
                         std::ceil(static_cast<long double>(trim_duration) *
                                   video_fps);
@@ -1221,10 +1647,19 @@ namespace lfs::io {
                 const double target_interval = 1.0 / target_fps;
                 double next_capture_time = start_time;
                 const std::size_t fps_target_count =
-                    params.mode == ExtractionMode::FPS
+                    params.mode == ExtractionMode::FPS && !unknown_stream_end
                         ? calculateFpsSampleCount(start_time, end_time,
                                                   target_fps)
                         : 0;
+                const auto fps_timestamp_for_index = [&](const std::size_t index) {
+                    return fpsTargetTimestamp(start_time, target_fps, index,
+                                              video_stream->time_base,
+                                              stream_start_timestamp);
+                };
+                const TimestampBoundary start_timestamp_boundary = timestampBoundary(
+                    start_time, video_stream->time_base, stream_start_timestamp);
+                const TimestampBoundary end_timestamp_boundary = timestampBoundary(
+                    end_time, video_stream->time_base, stream_start_timestamp);
                 if (fps_target_count >
                     static_cast<std::size_t>(
                         std::numeric_limits<int>::max())) {
@@ -1233,22 +1668,48 @@ namespace lfs::io {
                         "exceeds supported limits";
                     throw std::invalid_argument(error);
                 }
-                const int estimated_total =
-                    params.mode == ExtractionMode::FPS
-                        ? static_cast<int>(fps_target_count)
-                        : estimateFramesToExtract(
-                              params.mode, start_time, end_time, target_fps,
-                              total_frames, frame_step);
+                const int estimated_total = unknown_stream_end ? 0 : params.mode == ExtractionMode::FPS ? static_cast<int>(fps_target_count)
+                                                                                                        : estimateFramesToExtract(params.mode, start_time, end_time, target_fps, total_frames, frame_step);
                 // Estimated frames per sliding window (for candidate sampling)
                 int window_est_frames = frame_step;
                 if (params.mode == ExtractionMode::FPS && video_fps > 0 && target_fps > 0)
                     window_est_frames = static_cast<int>(std::round(video_fps / target_fps));
                 window_est_frames = std::max(1, window_est_frames);
+                std::size_t next_fps_target_index = 0;
+                int64_t next_fps_target_timestamp =
+                    params.mode == ExtractionMode::FPS && fps_target_count > 0
+                        ? fps_timestamp_for_index(0)
+                        : AV_NOPTS_VALUE;
 
                 media::SinkSession session;
-                if (external_sink)
+                if (external_sink || params.preserve_source_metadata)
                     session.source = media::detail::describeContext(fmt_ctx);
                 session.source.stream_info_probed = probe.metadata_complete;
+                nlohmann::json source_metadata;
+                if (params.preserve_source_metadata) {
+                    throw_if_cancelled();
+                    try {
+                        auto observed = session.source;
+                        media::detail::collectContextMetadata(fmt_ctx, observed);
+                        auto catalog = media::catalogContainerMetadata(std::move(observed), {}, media::detail::sourceMetadataLocator(params.video_path));
+                        if (!catalog) {
+                            failure_ = catalog.error();
+                            throw std::runtime_error(std::string(failure_->detail()));
+                        }
+                        const auto summary = media::summarizeSourceMetadata(*catalog);
+                        if (!summary) {
+                            failure_ = summary.error();
+                            throw std::runtime_error(std::string(failure_->detail()));
+                        }
+                        source_metadata = media::json_detail::sourceMetadataResult(*catalog, *summary);
+                        if (params.embed_source_metadata || params.write_source_metadata_sidecars)
+                            session.source_metadata = std::make_shared<const media::SourceMetadataCatalog>(std::move(*catalog));
+                    } catch (const std::bad_alloc&) {
+                        failure_ = make_error({.code = ErrorCode::ResourceExhausted, .domain = ErrorDomain::IO, .detail = "Source metadata snapshot allocation failed", .detection = LFS_SOURCE_SITE_CURRENT()});
+                        throw;
+                    }
+                    throw_if_cancelled();
+                }
                 const bool swap_dimensions = params.rotation == 90 || params.rotation == 270;
                 session.output = {swap_dimensions ? out_height : out_width,
                                   swap_dimensions ? out_width : out_height,
@@ -1272,6 +1733,11 @@ namespace lfs::io {
                             start_time, ffmpegError(seek_result));
                     } else {
                         avcodec_flush_buffers(codec_ctx);
+                        decoder_pump.resetAfterSeek();
+                        if (prefetched_color_frame)
+                            ++discarded_color_probe_frames;
+                        prefetched_color_frame = false;
+                        av_frame_unref(frame);
                         LOG_INFO("Seeking to start time: {:.2f}s", start_time);
                     }
                 }
@@ -1280,18 +1746,9 @@ namespace lfs::io {
                     LOG_INFO("Output resolution: {}x{} (from {}x{})", out_width, out_height, src_width, src_height);
                 }
 
-                frame = av_frame_alloc();
-                sw_frame = av_frame_alloc();
-                packet = av_packet_alloc();
-                if (!frame || !sw_frame || !packet) {
-                    error = "Failed to allocate frame/packet";
-                    throw std::runtime_error(error);
-                }
-                DecoderPump decoder_pump(fmt_ctx, codec_ctx, packet, video_stream_idx);
-
                 cpu_contiguous_buffer = new uint8_t[frame_size];
 
-                if (!custom_sink && params.allow_hardware_decode && params.format == ImageFormat::JPG)
+                if (!custom_sink && params.allow_hardware_decode && params.allow_hardware_encode && params.format == ImageFormat::JPG)
                     gpu_jpeg = media::detail::createGpuJpegEncoder({src_width, src_height,
                                                                     out_width, out_height, estimated_total, params.rotation, using_hw_decode,
                                                                     needs_scale, convert_hdr_to_sdr});
@@ -1300,18 +1757,19 @@ namespace lfs::io {
                 const bool full_gpu_pipeline_available = using_hw_decode && gpu_encoding_enabled &&
                                                          hw_device_type == AV_HWDEVICE_TYPE_CUDA && gpu_jpeg->canConvertHardware() &&
                                                          !needs_scale && !convert_hdr_to_sdr;
-                const auto throw_if_cancelled = [&]() {
-                    if (params.cancel_requested && params.cancel_requested())
-                        throw ExtractionCancelled{};
-                };
                 std::unique_ptr<HdrLibplaceboRenderer> hdr_renderer;
                 std::vector<unsigned char> hdr_sdr_buffer;
                 HdrTonemapTiming hdr_timing_total{};
                 double cuda_upload_seconds = 0.0;
                 double jpeg_encode_seconds = 0.0;
                 bool used_gpu_encoding = false;
+                int gpu_nv12_frames = 0, gpu_p010_frames = 0;
+                int gpu_color_frames = 0, host_color_frames = 0, hardware_readback_frames = 0, rgb_readback_frames = 0;
                 double jpeg_write_seconds = 0.0;
                 const auto convert_frame_to_output = [&](AVFrame* source) {
+                    // Host dispatch can still invoke a Vulkan/tensor renderer;
+                    // these counts distinguish it from direct CUDA JPEG handoff.
+                    ++host_color_frames;
                     if (float_output) {
                         const auto converted = linear_converter->convert(*source, out_width, out_height, cpu_contiguous_buffer);
                         if (!converted) {
@@ -1372,10 +1830,8 @@ namespace lfs::io {
                         error = "Failed to configure video color conversion";
                         return false;
                     }
-                    uint8_t* dst_data[4] = {cpu_contiguous_buffer, nullptr, nullptr, nullptr};
-                    int dst_linesize[4] = {out_width * 3, 0, 0, 0};
-                    if (sws_scale(sws_ctx, source->data, source->linesize, 0,
-                                  source_height, dst_data, dst_linesize) <= 0) {
+                    if (scaleToPackedRgb24(sws_ctx, source->data, source->linesize, source_height,
+                                           cpu_contiguous_buffer, out_width, out_height, rgb_scratch) <= 0) {
                         error = "Video color conversion failed";
                         return false;
                     }
@@ -1383,7 +1839,7 @@ namespace lfs::io {
                 };
 
                 if (full_gpu_pipeline_available) {
-                    LOG_INFO("Full GPU pipeline available for NV12 frames: NVDEC decode → GPU color convert → GPU JPEG encode");
+                    LOG_INFO("Full GPU pipeline available for supported NV12/P010 frames: NVDEC decode → GPU color convert → GPU JPEG encode");
                 } else if (convert_hdr_to_sdr && gpu_encoding_enabled) {
                     LOG_INFO("HDR hybrid pipeline: {} decode -> libplacebo Vulkan tone map -> host readback -> CUDA JPEG batch",
                              dv_profile > 0 ? "FFmpeg Dolby Vision" : "CPU");
@@ -1397,7 +1853,10 @@ namespace lfs::io {
                 } else if (params.format == ImageFormat::JPG) {
                     LOG_INFO("Using CPU JPEG encoding");
                 } else {
-                    LOG_INFO("Using CPU {} encoding", float_output ? "EXR" : "PNG");
+                    LOG_INFO("Using CPU {} encoding", params.format == ImageFormat::AVIF ? "AVIF" : params.format == ImageFormat::JXL  ? "JXL"
+                                                                                                : params.format == ImageFormat::TIFF16 ? "TIFF16"
+                                                                                                : float_output                         ? "EXR"
+                                                                                                                                       : "PNG");
                 }
 
                 int in_trim_frame_count = 0;
@@ -1422,7 +1881,7 @@ namespace lfs::io {
                         info.source_component_depth = description->comp[0].depth;
                     info.decode_index = static_cast<uint64_t>(decoded_frame_count - 1);
                     info.relative_seconds = seconds;
-                    info.legacy_source_frame = std::max(1, static_cast<int>(std::llround(seconds * video_fps)) + 1);
+                    info.legacy_source_frame = std::max(1, static_cast<int>(std::llround(seconds * source_frame_fps)) + 1);
                     return info;
                 };
                 const auto emit_rgb = [&](int width, int height, const void* pixels, media::FrameInfo info, double score) {
@@ -1438,6 +1897,13 @@ namespace lfs::io {
                     double timestamp;
                     int source_frame;
                     double sharpness_score;
+                    std::optional<int64_t> source_pts;
+                    media::TimestampOrigin timestamp_origin;
+                };
+                const auto frame_metadata = [](const media::FrameInfo& info, double timestamp, int source_frame, double score) {
+                    return BatchFrameMeta{timestamp, source_frame, score,
+                                          info.source_timestamp ? std::optional<int64_t>(info.source_timestamp->ticks) : std::nullopt,
+                                          info.timestamp_origin};
                 };
                 std::vector<BatchFrameMeta> batch_meta;
                 std::size_t batch_idx = 0;
@@ -1472,16 +1938,14 @@ namespace lfs::io {
                 int in_window_frame_count = 0;
                 struct FrameSaveInfo {
                     std::string filename;
-                    double timestamp;
-                    int source_frame;
-                    double sharpness_score;
+                    BatchFrameMeta frame;
                 };
                 std::vector<FrameSaveInfo> saved_frames;
                 std::unordered_set<std::filesystem::path> emitted_filenames;
 
                 const bool seek_timestamps_available =
                     std::isfinite(time_base) && time_base > 0.0 && std::isfinite(video_duration) &&
-                    video_duration > 0.0;
+                    video_duration > 0.0 && !untimed_stream;
                 // Dolby Vision RPU application requires continuous sequential decode.
                 const FrameSelectionDecision frame_selection = chooseFrameSelection(
                     params, video_fps, target_fps, seek_timestamps_available,
@@ -1497,6 +1961,7 @@ namespace lfs::io {
                              frame_selection_reason, video_fps, target_fps, estimated_total, total_frames);
                 }
 
+                std::optional<media::detail::EmbeddedImageMetadata> jpeg_metadata;
                 auto flush_jpeg_batch = [&]() {
                     if (batch_gpu_ptrs.empty())
                         return;
@@ -1517,16 +1982,43 @@ namespace lfs::io {
                         throw_if_cancelled();
                         if (!encoded[i].empty()) {
                             const auto jpeg_write_started = std::chrono::steady_clock::now();
-                            write_jpeg_to_file(batch_filenames[i], encoded[i]);
+                            auto previous_sidecar = media::detail::PreviousSourceSidecar::inspect(batch_filenames[i]);
+                            auto options = params.jpeg_metadata_output;
+                            const auto cancelled = options.cancelled;
+                            options.cancelled = [&, cancelled] {
+                                return (params.cancel_requested && params.cancel_requested()) || (cancelled && cancelled());
+                            };
+                            if (params.embed_source_metadata) {
+                                if (!jpeg_metadata) {
+                                    auto prepared = media::detail::prepareImageMetadata(*session.source_metadata, session.applied_rotation, media::FrameFileFormat::JPEG, false, params.srt_metadata, params.dji_metadata);
+                                    if (!prepared)
+                                        check_sink(media::SinkResult::failure(prepared.error()));
+                                    jpeg_metadata = std::move(*prepared);
+                                }
+                                media::FrameInfo info;
+                                info.origin = media::FrameOrigin::Decoded;
+                                info.legacy_source_frame = batch_meta[i].source_frame;
+                                info.timestamp_origin = batch_meta[i].timestamp_origin;
+                                if (batch_meta[i].source_pts)
+                                    info.source_timestamp = media::Timestamp{*batch_meta[i].source_pts, {video_stream->time_base.num, video_stream->time_base.den}};
+                                check_sink(core::writeFileAtomically(batch_filenames[i], [&](FILE* stream) { return media::detail::writeJpegMetadata(stream, encoded[i], *jpeg_metadata, batch_encode_w, batch_encode_h, info); }, options));
+                            } else {
+                                check_sink(core::writeFileAtomically(batch_filenames[i], [&](FILE* stream) -> media::SinkResult {
+                                    if (std::fwrite(encoded[i].data(), 1, encoded[i].size(), stream) != encoded[i].size())
+                                        return media::SinkResult::failure(make_error({.code = ErrorCode::Unavailable, .domain = ErrorDomain::IO, .detail = "GPU JPEG output write failed", .detection = LFS_SOURCE_SITE_CURRENT()}));
+                                    return {}; }, options));
+                            }
+                            check_sink(previous_sidecar.removeUnchanged());
                             jpeg_write_seconds += elapsedSeconds(jpeg_write_started);
                             ++written_count;
                             ++accepted_frames;
                             used_gpu_encoding = true;
+                            if (!custom_sink && params.frame_written && i < batch_meta.size())
+                                params.frame_written({batch_filenames[i], batch_encode_w, batch_encode_h,
+                                                      batch_meta[i].timestamp, batch_meta[i].source_frame});
                             if (!custom_sink && params.generate_metadata && i < batch_meta.size()) {
                                 saved_frames.push_back({lfs::core::path_to_utf8(batch_filenames[i].filename()),
-                                                        batch_meta[i].timestamp,
-                                                        batch_meta[i].source_frame,
-                                                        batch_meta[i].sharpness_score});
+                                                        batch_meta[i]});
                             }
                         }
                     }
@@ -1543,14 +2035,20 @@ namespace lfs::io {
                 auto generate_filename = [&](int frame_num) {
                     if (custom_sink)
                         return std::filesystem::path{};
-                    std::string ext = params.format == ImageFormat::PNG ? ".png" : params.format == ImageFormat::EXR ? ".exr"
-                                                                                                                     : ".jpg";
-                    return params.output_dir / (formatFrameFilenameStem(params.filename_pattern, frame_num) + ext);
+                    if (frame_num < 1 || frame_num - 1 > std::numeric_limits<int>::max() - params.first_source_frame_number)
+                        throw std::runtime_error("Output frame number exceeds the supported range");
+                    const int output_number = params.first_source_frame_number + frame_num - 1;
+                    std::string ext = params.format == ImageFormat::AVIF ? ".avif" : params.format == ImageFormat::JXL  ? ".jxl"
+                                                                                 : params.format == ImageFormat::TIFF16 ? ".tif"
+                                                                                 : params.format == ImageFormat::PNG    ? ".png"
+                                                                                 : params.format == ImageFormat::EXR    ? ".exr"
+                                                                                                                        : ".jpg";
+                    return params.output_dir / lfs::core::utf8_to_path(formatFrameFilenameStem(params.filename_pattern, output_number) + ext);
                 };
 
                 const auto source_frame_for_time = [&](const double frame_time) {
                     return std::max(
-                        1, static_cast<int>(std::llround(frame_time * video_fps)) + 1);
+                        1, static_cast<int>(std::llround(frame_time * source_frame_fps)) + 1);
                 };
 
                 auto reserve_output_filename = [&](const std::filesystem::path& filename,
@@ -1571,14 +2069,31 @@ namespace lfs::io {
                     throw_if_cancelled();
                 };
 
-                auto should_extract_frame = [&](const double frame_time) {
+                auto should_extract_frame = [&](const AVFrame* const decoded_frame,
+                                                const double frame_time) {
                     bool should_extract = false;
                     if (params.mode == ExtractionMode::FPS) {
-                        should_extract = frame_time + 1.0e-6 >= next_capture_time;
-                        if (should_extract) {
+                        const int64_t timestamp = frameTimestampTicks(decoded_frame);
+                        if (timestamp != AV_NOPTS_VALUE) {
+                            while (next_fps_target_index < fps_target_count &&
+                                   timestamp >= next_fps_target_timestamp) {
+                                should_extract = true;
+                                ++next_fps_target_index;
+                                if (next_fps_target_index < fps_target_count)
+                                    next_fps_target_timestamp = fps_timestamp_for_index(next_fps_target_index);
+                            }
+                            if (next_fps_target_index < fps_target_count)
+                                next_capture_time = fpsSampleTime(start_time, end_time, target_fps,
+                                                                  next_fps_target_index);
+                        } else if (frame_time + 1.0e-6 >= next_capture_time) {
+                            should_extract = true;
                             do {
                                 next_capture_time += target_interval;
-                            } while (next_capture_time <= frame_time + 1.0e-6);
+                                ++next_fps_target_index;
+                            } while (next_fps_target_index < fps_target_count &&
+                                     next_capture_time <= frame_time + 1.0e-6);
+                            if (next_fps_target_index < fps_target_count)
+                                next_fps_target_timestamp = fps_timestamp_for_index(next_fps_target_index);
                         }
                     } else {
                         should_extract = in_trim_frame_count % frame_step == 0;
@@ -1610,9 +2125,11 @@ namespace lfs::io {
                     }
                     emit_rgb(write_w, write_h, write_data, best->info, best->score);
                     ++written_count;
+                    if (!custom_sink && params.frame_written)
+                        params.frame_written({fname, write_w, write_h, best->timestamp, best->source_frame});
                     if (!custom_sink && params.generate_metadata) {
-                        saved_frames.push_back({lfs::core::path_to_utf8(fname.filename()), best->timestamp,
-                                                best->source_frame, best->score});
+                        saved_frames.push_back({lfs::core::path_to_utf8(fname.filename()),
+                                                frame_metadata(best->info, best->timestamp, best->source_frame, best->score)});
                     }
                     finish_selected_frame();
                     window_best.reset();
@@ -1631,26 +2148,46 @@ namespace lfs::io {
                         decoded_software_format = hw_sw_format;
                     }
                     const bool use_full_gpu_pipeline =
-                        full_gpu_pipeline_available && hw_sw_format == AV_PIX_FMT_NV12;
+                        full_gpu_pipeline_available && (hw_sw_format == AV_PIX_FMT_NV12 || hw_sw_format == AV_PIX_FMT_P010LE) &&
+                        hw_frame->width == src_width && hw_frame->height == src_height &&
+                        media::detail::cudaFrameColorSupported(hw_frame, source_colorspace);
 
                     if (full_gpu_pipeline_available && !use_full_gpu_pipeline &&
                         !logged_hw_format_fallback) {
-                        LOG_INFO("Hardware frame format is {}; using CPU transfer/color conversion",
-                                 pixelFormatName(hw_sw_format));
+                        LOG_INFO("Hardware frame format is {} (matrix={}, chroma={}); using CPU transfer/color conversion",
+                                 pixelFormatName(hw_sw_format), static_cast<int>(hw_frame->colorspace), static_cast<int>(hw_frame->chroma_location));
                         logged_hw_format_fallback = true;
                     }
 
                     if (use_full_gpu_pipeline) {
-                        const auto hardware_frame = media::detail::cudaFrameView(hw_frame);
+                        const auto hardware_frame = media::detail::cudaFrameView(hw_frame, source_range == AVCOL_RANGE_JPEG, source_colorspace);
                         if (!hardware_frame)
                             throw lfs::Exception(hardware_frame.error());
-                        gpu_jpeg->convertHardware(*hardware_frame, params.sharpness.enabled ? cpu_contiguous_buffer : nullptr);
+                        gpu_jpeg->convertHardware(*hardware_frame);
+                        ++gpu_color_frames;
+                        if (hw_sw_format == AV_PIX_FMT_P010LE)
+                            ++gpu_p010_frames;
+                        else
+                            ++gpu_nv12_frames;
                         double frame_score = 0.0;
                         if (params.sharpness.enabled) {
-                            frame_score = computeSharpnessScore(
-                                cpu_contiguous_buffer, out_width, out_height, params.sharpness.algorithm);
+                            const auto score = gpu_jpeg->scoreHardware(params.sharpness.algorithm);
+                            if (score) {
+                                frame_score = *score;
+                            } else {
+                                gpu_jpeg->readHardware(cpu_contiguous_buffer);
+                                ++rgb_readback_frames;
+                                frame_score = computeSharpnessScore(cpu_contiguous_buffer, out_width, out_height,
+                                                                    params.sharpness.algorithm);
+                            }
                             if (params.sharpness.window_mode) {
-                                consider_window_frame(cpu_contiguous_buffer, current_info, frame_score, current_frame_time, current_src_frame);
+                                if (!window_best || frame_score > window_best->score) {
+                                    if (score) {
+                                        gpu_jpeg->readHardware(cpu_contiguous_buffer);
+                                        ++rgb_readback_frames;
+                                    }
+                                    consider_window_frame(cpu_contiguous_buffer, current_info, frame_score, current_frame_time, current_src_frame);
+                                }
                                 gpu_jpeg->finishHardware();
                                 return;
                             }
@@ -1676,7 +2213,7 @@ namespace lfs::io {
                         void* dst_ptr = gpu_jpeg->queueHardware(batch_idx);
                         batch_gpu_ptrs.push_back(dst_ptr);
                         batch_filenames.push_back(filename);
-                        batch_meta.push_back({current_frame_time, current_src_frame, frame_score});
+                        batch_meta.push_back(frame_metadata(current_info, current_frame_time, current_src_frame, frame_score));
                         batch_idx++;
 
                         if (batch_idx >= jpeg_batch_size) {
@@ -1691,6 +2228,7 @@ namespace lfs::io {
                                     ffmpegError(transfer_result);
                             throw std::runtime_error(error);
                         }
+                        ++hardware_readback_frames;
                         const int props_result = av_frame_copy_props(sw_frame, hw_frame);
                         if (props_result < 0) {
                             av_frame_unref(sw_frame);
@@ -1774,7 +2312,7 @@ namespace lfs::io {
 
                             batch_gpu_ptrs.push_back(dst_ptr);
                             batch_filenames.push_back(filename);
-                            batch_meta.push_back({current_frame_time, current_src_frame, frame_score});
+                            batch_meta.push_back(frame_metadata(current_info, current_frame_time, current_src_frame, frame_score));
                             batch_idx++;
 
                             if (batch_idx >= jpeg_batch_size) {
@@ -1783,11 +2321,11 @@ namespace lfs::io {
                         } else {
                             emit_rgb(hw_rot_w, hw_rot_h, cpu_contiguous_buffer, current_info, frame_score);
                             ++written_count;
+                            if (!custom_sink && params.frame_written)
+                                params.frame_written({filename, hw_rot_w, hw_rot_h, current_frame_time, current_src_frame});
                             if (!custom_sink && params.generate_metadata) {
                                 saved_frames.push_back({lfs::core::path_to_utf8(filename.filename()),
-                                                        current_frame_time,
-                                                        current_src_frame,
-                                                        frame_score});
+                                                        frame_metadata(current_info, current_frame_time, current_src_frame, frame_score)});
                             }
                         }
                     }
@@ -1818,7 +2356,7 @@ namespace lfs::io {
                             for (size_t i = 0; i < scoring_proxy.size(); ++i) {
                                 float value = 0;
                                 std::memcpy(&value, cpu_contiguous_buffer + i * sizeof(float), sizeof(float));
-                                scoring_proxy[i] = static_cast<uint8_t>(std::lround(std::clamp(value, 0.f, 1.f) * 255.f));
+                                scoring_proxy[i] = static_cast<uint8_t>(std::lround(std::clamp(value * (output_color.units == media::ColorUnits::Nits ? .0001f : 1.f), 0.f, 1.f) * 255.f));
                             }
                             score_pixels = scoring_proxy.data();
                         }
@@ -1867,7 +2405,7 @@ namespace lfs::io {
 
                         batch_gpu_ptrs.push_back(dst_ptr);
                         batch_filenames.push_back(filename);
-                        batch_meta.push_back({current_frame_time, current_src_frame, frame_score});
+                        batch_meta.push_back(frame_metadata(current_info, current_frame_time, current_src_frame, frame_score));
                         batch_idx++;
 
                         if (batch_idx >= jpeg_batch_size) {
@@ -1876,11 +2414,11 @@ namespace lfs::io {
                     } else {
                         emit_rgb(sw_rot_w, sw_rot_h, cpu_contiguous_buffer, current_info, frame_score);
                         ++written_count;
+                        if (!custom_sink && params.frame_written)
+                            params.frame_written({filename, sw_rot_w, sw_rot_h, current_frame_time, current_src_frame});
                         if (!custom_sink && params.generate_metadata) {
                             saved_frames.push_back({lfs::core::path_to_utf8(filename.filename()),
-                                                    current_frame_time,
-                                                    current_src_frame,
-                                                    frame_score});
+                                                    frame_metadata(current_info, current_frame_time, current_src_frame, frame_score)});
                         }
                     }
 
@@ -1898,6 +2436,8 @@ namespace lfs::io {
                 media::FrameInfo retained_info;
                 double retained_frame_time = 0.0;
                 double retained_frame_duration = 0.0;
+                int64_t retained_frame_timestamp = AV_NOPTS_VALUE;
+                int64_t retained_frame_duration_ticks = 0;
                 const auto retain_frame =
                     [&](AVFrame* const retained_source, const double frame_time,
                         const double frame_duration) {
@@ -1910,6 +2450,9 @@ namespace lfs::io {
                             throw std::runtime_error(error);
                         }
                         has_retained_frame = true;
+                        retained_frame_timestamp = frameTimestampTicks(retained_source);
+                        retained_frame_duration_ticks =
+                            std::max<int64_t>(0, retained_source->duration);
                         retained_info = frame_info(retained_source, frame_time);
                         retained_frame_time = frame_time;
                         retained_frame_duration = frame_duration;
@@ -1930,13 +2473,23 @@ namespace lfs::io {
                 const auto process_sequential_frame = [&](AVFrame* const decoded_frame) {
                     const double frame_time = frameTimestampSeconds(
                         decoded_frame, time_base, decoded_frame_count - 1,
-                        video_fps, stream_start_seconds);
-                    if (frame_time < start_time)
+                        video_fps, stream_start_timestamp, untimed_stream);
+                    const int64_t timestamp = untimed_stream ? AV_NOPTS_VALUE : frameTimestampTicks(decoded_frame);
+                    if ((timestamp != AV_NOPTS_VALUE &&
+                         timestamp < start_timestamp_boundary.first_at_or_after) ||
+                        (timestamp == AV_NOPTS_VALUE && frame_time < start_time))
                         return false;
-                    const bool past_end =
-                        params.mode == ExtractionMode::FPS
-                            ? frame_time >= end_time
-                            : !extract_to_stream_end && frame_time > end_time;
+                    const bool past_end = !unknown_stream_end &&
+                                          (params.mode == ExtractionMode::FPS
+                                               ? (timestamp != AV_NOPTS_VALUE
+                                                      ? timestamp >= end_timestamp_boundary.first_at_or_after
+                                                      : frame_time >= end_time)
+                                               : !extract_to_stream_end &&
+                                                     (timestamp != AV_NOPTS_VALUE
+                                                          ? (end_timestamp_boundary.exact_tick
+                                                                 ? timestamp > end_timestamp_boundary.first_at_or_after
+                                                                 : timestamp >= end_timestamp_boundary.first_at_or_after)
+                                                          : frame_time > end_time));
                     if (past_end)
                         return true;
 
@@ -1953,10 +2506,19 @@ namespace lfs::io {
                     current_frame_time = frame_time;
                     current_src_frame = source_frame_for_time(frame_time);
                     if (params.sharpness.enabled && params.sharpness.window_mode) {
-                        const int window_index = params.mode == ExtractionMode::FPS
-                                                     ? static_cast<int>(std::floor(
-                                                           (frame_time - start_time) / target_interval))
-                                                     : in_window_frame_count / frame_step;
+                        int window_index = in_window_frame_count / frame_step;
+                        if (params.mode == ExtractionMode::FPS) {
+                            if (timestamp != AV_NOPTS_VALUE) {
+                                window_index = current_window_idx;
+                                while (static_cast<std::size_t>(window_index + 1) < fps_target_count &&
+                                       timestamp >= fps_timestamp_for_index(
+                                                        static_cast<std::size_t>(window_index + 1)))
+                                    ++window_index;
+                            } else {
+                                window_index = static_cast<int>(std::floor(
+                                    (frame_time - start_time) / target_interval));
+                            }
+                        }
                         if (window_index != current_window_idx) {
                             flush_window();
                             current_window_idx = window_index;
@@ -1995,7 +2557,7 @@ namespace lfs::io {
                             process_frame_hw(decoded_frame);
                         else
                             process_frame_sw(decoded_frame);
-                    } else if (should_extract_frame(frame_time)) {
+                    } else if (should_extract_frame(decoded_frame, frame_time)) {
                         if (using_hw_decode &&
                             decoded_frame->format == hw_decoder_state.pixel_format)
                             process_frame_hw(decoded_frame);
@@ -2007,46 +2569,94 @@ namespace lfs::io {
 
                 bool sparse_seek_fallback = false;
                 if (use_sparse_keyframe_seek) {
+                    double observed_seek_preroll = 0.0;
+                    int64_t last_decoded_timestamp = AV_NOPTS_VALUE;
+                    // A seek flushes the decoder and restarts at the keyframe before the target. It pays off only
+                    // when a whole keyframe interval lies between the last decoded frame and that keyframe.
+                    const auto seek_skips_keyframe_interval = [&](const int64_t target_keyframe_timestamp) {
+                        if (last_decoded_timestamp == AV_NOPTS_VALUE)
+                            return true;
+                        const AVIndexEntry* const next_keyframe =
+                            avformat_index_get_entry_from_timestamp(video_stream, last_decoded_timestamp + 1, 0);
+                        return next_keyframe && target_keyframe_timestamp > next_keyframe->timestamp;
+                    };
                     for (std::size_t target_index = 0;
                          target_index < fps_target_count; ++target_index) {
                         throw_if_cancelled();
                         const double target_time = fpsSampleTime(
                             start_time, end_time, target_fps, target_index);
-                        const int64_t target_timestamp =
-                            stream_timestamp_for_time(target_time);
-                        const int seek_result = av_seek_frame(
-                            fmt_ctx, video_stream_idx, target_timestamp,
-                            AVSEEK_FLAG_BACKWARD);
-                        if (seek_result < 0) {
-                            LOG_WARN(
-                                "Sparse extraction seek failed at {:.6f}s ({}); "
-                                "continuing sequentially",
-                                target_time, ffmpegError(seek_result));
-                            sparse_seek_fallback = true;
-                            frame_selection_reason =
-                                "sparse_seek_failed_sequential_fallback";
-                            next_capture_time = target_time;
-                            break;
+                        const int64_t target_timestamp = fps_timestamp_for_index(target_index);
+                        const AVIndexEntry* target_keyframe = avformat_index_get_entry_from_timestamp(
+                            video_stream, target_timestamp, AVSEEK_FLAG_BACKWARD);
+                        // Prefer the demuxer index; without one, the observed seek
+                        // preroll estimates where a seek would land.
+                        bool seek_to_target = !has_retained_frame;
+                        const bool retained_at_or_after_target =
+                            has_retained_frame &&
+                            (retained_frame_timestamp != AV_NOPTS_VALUE
+                                 ? retained_frame_timestamp >= target_timestamp
+                                 : retained_frame_time >= target_time);
+                        if (has_retained_frame && !retained_at_or_after_target) {
+                            if (target_keyframe && (target_keyframe->flags & AVINDEX_KEYFRAME) &&
+                                target_keyframe->timestamp <= target_timestamp) {
+                                seek_to_target = seek_skips_keyframe_interval(target_keyframe->timestamp);
+                            } else {
+                                seek_to_target = target_time - retained_frame_time >
+                                                 observed_seek_preroll + 1.0 / video_fps;
+                            }
                         }
+                        if (!seek_to_target && retained_at_or_after_target &&
+                            (retained_frame_timestamp != AV_NOPTS_VALUE
+                                 ? retained_frame_timestamp < end_timestamp_boundary.first_at_or_after
+                                 : retained_frame_time < end_time)) {
+                            process_selected_frame(sparse_previous_frame, retained_frame_time);
+                            continue;
+                        }
+                        if (seek_to_target) {
+                            const int seek_result = av_seek_frame(
+                                fmt_ctx, video_stream_idx, target_timestamp,
+                                AVSEEK_FLAG_BACKWARD);
+                            if (seek_result < 0) {
+                                LOG_WARN(
+                                    "Sparse extraction seek failed at {:.6f}s ({}); "
+                                    "continuing sequentially",
+                                    target_time, ffmpegError(seek_result));
+                                sparse_seek_fallback = true;
+                                frame_selection_reason =
+                                    "sparse_seek_failed_sequential_fallback";
+                                next_capture_time = target_time;
+                                break;
+                            }
 
-                        ++keyframe_seek_count;
-                        avcodec_flush_buffers(codec_ctx);
-                        decoder_pump.resetAfterSeek();
-                        av_frame_unref(sparse_previous_frame);
-                        has_retained_frame = false;
+                            ++keyframe_seek_count;
+                            avcodec_flush_buffers(codec_ctx);
+                            decoder_pump.resetAfterSeek();
+                            av_frame_unref(sparse_previous_frame);
+                            has_retained_frame = false;
+                        }
                         bool found_target = false;
+                        bool first_frame_after_seek = seek_to_target;
 
                         while (!found_target) {
                             throw_if_cancelled();
                             const DecoderPumpResult result =
-                                decoder_pump.next(frame, error);
+                                next_decoded_frame();
                             if (result == DecoderPumpResult::Error)
                                 throw std::runtime_error(error);
                             if (result == DecoderPumpResult::EndOfStream) {
                                 if (has_retained_frame &&
-                                    frameCoversSampleTime(
-                                        retained_frame_time,
-                                        retained_frame_duration, target_time)) {
+                                    ((retained_frame_timestamp != AV_NOPTS_VALUE &&
+                                      retained_frame_duration_ticks > 0)
+                                         ? frameCoversFpsTarget(
+                                               start_time, target_fps, target_index,
+                                               video_stream->time_base,
+                                               stream_start_timestamp,
+                                               retained_frame_timestamp,
+                                               retained_frame_duration_ticks)
+                                         : frameCoversSampleTime(
+                                               retained_frame_time,
+                                               retained_frame_duration,
+                                               target_time))) {
                                     process_selected_frame(
                                         sparse_previous_frame,
                                         retained_frame_time);
@@ -2064,23 +2674,41 @@ namespace lfs::io {
                                     "Sparse extraction requires frame timestamps";
                                 throw std::runtime_error(error);
                             }
+                            last_decoded_timestamp = timestamp;
 
-                            const double frame_time =
-                                static_cast<double>(timestamp) * time_base -
-                                stream_start_seconds;
+                            const double frame_time = frameTimestampSeconds(
+                                frame, time_base, decoded_frame_count - 1,
+                                video_fps, stream_start_timestamp);
+                            if (first_frame_after_seek) {
+                                observed_seek_preroll = std::max(0.0, target_time - frame_time);
+                                first_frame_after_seek = false;
+                            }
+                            // A forward-decoded keyframe refreshes the fallback
+                            // estimate even when no further seek has occurred.
+                            if (!seek_to_target && (frame->flags & AV_FRAME_FLAG_KEY))
+                                observed_seek_preroll = std::max(0.0, target_time - frame_time);
                             const double frame_duration = frame->duration > 0
                                                               ? static_cast<double>(frame->duration) * time_base
                                                               : 1.0 / video_fps;
-                            if (frame_time < target_time) {
+                            if (timestamp < target_timestamp) {
                                 retain_frame(frame, frame_time, frame_duration);
                                 continue;
                             }
 
-                            if (frame_time >= end_time) {
+                            if (timestamp >= end_timestamp_boundary.first_at_or_after) {
                                 if (has_retained_frame &&
-                                    frameCoversSampleTime(
-                                        retained_frame_time,
-                                        retained_frame_duration, target_time)) {
+                                    ((retained_frame_timestamp != AV_NOPTS_VALUE &&
+                                      retained_frame_duration_ticks > 0)
+                                         ? frameCoversFpsTarget(
+                                               start_time, target_fps, target_index,
+                                               video_stream->time_base,
+                                               stream_start_timestamp,
+                                               retained_frame_timestamp,
+                                               retained_frame_duration_ticks)
+                                         : frameCoversSampleTime(
+                                               retained_frame_time,
+                                               retained_frame_duration,
+                                               target_time))) {
                                     process_selected_frame(
                                         sparse_previous_frame,
                                         retained_frame_time);
@@ -2109,11 +2737,12 @@ namespace lfs::io {
                     while (!reached_end) {
                         throw_if_cancelled();
                         if (params.mode == ExtractionMode::FPS &&
+                            estimated_total > 0 &&
                             saved_count >= estimated_total) {
                             break;
                         }
                         const DecoderPumpResult result =
-                            decoder_pump.next(frame, error);
+                            next_decoded_frame();
                         if (result == DecoderPumpResult::EndOfStream) {
                             reached_eof = true;
                             break;
@@ -2127,15 +2756,38 @@ namespace lfs::io {
                     while (shouldFillRetainedFpsTail(reached_eof, reached_end) &&
                            params.mode == ExtractionMode::FPS &&
                            !params.sharpness.window_mode && has_retained_frame &&
-                           saved_count + skipped_count < estimated_total &&
-                           next_capture_time < end_time &&
-                           frameCoversSampleTime(retained_frame_time,
-                                                 retained_frame_duration,
-                                                 next_capture_time)) {
+                           (estimated_total <= 0 || saved_count + skipped_count < estimated_total) &&
+                           next_fps_target_index < fps_target_count &&
+                           ((retained_frame_timestamp != AV_NOPTS_VALUE &&
+                             retained_frame_duration_ticks > 0)
+                                ? frameCoversFpsTarget(
+                                      start_time, target_fps,
+                                      next_fps_target_index,
+                                      video_stream->time_base,
+                                      stream_start_timestamp,
+                                      retained_frame_timestamp,
+                                      retained_frame_duration_ticks)
+                                : frameCoversSampleTime(
+                                      retained_frame_time,
+                                      retained_frame_duration,
+                                      next_capture_time))) {
                         process_selected_frame(sparse_previous_frame,
                                                retained_frame_time);
-                        next_capture_time += target_interval;
+                        ++next_fps_target_index;
+                        if (next_fps_target_index < fps_target_count) {
+                            next_fps_target_timestamp =
+                                fps_timestamp_for_index(next_fps_target_index);
+                            next_capture_time = fpsSampleTime(
+                                start_time, end_time, target_fps,
+                                next_fps_target_index);
+                        }
                     }
+                }
+
+                if (unknown_stream_end && decoded_frame_count > 0 && video_fps > 0.0) {
+                    total_frames = decoded_frame_count;
+                    video_duration = static_cast<double>(total_frames) / video_fps;
+                    end_time = video_duration;
                 }
 
                 if (gpu_encoding_enabled) {
@@ -2145,10 +2797,38 @@ namespace lfs::io {
                 // Flush remaining window candidates at end of video
                 flush_window();
 
-                if (!custom_sink && params.generate_metadata && !saved_frames.empty()) {
+                // Correct estimates and delayed encoder batches at completion. Synchronous
+                // writes already reported an exact final total; keep that callback sequence.
+                const int completed_count = written_count + skipped_count;
+                if (params.progress_callback &&
+                    (gpu_encoding_enabled || completed_count != estimated_total || completed_count == 0))
+                    params.progress_callback(completed_count, completed_count, skipped_count);
+
+                check_sink(sink.prepareComplete({media::SinkOutcome::Completed, accepted_frames, {}}));
+                if (!custom_sink && params.generate_metadata && (!saved_frames.empty() || params.preserve_source_metadata)) {
+                    const std::filesystem::path meta_path = params.output_dir / "extraction_metadata.json";
                     try {
                         nlohmann::json root;
                         root["schema_version"] = 2;
+                        if (params.dji_metadata)
+                            root["dji_metadata"] = media::json_detail::djiFrameBinding(*params.dji_metadata);
+                        if (params.srt_metadata) {
+                            const auto& binding = *params.srt_metadata;
+                            root["srt_metadata"] = media::json_detail::srtFrameBinding(binding, media::detail::srt_frame_metadata_policy);
+                        }
+                        if (params.embed_source_metadata)
+                            root["embedded_metadata_policy"] = embeddedMetadataPolicy(params.format);
+                        if (params.write_source_metadata_sidecars) {
+                            root["sidecar_metadata_policy"] = media::detail::sidecar_metadata_policy;
+                            root["sidecar_naming"] = media::detail::sidecar_metadata_naming;
+                        }
+                        if (params.preserve_source_metadata) {
+                            root["source_metadata_policy"] = media::detail::source_metadata_preservation_policy;
+                            root["source_metadata"] = std::move(source_metadata);
+                        }
+                        root["provenance"] = {{"ffmpeg_version", av_version_info()},
+                                              {"avcodec_version", avcodec_version()},
+                                              {"avformat_version", avformat_version()}};
 
                         // Structured fields are intentionally kept alongside
                         // the legacy top-level keys below, so existing tools
@@ -2202,9 +2882,21 @@ namespace lfs::io {
                                         {"source_bit_depth", input_bit_depth > 0 ? input_bit_depth : source_bit_depth},
                                     }},
                         };
+                        // Static timing belongs to the selected stream, not every
+                        // frame. Preserve unknown start separately from the effective
+                        // origin used by the legacy relative-seconds calculation.
+                        root["input"]["video"]["stream_index"] = video_stream_idx;
+                        root["input"]["video"]["time_base"] = {video_stream->time_base.num, video_stream->time_base.den};
+                        root["input"]["video"]["start_pts"] = video_stream->start_time != AV_NOPTS_VALUE
+                                                                  ? nlohmann::json(video_stream->start_time)
+                                                                  : nlohmann::json(nullptr);
+                        root["input"]["video"]["relative_origin_pts"] = stream_start_timestamp;
                         root["output"] = {
-                            {"format", params.format == ImageFormat::PNG ? "png" : params.format == ImageFormat::EXR ? "exr"
-                                                                                                                     : "jpg"},
+                            {"format", params.format == ImageFormat::AVIF ? "avif" : params.format == ImageFormat::JXL  ? "jxl"
+                                                                                 : params.format == ImageFormat::TIFF16 ? "tiff16"
+                                                                                 : params.format == ImageFormat::PNG    ? "png"
+                                                                                 : params.format == ImageFormat::EXR    ? "exr"
+                                                                                                                        : "jpg"},
                             {"size", (params.rotation == 90 || params.rotation == 270)
                                          ? nlohmann::json{out_height, out_width}
                                          : nlohmann::json{out_width, out_height}},
@@ -2221,34 +2913,104 @@ namespace lfs::io {
                             root["output"]["bit_depth"] = params.exr_precision == media::ExrPrecision::Half ? 16 : 32;
                             root["output"].erase("jpeg_quality");
                             root["output"]["pixel_format"] = "linear_rgb_float32";
-                            root["output"]["color_space"] = output_color.primaries == media::ColorPrimaries::Bt709 ? "linear BT709, relative" : "linear BT2020, relative";
+                            const bool pq_nits = output_color.units == media::ColorUnits::Nits;
+                            const bool hlg_scene = output_color.units == media::ColorUnits::SceneRelative;
+                            const std::string units(media::outputOptionName(output_color.units));
+                            root["output"]["color_space"] = std::string(output_color.primaries == media::ColorPrimaries::Bt709 ? "linear BT709, " : "linear BT2020, ") + units;
+                            root["output"]["units"] = units;
                             root["output"]["compression"] = params.exr_compression == media::ExrCompression::ZIP ? "zip" : "none";
                             root["output"]["alpha"] = "none";
                             const int component_depth = input_bit_depth > 0 ? input_bit_depth : source_bit_depth;
                             root["output"]["source_component_depth"] = component_depth > 0 ? nlohmann::json(component_depth) : nlohmann::json(nullptr);
-                            root["output"]["color_profile"] = "linear-sdr";
-                            root["output"]["input_transfer"] = linear_converter->inputTransfer() == media::ColorTransfer::Linear ? "linear" : linear_converter->inputTransfer() == media::ColorTransfer::Srgb ? "srgb"
-                                                                                                                                                                                                              : "bt709";
+                            root["output"]["color_profile"] = pq_nits ? "linear-pq-nits" : hlg_scene ? "linear-hlg-scene"
+                                                                                                     : "linear-sdr";
+                            if (hlg_scene) {
+                                root["output"]["encoded_rgb_policy"] = "clamp to [0,1] before HLG inverse OETF";
+                                root["output"]["linear_domain"] = "scene";
+                                root["output"]["hlg_scene_normalization"] = "Eprime=1 maps to E=1";
+                                root["output"]["display_ootf"] = false;
+                                root["output"]["mastering_rescale"] = false;
+                            }
+                            if (pq_nits) {
+                                root["output"]["encoded_rgb_policy"] = "clamp to [0,1] before PQ EOTF";
+                                root["output"]["pq_reference_peak_nits"] = 10000;
+                                root["output"]["mastering_rescale"] = false;
+                            }
+                            root["output"]["input_transfer"] = linear_converter->inputTransfer() == media::ColorTransfer::Hlg ? "arib-std-b67" : linear_converter->inputTransfer() == media::ColorTransfer::Pq   ? "smpte2084"
+                                                                                                                                             : linear_converter->inputTransfer() == media::ColorTransfer::Linear ? "linear"
+                                                                                                                                             : linear_converter->inputTransfer() == media::ColorTransfer::Srgb   ? "srgb"
+                                                                                                                                                                                                                 : "bt709";
                             if (linear_converter->inputTransfer() == media::ColorTransfer::Unspecified)
                                 root["output"]["input_transfer"] = nullptr;
                             root["output"]["transfer_override"] = params.input_color.transfer != media::ColorTransfer::Unspecified;
                             root["output"]["primaries_override"] = params.input_color.primaries != media::ColorPrimaries::Unspecified;
                             root["output"]["resize_filter"] = "area reduction / bilinear enlargement in linear light";
-                            root["output"]["sharpness_domain"] = params.sharpness.enabled ? "clipped quantized linear RGB8 proxy" : "disabled";
+                            root["output"]["sharpness_domain"] = params.sharpness.enabled ? (pq_nits ? "linear cd/m2 divided by 10000, clipped quantized RGB8 proxy" : (hlg_scene ? "clipped quantized scene-linear RGB8 proxy" : "clipped quantized linear RGB8 proxy")) : "disabled";
+                        }
+                        if (params.format == ImageFormat::TIFF16) {
+                            root["output"]["bit_depth"] = 16;
+                            root["output"]["pixel_format"] = "rgb_uint16";
+                            root["output"]["compression"] = "lzw";
+                            root["output"]["transfer"] = media::outputOptionName(params.tiff16_transfer);
+                            root["output"]["color_profile"] = "uint16-sdr";
+                            root["output"]["color_space"] = std::string(media::outputOptionName(params.tiff16_transfer)) +
+                                                            (output_color.primaries == media::ColorPrimaries::Bt709 ? " BT709, relative" : " BT2020, relative");
+                            root["output"]["quantization"] = "clamp-round-half-up-uint16";
+                        }
+                        if (params.format == ImageFormat::AVIF) {
+                            root["output"].erase("jpeg_quality");
+                            root["output"]["bit_depth"] = params.avif_bit_depth;
+                            root["output"]["pixel_format"] = params.avif_bit_depth == 8 ? "rgb_uint8" : "rgb_uint16";
+                            root["output"]["compression"] = params.avif_lossless ? "lossless-integer-codes" : "lossy";
+                            root["output"]["avif_quality"] = params.avif_lossless ? nlohmann::json(nullptr) : nlohmann::json(params.avif_quality);
+                            root["output"]["avif_speed"] = params.avif_speed;
+                            root["output"]["provider"] = core::image_codecs::avif_encoder_version();
+                            root["output"]["transfer"] = "srgb";
+                            root["output"]["color_profile"] = "integer-sdr";
+                            root["output"]["color_space"] = output_color.primaries == media::ColorPrimaries::Bt709 ? "sRGB, relative" : "sRGB transfer BT2020, relative";
+                            root["output"]["quantization"] = "clamp-round-half-up-uint" + std::to_string(params.avif_bit_depth);
+                        }
+                        if (params.format == ImageFormat::JXL) {
+                            root["output"].erase("jpeg_quality");
+                            root["output"]["bit_depth"] = 32;
+                            root["output"]["compression"] = params.jxl_lossless ? "lossless" : "lossy";
+                            root["output"]["jxl_distance"] = params.jxl_lossless ? nlohmann::json(nullptr) : nlohmann::json(params.jxl_distance);
+                            root["output"]["jxl_effort"] = params.jxl_effort;
+                            root["output"]["libjxl_version"] = core::image_codecs::jxl_encoder_version();
+                            if (params.jxl_precision == media::JxlPrecision::UInt16) {
+                                root["output"]["bit_depth"] = 16;
+                                root["output"]["pixel_format"] = "rgb_uint16";
+                                root["output"]["compression"] = params.jxl_lossless ? "lossless-integer-codes" : "lossy";
+                                root["output"]["transfer"] = media::outputOptionName(params.jxl_transfer);
+                                root["output"]["color_profile"] = "uint16-sdr";
+                                root["output"]["color_space"] = std::string(media::outputOptionName(params.jxl_transfer)) +
+                                                                (output_color.primaries == media::ColorPrimaries::Bt709 ? " BT709, relative" : " BT2020, relative");
+                                root["output"]["quantization"] = "clamp-round-half-up-uint16";
+                            }
                         }
                         root["processing"] = {
                             {"decoder", {
                                             {"backend", saw_hardware_frame ? decoder_backend : "ffmpeg_software"},
+                                            {"hardware_requested", params.allow_hardware_decode},
                                             {"name", codec && codec->name ? codec->name : "unknown"},
                                             {"threads", using_hw_decode ? 0 : codec_ctx->thread_count},
                                         }},
+                            {"color_conversion", {
+                                                     {"backend", gpu_color_frames > 0 ? (host_color_frames > 0 ? "mixed_cuda_host" : "cuda") : (host_color_frames > 0 ? "host" : "none")},
+                                                     {"gpu_frames", gpu_color_frames},
+                                                     {"nv12_frames", gpu_nv12_frames},
+                                                     {"p010_frames", gpu_p010_frames},
+                                                     {"host_frames", host_color_frames},
+                                                     {"rgb_readback_frames", rgb_readback_frames},
+                                                     {"hardware_readback_frames", hardware_readback_frames},
+                                                 }},
                             {"tone_mapping", {
                                                  {"backend", convert_hdr_to_sdr ? hdr_renderer->backendName() : std::string_view("none")},
                                                  {"enabled", convert_hdr_to_sdr},
                                                  {"output", convert_hdr_to_sdr ? "sRGB transfer, BT.709 primaries, full range, 8-bit dithered" : "source"},
                                              }},
                             {"image_encoder", {
-                                                  {"backend", used_gpu_encoding ? "nvimagecodec_cuda" : "cpu"},
+                                                  {"backend", used_gpu_encoding ? "nvimagecodec_cuda" : sink.imageEncoderBackend()},
                                                   {"batch_size", used_gpu_encoding ? jpeg_batch_size : 1},
                                               }},
                             {"frame_selection", {
@@ -2265,7 +3027,7 @@ namespace lfs::io {
                                                 }},
                         };
                         root["performance"] = {
-                            {"decoded_frames", decoded_frame_count},
+                            {"decoded_frames", decoded_frame_count + discarded_color_probe_frames},
                             {"selected_frames", saved_count},
                             {"written_frames", written_count},
                             {"discarded_frames", skipped_count},
@@ -2290,11 +3052,15 @@ namespace lfs::io {
                         root["output_size"] = (params.rotation == 90 || params.rotation == 270)
                                                   ? nlohmann::json{out_height, out_width}
                                                   : nlohmann::json{out_width, out_height};
-                        root["output_format"] = params.format == ImageFormat::PNG ? "png" : params.format == ImageFormat::EXR ? "exr"
-                                                                                                                              : "jpg";
+                        root["output_format"] = params.format == ImageFormat::AVIF ? "avif" : params.format == ImageFormat::JXL  ? "jxl"
+                                                                                          : params.format == ImageFormat::TIFF16 ? "tiff16"
+                                                                                          : params.format == ImageFormat::PNG    ? "png"
+                                                                                          : params.format == ImageFormat::EXR    ? "exr"
+                                                                                                                                 : "jpg";
                         if (!float_output)
                             root["output_quality"] = params.jpg_quality;
                         root["filename_pattern"] = params.filename_pattern;
+                        root["first_source_frame_number"] = params.first_source_frame_number;
                         if (params.mode == ExtractionMode::FPS) {
                             root["extraction"]["mode"] = "fps";
                             root["extraction"]["fps"] = params.fps;
@@ -2333,36 +3099,49 @@ namespace lfs::io {
                             root["sharpness"]["effective_candidates_per_window"] = eff;
                         }
 
+                        root["frames"] = nlohmann::json::array();
                         auto& frames = root["frames"];
                         for (const auto& f : saved_frames) {
                             frames.push_back({{"file", f.filename},
-                                              {"timestamp", f.timestamp},
-                                              {"source_frame", f.source_frame},
-                                              {"sharpness_score", f.sharpness_score}});
+                                              {"timestamp", f.frame.timestamp},
+                                              {"source_frame", f.frame.source_frame},
+                                              {"sharpness_score", f.frame.sharpness_score},
+                                              {"source_pts", f.frame.source_pts ? nlohmann::json(*f.frame.source_pts) : nlohmann::json(nullptr)},
+                                              {"timestamp_origin", f.frame.timestamp_origin == media::TimestampOrigin::BestEffort ? "best_effort" : f.frame.timestamp_origin == media::TimestampOrigin::Presentation ? "presentation"
+                                                                                                                                                                                                                     : "missing"}});
                         }
 
-                        const std::filesystem::path meta_path =
-                            params.output_dir / "extraction_metadata.json";
-                        if (float_output) {
-                            media::ExrOutputOptions options;
-                            options.overwrite = params.overwrite_metadata;
-                            options.cancelled = params.cancel_requested;
-                            const auto result = core::writeTextFileAtomically(meta_path, root.dump(2), {.overwrite = options.overwrite, .durable = false, .create_directories = false, .cancelled = options.cancelled});
+                        if (params.write_source_metadata_sidecars)
+                            for (auto& frame : frames)
+                                frame["sidecar"] = frame["file"].get<std::string>() + media::detail::sidecar_metadata_suffix;
+
+                        if (metadata) {
+                            *metadata = std::move(root);
+                        } else {
+                            // SDR historically replaces its manifest; float output has
+                            // an explicit collision policy. Preserve both contracts.
+                            const auto text = params.preserve_source_metadata
+                                                  ? root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace)
+                                                  : root.dump(2);
+                            const auto result = core::writeTextFileAtomically(meta_path, text,
+                                                                              {.overwrite = !float_output || params.overwrite_metadata,
+                                                                               .durable = false,
+                                                                               .create_directories = false,
+                                                                               .cancelled = params.cancel_requested});
                             if (!result) {
                                 failure_ = result.error();
                                 if (failure_->code() == ErrorCode::Cancelled)
                                     throw ExtractionCancelled{};
                                 throw std::runtime_error(std::string(failure_->detail()));
                             }
-                        } else {
-                            std::ofstream meta_file(meta_path, std::ios::binary);
-                            if (meta_file)
-                                meta_file << root.dump(2);
                         }
+                    } catch (const ExtractionCancelled&) {
+                        throw;
                     } catch (const std::exception& e) {
                         if (float_output)
                             throw;
-                        LOG_WARN("Failed to write extraction metadata: {}", e.what());
+                        throw std::runtime_error("Failed to write extraction metadata " +
+                                                 lfs::core::path_to_utf8(meta_path) + ": " + e.what());
                     }
                 }
 
@@ -2376,7 +3155,7 @@ namespace lfs::io {
                     LOG_INFO("HDR extraction timing: total={:.3f}s decoded={} selected={} written={} init={:.3f}s "
                              "render={:.3f}s readback={:.3f}s rgba_to_rgb={:.3f}s cuda_upload={:.3f}s "
                              "jpeg_encode={:.3f}s file_write={:.3f}s",
-                             elapsedSeconds(extraction_started), decoded_frame_count, saved_count, written_count,
+                             elapsedSeconds(extraction_started), decoded_frame_count + discarded_color_probe_frames, saved_count, written_count,
                              hdr_timing_total.initialization_seconds, hdr_timing_total.render_seconds,
                              hdr_timing_total.readback_seconds, hdr_timing_total.rgba_to_rgb_seconds,
                              cuda_upload_seconds, jpeg_encode_seconds, jpeg_write_seconds);
@@ -2429,6 +3208,17 @@ namespace lfs::io {
         ExtractionOutcome outcome_ = ExtractionOutcome::Failed;
         std::optional<Error> failure_;
     };
+
+    std::vector<VideoFrameExtractor::Segment> VideoFrameExtractor::joinTouching(std::vector<Segment> segments) {
+        std::size_t kept = 0;
+        for (const auto& segment : segments)
+            if (kept > 0 && segments[kept - 1].end == segment.start)
+                segments[kept - 1].end = segment.end;
+            else
+                segments[kept++] = segment;
+        segments.resize(kept);
+        return segments;
+    }
 
     VideoFrameExtractor::VideoFrameExtractor() : impl_(new Impl()) {}
     VideoFrameExtractor::~VideoFrameExtractor() { delete impl_; }

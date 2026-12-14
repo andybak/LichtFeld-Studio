@@ -6,6 +6,7 @@
 
 #include "adam_api.h"
 #include "lfs/training/mean_step_scale.cuh"
+#include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/screen_share.cuh"
 #include "training/kernels/joint_adam_codec.cuh"
 #include "training/kernels/warp_reduce.cuh"
@@ -171,6 +172,41 @@ namespace fast_lfs::optimizer::kernels::adam {
         }
     }
 
+    __global__ void ray_depth_propose_cu(const RayDepthStepArgs args) {
+        namespace rd = lfs::training::ray_depth;
+        const int prim = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        if (prim >= args.n)
+            return;
+        const int64_t b3 = static_cast<int64_t>(prim) * 3;
+        const float lr_scale = rd::row_lr_scale(
+            static_cast<unsigned>(prim), args.frozen_mask, args.frozen_mask_size, args.frozen_lr_scale,
+            args.crop_damping_mask, args.crop_damping_mask_size, args.cropbox_lr_scale);
+        float row_mean_lr = args.mean_lr * lr_scale;
+        if (args.mean_step_far_mask != nullptr && prim < args.mean_step_far_mask_n &&
+            args.mean_step_far_mask[prim]) {
+            row_mean_lr *= lfs::training::per_splat_mean_step_ratio(
+                args.log_scales[b3], args.log_scales[b3 + 1], args.log_scales[b3 + 2],
+                args.mean_step_median_extent);
+        }
+        const auto p = rd::propose(args.state + static_cast<int64_t>(prim) * rd::kStateStride,
+                                   args.means + b3, args.log_scales + b3,
+                                   args.rotations + static_cast<int64_t>(prim) * 4, args.camera,
+                                   args.means_grad + b3, args.lr * lr_scale,
+                                   rd::kSidewaysSteps * row_mean_lr);
+        args.proposals[prim] = p.bperp2 >= 0.0f ? p.dt : rd::kNotObserved;
+    }
+
+    __global__ void ray_depth_commit_cu(const RayDepthStepArgs args) {
+        namespace rd = lfs::training::ray_depth;
+        const int prim = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        if (prim >= args.n)
+            return;
+        const float dt = args.proposals[prim];
+        const int64_t b3 = static_cast<int64_t>(prim) * 3;
+        rd::commit(args.state + static_cast<int64_t>(prim) * rd::kStateStride, args.means + b3,
+                   args.log_scales + b3, args.camera, dt, dt != rd::kNotObserved, args.far_limit);
+    }
+
     // Expand block bounds to include (u,log_s)=(0,0) so encode_us(0,0) is
     // representable. Raw zero codes under bounds that exclude 0 decode to the
     // block minimum, not (m,v)=(0,0).
@@ -275,9 +311,10 @@ namespace fast_lfs::optimizer::kernels::adam {
         const bool valid = p < n_prims;
         const uint32_t slots = static_cast<uint32_t>(slots_per_primitive);
 
+        // 64-bit slot index: with 12 slots (SH degree 3) a 32-bit one wraps past 357.9M primitives.
         auto sh_cell = [&](const uint32_t prim, const uint32_t k, const int c) -> int64_t {
-            const uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
-            return static_cast<int64_t>(slot) * 4 + c;
+            const int64_t slot = static_cast<int64_t>(prim / R) * (slots * R) + (k * R + (prim % R));
+            return slot * 4 + c;
         };
 
         __shared__ float4 sm_old;

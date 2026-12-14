@@ -37,14 +37,26 @@ namespace lfs::io::project::detail {
         std::span<const std::byte> stored, std::uint64_t expected_size,
         std::uint64_t maximum_decoded_size);
 
-    // Test-only override of MAX_PAYLOAD_MATERIALIZED_BYTES for payload-class
-    // chunks (TENSOR_PAYLOAD / CKPT / PPIS). nullopt restores the production cap.
+    // Runs verify_chunk's record-by-record check of a framed payload over
+    // stored bytes held in memory.
+    [[nodiscard]] lfs::Result<void>
+    verify_framed_zstd_for_testing(
+        const std::filesystem::path& path, std::uint64_t offset,
+        std::span<const std::byte> stored, std::uint64_t expected_size);
+
+    // Test-only materialize ceiling for payload-class chunks (TENSOR_PAYLOAD /
+    // CKPT / PPIS / SFMO), which have none in production. nullopt removes it.
     void set_max_payload_materialized_bytes_for_testing(
         std::optional<std::uint64_t> maximum_decoded_size);
 
-    // Same cap read_chunk uses for a materialized decode of `row`.
+    // Largest size read_chunk materializes for `row`.
     [[nodiscard]] std::uint64_t
     max_materialized_bytes_for(const ChunkInfo& row) noexcept;
+
+    // Largest size worth materializing for a caller that can stream `row`
+    // instead; streaming larger payloads keeps peak memory down.
+    [[nodiscard]] std::uint64_t
+    preferred_materialized_bytes_for(const ChunkInfo& row) noexcept;
 
     // errno, or the Win32 error code on Windows.
     [[nodiscard]] bool native_disk_full(std::int64_t error) noexcept;
@@ -80,6 +92,7 @@ namespace lfs::io::project::detail {
         [[nodiscard]] static lfs::Result<std::shared_ptr<NativeFile>>
         create_new(const std::filesystem::path& path);
 
+        [[nodiscard]] lfs::Result<bool> same_file(const NativeFile& other) const;
         [[nodiscard]] lfs::Result<std::uint64_t> size() const;
         [[nodiscard]] lfs::Result<void>
         read_exact(std::uint64_t offset, std::span<std::byte> destination) const;
@@ -166,6 +179,15 @@ namespace lfs::io::project::detail {
         std::optional<std::filesystem::path> backup_path;
     };
 
+    // Preserve existing artifact names when valid; hash only filenames whose
+    // suffix would exceed a 255-unit native filesystem component. Never truncate UTF-8.
+    [[nodiscard]] std::filesystem::path project_artifact_path(
+        const std::filesystem::path& source, std::string_view suffix);
+    [[nodiscard]] std::filesystem::path project_lock_path(const std::filesystem::path& source);
+    // Shared collision-safe rename logic; the public entry supplies the timestamp suffix.
+    [[nodiscard]] lfs::Result<std::filesystem::path> quarantine_project_artifact_with_suffix(
+        const std::filesystem::path& source, const std::string& suffix);
+
     // Stable short stem for long names; recovery uses the same key to associate
     // artifacts without treating a truncated filename as a different master.
     [[nodiscard]] std::filesystem::path temporary_project_stem(const std::filesystem::path& destination);
@@ -178,6 +200,12 @@ namespace lfs::io::project::detail {
     preflight_disk_space(const std::filesystem::path& path, std::uint64_t required_bytes);
     [[nodiscard]] lfs::Result<void>
     sync_parent_directory(const std::filesystem::path& path);
+#ifndef _WIN32
+    // A single replacing rename preserves the destination across process termination.
+    [[nodiscard]] lfs::Result<AtomicReplaceState>
+    replace_without_backup(const std::filesystem::path& replacement,
+                           const std::filesystem::path& destination);
+#endif
     [[nodiscard]] lfs::Result<AtomicReplaceState>
     atomic_replace(const std::filesystem::path& replacement,
                    const std::filesystem::path& destination);

@@ -39,14 +39,16 @@ namespace lfs::training {
         const int tile_height,
         const bool mip_filter,
         const lfs::core::Tensor& bg_image,
-        const bool render_normal) {
+        const bool render_normal,
+        const bool render_depth,
+        const float dilation_scale) {
         const auto& ops = cuda_fast_ops();
         FastRasterizeContext ctx;
         ctx.saved.backend = ops.create();
         RenderOutput output;
         const auto result = fast_render(
             ops, ctx.saved, viewpoint_camera, gaussian_model, bg_color, tile_x_offset, tile_y_offset,
-            tile_width, tile_height, mip_filter, bg_image, render_normal, true, output);
+            tile_width, tile_height, mip_filter, bg_image, render_normal, render_depth, output, dilation_scale);
         if (result.code != lfs::gpu_ops::RasterResult::Code::Success) {
             return std::unexpected(fast_raster_error(result));
         }
@@ -67,19 +69,16 @@ namespace lfs::training {
         const int iteration,
         const FastGSFusedExtraGradients& fused_extra_gradients,
         const lfs::core::Tensor& grad_depth,
-        const lfs::core::Tensor& grad_normal) {
+        const lfs::core::Tensor& grad_normal,
+        const bool defer_optimizer_step,
+        const FastGSColorVarianceLoss& color_variance) {
         const auto& ops = cuda_fast_ops();
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        const auto prepared = optimizer.prepare_fastgs_fused_adam(iteration, lfs::core::TensorExecutionTarget::current());
+        const auto prepared = defer_optimizer_step
+                                  ? optimizer.prepare_fastgs_gradient_capture(lfs::core::TensorExecutionTarget::current())
+                                  : optimizer.prepare_fastgs_fused_adam(iteration, lfs::core::TensorExecutionTarget::current());
         lfs::core::Tensor scale_loss = device_f32(fused_extra_gradients.scale_reg_loss_out, {1});
         lfs::core::Tensor opacity_loss = device_f32(fused_extra_gradients.opacity_reg_loss_out, {1});
-        const auto sparsity_n = static_cast<std::size_t>(std::max(fused_extra_gradients.sparsity_n, 0));
-        lfs::core::Tensor sparsity_sigmoid = device_f32(
-            const_cast<float*>(fused_extra_gradients.sparsity_opa_sigmoid), {sparsity_n});
-        lfs::core::Tensor sparsity_z = device_f32(
-            const_cast<float*>(fused_extra_gradients.sparsity_z), {sparsity_n});
-        lfs::core::Tensor sparsity_u = device_f32(
-            const_cast<float*>(fused_extra_gradients.sparsity_u), {sparsity_n});
         const auto edge_n = ctx.width > 0 && ctx.height > 0
                                 ? static_cast<std::size_t>(ctx.height) * static_cast<std::size_t>(ctx.width)
                                 : 0;
@@ -103,9 +102,6 @@ namespace lfs::training {
                     .groups = prepared.groups,
                     .scale_reg_loss = scale_loss,
                     .opacity_reg_loss = opacity_loss,
-                    .sparsity_sigmoid = sparsity_sigmoid,
-                    .sparsity_z = sparsity_z,
-                    .sparsity_u = sparsity_u,
 
                     .beta1 = prepared.beta1,
                     .beta2 = prepared.beta2,
@@ -113,8 +109,6 @@ namespace lfs::training {
                     .scale_reg_weight = fused_extra_gradients.scale_reg_weight,
                     .flatten_reg_weight = fused_extra_gradients.flatten_reg_weight,
                     .opacity_reg_weight = fused_extra_gradients.opacity_reg_weight,
-                    .sparsity_rho = fused_extra_gradients.sparsity_rho,
-                    .sparsity_grad_loss = fused_extra_gradients.sparsity_grad_loss,
                     .per_splat_mean_step = prepared.per_splat_mean_step,
                     .mean_step_median_extent = prepared.mean_step_median_extent,
                     .mean_step_far_mask = prepared.mean_step_far_mask,
@@ -127,9 +121,18 @@ namespace lfs::training {
                     .erank_reg_loss = device_f32(fused_extra_gradients.erank_reg_loss_out, {1}),
                     .dc_reg_loss = device_f32(fused_extra_gradients.dc_reg_loss_out, {1}),
                     .sh_rest_reg_loss = device_f32(fused_extra_gradients.sh_rest_reg_loss_out, {1}),
+                    .impact_sum = device_f32(fused_extra_gradients.impact_sum_out, {static_cast<size_t>(gaussian_model.size())}),
+                    .impact_peak = device_f32(fused_extra_gradients.impact_peak_out, {static_cast<size_t>(gaussian_model.size())}),
+                    .reg_rendered_only = fused_extra_gradients.reg_rendered_only,
+                    .color_variance_weight = color_variance.weight,
+                    .color_variance_loss = color_variance.loss,
+                    .color_variance_pixel_weight = color_variance.pixel_weight,
+                    .ray_depth_state = prepared.ray_depth_state,
+                    .ray_depth_lr = prepared.ray_depth_lr,
+                    .ray_depth_mean_lr = prepared.ray_depth_mean_lr,
                 },
                 densification_type);
-            if (fastgs_adam_enabled(prepared)) {
+            if (!defer_optimizer_step && fastgs_adam_enabled(prepared)) {
                 optimizer.commit_fastgs_fused_adam(iteration);
             }
             publish_frame(ctx);

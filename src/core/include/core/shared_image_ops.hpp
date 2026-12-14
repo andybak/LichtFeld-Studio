@@ -4,20 +4,13 @@
 #pragma once
 
 #include "core/gpu_backend_fwd.hpp"
+#include "core/normal_prior_transform.hpp"
 #include "core/tensor_fwd.hpp"
 #include "core/tensor_image.hpp"
 #include <cstddef>
 #include <cstdint>
 
 namespace lfs::gpu_ops {
-
-    // Decode-side transform parameters for normal priors (v = n*0.5 + 0.5 file encoding).
-    struct NormalPriorTransform {
-        bool srgb = false;
-        bool flip_yz = false;
-        bool world_to_camera = false;
-        float w2c[9] = {};
-    };
 
     enum class ImageConversion {
         U8HWCToF32CHW,
@@ -31,10 +24,15 @@ namespace lfs::gpu_ops {
         U8HWCToU8CHW,
         U16HWCToU8CHW,
         F32CHWToU8CHW,
-        U8HWToF32HW
+        U8HWToF32HW,
+        NormalPriorF32,
+        MaskU8HWToF32HW,
+        U8HWCToF32CHWExactMaskAlpha,
+        U16HWCToF32CHWExactMaskAlpha
     };
     enum class MaskTransform { Invert,
-                               Threshold };
+                               Threshold,
+                               QuantizeByteGrid };
     enum class Resample { LanczosRGB,
                           LanczosGray,
                           LanczosFloatCHW,
@@ -54,10 +52,12 @@ namespace lfs::gpu_ops {
         // Returning the result keeps allocation inside the existing launchers.
         core::Tensor (*resize)(const core::Tensor& source, int height, int width, Resample, int kernel_size);
         core::Tensor (*undistort)(const core::Tensor& source, const core::UndistortParams&, bool mask);
+        core::Tensor (*resize_prior_async)(const core::Tensor&, int height, int width, bool normal) = nullptr;
     };
 
 } // namespace lfs::gpu_ops
 
 namespace lfs::core {
+    LFS_CORE_API Tensor fit_image_prior(const Tensor& input, int request_h, int request_w, int render_h, int render_w, bool normal);
     LFS_CORE_API const gpu_ops::SharedImageOps* shared_image_ops(GpuBackend backend);
 } // namespace lfs::core

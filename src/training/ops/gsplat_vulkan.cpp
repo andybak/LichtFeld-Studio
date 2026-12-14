@@ -14,6 +14,7 @@
 
 #include "core/sh_layout.hpp"
 #include "core/sh_value_quant.hpp"
+#include "lfs/training/ops/popspa_portable.hpp"
 #include "lfs/training/vram_ledger.hpp"
 
 #include <bit>
@@ -60,6 +61,7 @@ namespace lfs::training {
             uint64_t camera, means, scales, quats, opacities, sh0, sh_rest, sh_codes, sh_bounds;
             uint64_t radii, means2d, colors, depth_keys, tile_counts;
             uint32_t count, width, height, tiles_x, tiles_y, degree, layout_rest, sh_format;
+            uint64_t mip;
         };
 
         struct BinParams {
@@ -77,20 +79,22 @@ namespace lfs::training {
             uint32_t count, width, height, tiles_x, tiles_y, mode;
             uint64_t control;
             uint64_t normal, rays;
+            uint64_t mip;
         };
         static_assert(sizeof(SetupParams) == 80 && offsetof(SetupParams, fx) == 40);
-        static_assert(sizeof(ProjectParams) == 144 && offsetof(ProjectParams, count) == 112);
+        static_assert(sizeof(ProjectParams) == 152 && offsetof(ProjectParams, count) == 112);
         static_assert(sizeof(BinParams) == 88 && offsetof(BinParams, count) == 64);
-        static_assert(sizeof(RasterParams) == 168 && offsetof(RasterParams, count) == 120);
+        static_assert(sizeof(RasterParams) == 176 && offsetof(RasterParams, count) == 120);
         static_assert(sizeof(ScanParams) == 32 && offsetof(ScanParams, count) == 24);
         struct BackParams {
             uint64_t camera, means, scales, quats, opacities, colors, bg_color, bg_image, tile_offsets, gaussian_ids;
             uint64_t alpha, last_ids, v_image, v_alpha, grads, densification, error_map, edge_map, edge_scores;
             uint64_t v_depth, depths, rendered_depth;
             uint32_t count, width, height, tiles_x, tiles_y, edge_factor, mode;
-            uint64_t v_normal;
+            uint64_t v_normal, pop_scores;
+            uint64_t mip;
         };
-        static_assert(sizeof(BackParams) == 216 && offsetof(BackParams, count) == 176);
+        static_assert(sizeof(BackParams) == 232 && offsetof(BackParams, count) == 176);
         template <class P>
         void launch_backward(uint32_t stage, const P& p, std::initializer_list<const Tensor*> tensors, uint32_t groups) {
             std::vector<mk::StorageRef> refs;
@@ -106,9 +110,10 @@ namespace lfs::training {
             uint64_t means_grad, scaling_grad, rotation_grad, opacity_grad, sh0_grad, sh_rest_grad, grad_norms, shares;
             uint32_t count, degree, layout_rest, width, height;
             float flatten_weight;
+            uint64_t mip;
         };
 
-        static_assert(sizeof(AccumulateParams) == 144 && offsetof(AccumulateParams, count) == 120);
+        static_assert(sizeof(AccumulateParams) == 152 && offsetof(AccumulateParams, count) == 120);
         static_assert(alignof(SetupParams) == 8 && alignof(ProjectParams) == 8 && alignof(BinParams) == 8 &&
                       alignof(RasterParams) == 8 && alignof(BackParams) == 8 && alignof(AccumulateParams) == 8);
 
@@ -300,6 +305,8 @@ namespace lfs::training {
             setup.camera = mk::address(f.camera);
             launch(0, setup, {&view_matrix, &radial_d, &tangential_d, &prism_d, &f.camera}, 1);
 
+            if (params.antialiased)
+                f.mip = Tensor::zeros({count, 2}, Device::GPU);
             f.radii = reuse(state.radii, {count, 2}, DataType::Int32);
             f.means2d = reuse(state.means2d, {count, 2}, DataType::Float32);
             f.colors = reuse(state.colors, {count, 3}, DataType::Float32);
@@ -313,9 +320,10 @@ namespace lfs::training {
                     mk::address(sh_bounds), mk::address(f.radii), mk::address(f.means2d), mk::address(f.colors),
                     mk::address(depth_keys), mk::address(tile_counts), f.count, f.width, f.height, tiles_x, tiles_y,
                     degree, f.layout_rest, params.sh.storage == ops::ShStorage::Q16 ? 3u : params.sh.storage == ops::ShStorage::IeeeFloat16 ? 2u
-                                                                                                                                            : 1u};
+                                                                                                                                            : 1u,
+                    mk::address(f.mip)};
                 launch_items(1, project,
-                             {&f.camera, &f.means, &f.scales, &f.quats, &f.opacities, &sh0, &sh_rest, &sh_codes,
+                             {&f.mip, &f.camera, &f.means, &f.scales, &f.quats, &f.opacities, &sh0, &sh_rest, &sh_codes,
                               &sh_bounds, &f.radii, &f.means2d, &f.colors, &depth_keys, &tile_counts},
                              count);
             }
@@ -338,8 +346,9 @@ namespace lfs::training {
             const Tensor image = rgb ? reuse(state.image, plane(3), DataType::Float32) : Tensor{};
             const bool geometry = params.render_mode == ops::GsplatRenderMode::RGB_D_N;
             const Tensor normal = geometry ? reuse(state.normal, plane(3), DataType::Float32) : Tensor{};
-            saved.camera_rays = geometry ? reuse(state.camera_rays, {size_t(f.height), size_t(f.width), size_t(3)}, DataType::Float32) : Tensor{};
-            if (geometry) {
+            const bool rays_out = geometry || params.camera_rays;
+            saved.camera_rays = rays_out ? reuse(state.camera_rays, {size_t(f.height), size_t(f.width), size_t(3)}, DataType::Float32) : Tensor{};
+            if (rays_out) {
                 RasterParams rays{};
                 rays.camera = mk::address(f.camera);
                 rays.width = f.width;
@@ -411,9 +420,10 @@ namespace lfs::training {
                         .control = control ? mk::address(*control) : 0,
                         .normal = mk::address(normal),
                         .rays = 0,
+                        .mip = mk::address(f.mip),
                     };
                     launch(6, raster,
-                           {&f.camera, &f.means, &f.scales, &f.quats, &f.opacities, &f.colors, &f.bg_color,
+                           {&f.mip, &f.camera, &f.means, &f.scales, &f.quats, &f.opacities, &f.colors, &f.bg_color,
                             &f.bg_image, &f.tile_offsets, &f.gaussian_ids, &image, &depth, &normal, &f.depths, &f.alpha, &f.last_ids},
                            std::min(tiles, core::internal::acquire_vulkan_context()->caps().max_workgroup_count[0]), control, 20);
                 }
@@ -459,6 +469,54 @@ namespace lfs::training {
             state.frame = std::move(f);
             state.live = true;
             return {ops::RasterResult::Code::Success, true, {}};
+        }
+
+        void pop_scores(const ops::GsplatSaved& saved, const Tensor& bg_color, const Tensor& bg_image,
+                        Tensor& scores) {
+            LFS_ASSERT_MSG(saved.backend != nullptr, "gsplat POP scores require a created state");
+            const auto& state = static_cast<const VulkanGsplatState&>(*saved.backend);
+            LFS_ASSERT_MSG(state.live, "gsplat POP scores require a live forward frame");
+            const auto& f = state.frame;
+            LFS_ASSERT_MSG(f.mode == ops::GsplatRenderMode::RGB,
+                           std::format("gsplat POP scores require RGB mode, got {}", static_cast<int>(f.mode)));
+            if (f.intersections == 0)
+                return;
+            const Tensor image = bg_image.is_valid()
+                                     ? float_input(bg_image, 3 * size_t(f.width) * f.height, "POP background image")
+                                     : Tensor();
+            const Tensor color = !image.is_valid() && bg_color.is_valid()
+                                     ? float_input(bg_color, 3, "POP background color")
+                                     : Tensor();
+            Tensor scratch = Tensor::zeros({f.count}, Device::GPU);
+            const uint32_t tiles_x = (f.width + kTile - 1) / kTile;
+            const uint32_t tiles_y = (f.height + kTile - 1) / kTile;
+            const BackParams p{
+                .camera = mk::address(f.camera),
+                .means = mk::address(f.means),
+                .scales = mk::address(f.scales),
+                .quats = mk::address(f.quats),
+                .opacities = mk::address(f.opacities),
+                .colors = mk::address(f.colors),
+                .bg_color = mk::address(color),
+                .bg_image = mk::address(image),
+                .tile_offsets = mk::address(f.tile_offsets),
+                .gaussian_ids = mk::address(f.gaussian_ids),
+                .alpha = mk::address(f.alpha),
+                .last_ids = mk::address(f.last_ids),
+                .depths = mk::address(f.depths),
+                .count = f.count,
+                .width = f.width,
+                .height = f.height,
+                .tiles_x = tiles_x,
+                .tiles_y = tiles_y,
+                .pop_scores = mk::address(scratch),
+                .mip = mk::address(f.mip),
+            };
+            launch_backward(2, p,
+                            {&f.mip, &f.camera, &f.means, &f.scales, &f.quats, &f.opacities, &f.colors, &color, &image,
+                             &f.tile_offsets, &f.gaussian_ids, &f.alpha, &f.last_ids, &scratch, &f.depths},
+                            std::min(tiles_x * tiles_y, core::internal::acquire_vulkan_context()->caps().max_workgroup_count[0]));
+            accumulate_pop_view_scores(scores, scratch);
         }
 
         void backward(ops::GsplatSaved& saved, const Tensor& grad_image, const Tensor& grad_alpha,
@@ -557,10 +615,11 @@ namespace lfs::training {
                     .edge_factor = f.mode == ops::GsplatRenderMode::RGB ? 32u : 1u,
                     .mode = static_cast<uint32_t>(f.mode),
                     .v_normal = mk::address(v_normal),
+                    .mip = mk::address(f.mip),
                 };
                 // Two pixels per thread.
                 launch_backward(0, raster,
-                                {&f.camera, &f.means, &f.scales, &f.quats, &f.opacities, &f.colors, &f.bg_color,
+                                {&f.mip, &f.camera, &f.means, &f.scales, &f.quats, &f.opacities, &f.colors, &f.bg_color,
                                  &f.bg_image, &f.tile_offsets, &f.gaussian_ids, &f.alpha, &f.last_ids, &v_image,
                                  &v_alpha, &grads, &densification, &errors, &edges, &edge_scores, &v_depth, &v_normal, &f.depths, &state.depth},
                                 std::min(tiles_x * tiles_y, core::internal::acquire_vulkan_context()->caps().max_workgroup_count[0]));
@@ -606,9 +665,10 @@ namespace lfs::training {
                 .width = f.width,
                 .height = f.height,
                 .flatten_weight = gradients.flatten_weight,
+                .mip = mk::address(f.mip),
             };
             launch_backward(1, accumulate,
-                            {&f.camera, &f.means, &f.scales, &f.opacities, &grads, &f.radii, &f.means2d, &means_grad,
+                            {&f.mip, &f.camera, &f.means, &f.scales, &f.opacities, &grads, &f.radii, &f.means2d, &means_grad,
                              &scaling_grad, &rotation_grad, &opacity_grad, &sh0_grad, &sh_rest_grad, &densification,
                              &max_screen_share},
                             std::min(uint32_t((count + 127) / 128), core::internal::acquire_vulkan_context()->caps().max_workgroup_count[0]));
@@ -711,7 +771,8 @@ namespace lfs::training {
             .backward = backward,
             .release = release,
             .record_vram = record_vram,
-            .release_caches = release_caches};
+            .release_caches = release_caches,
+            .pop_scores = pop_scores};
         return ops;
     }
 } // namespace lfs::training

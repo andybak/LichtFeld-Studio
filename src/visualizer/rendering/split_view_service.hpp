@@ -49,14 +49,14 @@ namespace lfs::vis {
             std::optional<bool> restore_equirectangular;
         };
 
-        [[nodiscard]] std::optional<glm::ivec2> gtContentDimensions() const;
         [[nodiscard]] bool isActive(const RenderSettings& settings) const;
+        [[nodiscard]] std::optional<glm::ivec2> gtContentDimensions() const;
         [[nodiscard]] bool isGTComparisonActive(const RenderSettings& settings) const;
         [[nodiscard]] ModeChangeResult toggleMode(RenderSettings& settings,
                                                   SplitViewMode target_mode);
         [[nodiscard]] ModeChangeResult handleSceneLoaded(RenderSettings& settings);
         [[nodiscard]] ModeChangeResult handleSceneCleared(RenderSettings& settings);
-        [[nodiscard]] ModeChangeResult handlePLYRemoved(RenderSettings& settings, SceneManager* scene_manager);
+        [[nodiscard]] ModeChangeResult handleVisiblePLYsChanged(RenderSettings& settings, SceneManager* scene_manager);
         void advanceSplitOffset(RenderSettings& settings);
         [[nodiscard]] SplitViewInfo getInfo() const;
         [[nodiscard]] std::optional<SplitViewInfo> getInfoIfChanged(std::uint64_t& generation) const;

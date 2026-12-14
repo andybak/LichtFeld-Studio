@@ -24,11 +24,13 @@
 #include "core/cuda/sh_layout.cuh"
 #include "core/event_bridge/command_api.hpp"
 #include "core/event_bridge/event_bridge.hpp"
-#include "core/event_bus.hpp"
 #include "core/events.hpp"
+#include "core/image_io.hpp"
+#include "core/optimization_properties.hpp"
 #include "core/parameters.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "core/point_cloud.hpp"
+#include "core/property_registry.hpp"
 #include "core/scene.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/splat_data.hpp"
@@ -255,6 +257,138 @@ namespace lfs::python {
         params.optimization.use_exposure_correction = false;
         params.optimization.use_ppisp = use_ppisp;
         return params;
+    }
+
+    class TrainerMaskValidationTest : public ::testing::Test {
+    protected:
+        ScopedTestDirectory directory_{"lfs_trainer_mask_validation"};
+        core::Scene scene_;
+        core::NodeId cameras_ = scene_.addGroup("Cameras");
+
+        void SetUp() override {
+            scene_.addSplat("Model", make_construction_splat());
+            scene_.setTrainingModelNode("Model");
+        }
+
+        std::shared_ptr<core::Camera> add_camera(int mask_width, int mask_height, int id = 0) {
+            const auto image = directory_.path() / ("image_" + std::to_string(id) + ".png");
+            const auto mask = directory_.path() / ("mask_" + std::to_string(id) + ".png");
+            const std::vector<uint8_t> pixels(64 * 48 * 3, 255);
+            EXPECT_TRUE(core::save_png(image, pixels.data(), 64, 48, 3, 8, 1));
+            if (mask_width > 0) {
+                const std::vector<uint8_t> mask_pixels(mask_width * mask_height, 255);
+                EXPECT_TRUE(core::save_png(mask, mask_pixels.data(), mask_width, mask_height, 1, 8, 1));
+            }
+            // Camera metadata can describe the original, larger source image.
+            auto camera = std::make_shared<core::Camera>(
+                core::Tensor::eye(3, core::Device::CPU),
+                core::Tensor::zeros({3}, core::Device::CPU),
+                100.0f, 100.0f, 64.0f, 48.0f,
+                core::Tensor(), core::Tensor(), core::CameraModelType::PINHOLE,
+                image.filename().string(), image, mask, 128, 96, id);
+            scene_.addCamera(camera->image_name(), cameras_, camera);
+            return camera;
+        }
+
+        core::param::TrainingParameters parameters(core::param::MaskMode mode) {
+            auto params = make_construction_params(false, directory_.path());
+            params.optimization.mask_mode = mode;
+            params.optimization.use_alpha_as_mask = false;
+            return params;
+        }
+    };
+
+    TEST_F(TrainerMaskValidationTest, RejectsWrongWidthAndHeightBeforeTraining) {
+        auto camera = add_camera(65, 48);
+        for (const auto mode : {core::param::MaskMode::Ignore, core::param::MaskMode::Segment,
+                                core::param::MaskMode::SegmentAndIgnore, core::param::MaskMode::AlphaConsistent}) {
+            for (const auto size : {std::pair{65, 48}, std::pair{64, 49}}) {
+                SCOPED_TRACE(static_cast<int>(mode));
+                SCOPED_TRACE(size.second);
+                const std::vector<uint8_t> pixels(size.first * size.second, 255);
+                ASSERT_TRUE(core::save_png(camera->mask_path(), pixels.data(), size.first, size.second, 1, 8, 1));
+                training::Trainer trainer(scene_);
+                const auto result = trainer.initialize(parameters(mode));
+                ASSERT_FALSE(result);
+                EXPECT_NE(result.error().find("Mask 'mask_0.png' is " + std::to_string(size.first) + "x" + std::to_string(size.second)), std::string::npos);
+                EXPECT_NE(result.error().find("image 'image_0.png' is 64x48"), std::string::npos);
+                EXPECT_FALSE(trainer.isInitialized());
+            }
+        }
+    }
+
+    TEST_F(TrainerMaskValidationTest, ChecksLaterCamerasBeforeTraining) {
+        add_camera(64, 48);
+        add_camera(65, 48, 1);
+        training::Trainer trainer(scene_);
+        const auto result = trainer.initialize(parameters(core::param::MaskMode::Ignore));
+        ASSERT_FALSE(result);
+        EXPECT_NE(result.error().find("mask_1.png"), std::string::npos);
+    }
+
+    TEST_F(TrainerMaskValidationTest, ChecksHeldOutCamerasBeforeTraining) {
+        add_camera(65, 48)->set_split(core::CameraSplit::Eval);
+        add_camera(64, 48, 1);
+        training::Trainer trainer(scene_);
+        auto params = parameters(core::param::MaskMode::Ignore);
+        params.optimization.enable_eval = true;
+        params.dataset.test_every = 2;
+        const auto result = trainer.initialize(params);
+        ASSERT_FALSE(result);
+        EXPECT_NE(result.error().find("mask_0.png"), std::string::npos) << result.error();
+    }
+
+    TEST_F(TrainerMaskValidationTest, PreservesUnmaskedAlphaConsistentEvaluation) {
+        add_camera(65, 48)->set_split(core::CameraSplit::Eval);
+        add_camera(64, 48, 1);
+        training::Trainer trainer(scene_);
+        auto params = parameters(core::param::MaskMode::AlphaConsistent);
+        params.optimization.enable_eval = true;
+        const auto result = trainer.initialize(params);
+        ASSERT_TRUE(result) << result.error();
+    }
+
+    TEST_F(TrainerMaskValidationTest, AcceptsMatchingFilesWithResizeAndPartialCoverage) {
+        add_camera(64, 48);
+        add_camera(0, 0, 1);
+        training::Trainer trainer(scene_);
+        auto params = parameters(core::param::MaskMode::Ignore);
+        params.dataset.resize_factor = 2;
+        const auto result = trainer.initialize(params);
+        ASSERT_TRUE(result) << result.error();
+    }
+
+    TEST_F(TrainerMaskValidationTest, IgnoresSidecarDimensionsWhenMasksDisabled) {
+        add_camera(65, 48);
+        training::Trainer trainer(scene_);
+        const auto result = trainer.initialize(parameters(core::param::MaskMode::None));
+        ASSERT_TRUE(result) << result.error();
+    }
+
+    TEST_F(TrainerMaskValidationTest, InMemoryMaskOverridesWrongSizedSidecar) {
+        auto camera = add_camera(65, 48);
+        camera->set_mask_tensor(core::Tensor::ones({48, 64}, core::Device::GPU));
+        training::Trainer trainer(scene_);
+        const auto result = trainer.initialize(parameters(core::param::MaskMode::Ignore));
+        ASSERT_TRUE(result) << result.error();
+    }
+
+    TEST_F(TrainerMaskValidationTest, PreservesAlphaOnlyMasks) {
+        auto camera = add_camera(0, 0);
+        camera->set_has_alpha(true);
+        training::Trainer trainer(scene_);
+        auto params = parameters(core::param::MaskMode::Ignore);
+        params.optimization.use_alpha_as_mask = true;
+        const auto result = trainer.initialize(params);
+        ASSERT_TRUE(result) << result.error();
+    }
+
+    TEST_F(TrainerMaskValidationTest, PreservesMissingMaskError) {
+        add_camera(0, 0);
+        training::Trainer trainer(scene_);
+        const auto result = trainer.initialize(parameters(core::param::MaskMode::Ignore));
+        ASSERT_FALSE(result);
+        EXPECT_NE(result.error().find("no masks found"), std::string::npos);
     }
 
     class TrainerConstructionTest : public lfs::test::CudaBackendTest {};
@@ -886,11 +1020,8 @@ namespace lfs::python {
         manager.setTrainer(std::move(trainer));
         manager.getEditableOptParams().enable_eval = true;
 
-        const auto caller_thread = std::this_thread::get_id();
         std::atomic<bool> weights_prepared{false};
-        manager.set_evaluation_weights_preparer([&](const bool allow_download) -> std::optional<std::filesystem::path> {
-            EXPECT_NE(std::this_thread::get_id(), caller_thread);
-            EXPECT_FALSE(allow_download);
+        manager.set_evaluation_weights_preparer([&](const bool) -> std::optional<core::nn::WeightFile> {
             weights_prepared = true;
             return std::nullopt;
         });
@@ -921,7 +1052,7 @@ namespace lfs::python {
                   std::future_status::timeout);
         initialization_lock.unlock();
         ASSERT_FALSE(initialization_result.get());
-        EXPECT_TRUE(weights_prepared);
+        EXPECT_FALSE(weights_prepared); // Failed initialization never reaches the first evaluation.
         ASSERT_EQ(completion_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
 
         EXPECT_EQ(manager.getState(), lfs::vis::TrainingState::Finished);
@@ -941,7 +1072,6 @@ namespace lfs::python {
     protected:
         void SetUp() override {
             lfs::event::EventBridge::instance().clear_all();
-            core::event::bus().clear_all();
             lfs::vis::services().clear();
             lfs::vis::op::undoHistory().clear();
             set_application_scene(nullptr);
@@ -952,7 +1082,6 @@ namespace lfs::python {
             set_application_scene(nullptr);
             lfs::vis::op::undoHistory().clear();
             lfs::vis::services().clear();
-            core::event::bus().clear_all();
             lfs::event::EventBridge::instance().clear_all();
         }
 
@@ -1403,6 +1532,40 @@ namespace lfs::python {
 
         EXPECT_NE(dummy_scene_.getTrainingModel(), nullptr);
         EXPECT_FALSE(dummy_scene_.isTrainingModelEffectivelyVisible());
+        EXPECT_EQ(dummy_scene_.getTrainingModelGaussianCount(), count);
+    }
+
+    TEST_F(SceneValidityTest, TrainingModelCountsExcludePublishedSoftDeletions) {
+        constexpr size_t count = 10;
+        const auto id = dummy_scene_.addSplat("Model", make_test_splat(count));
+        dummy_scene_.setTrainingModelNode(id);
+        auto* model = dummy_scene_.getTrainingModel();
+        ASSERT_NE(model, nullptr);
+
+        auto mask = core::Tensor::zeros_bool({count}, core::Device::CPU);
+        std::fill_n(mask.ptr<uint8_t>(), 6, uint8_t{1});
+        model->soft_delete(mask);
+        model->refresh_deleted_count();
+
+        // Presentation excludes deleted rows, but topology still includes the
+        // reusable slots needed by selection, rendering and the optimizer.
+        EXPECT_EQ(model->size(), count);
+        EXPECT_EQ(dummy_scene_.getNodeById(id)->gaussian_count.load(), count);
+        EXPECT_EQ(dummy_scene_.getTrainingModelGaussianCount(), 4u);
+        EXPECT_EQ(dummy_scene_.getVisibleGaussianCount(), 4u);
+        EXPECT_EQ(dummy_scene_.getActiveGaussianCountsByNode().at(id), 4u);
+
+        model->undelete(mask);
+        model->refresh_deleted_count();
+        EXPECT_EQ(dummy_scene_.getTrainingModelGaussianCount(), count);
+        EXPECT_EQ(dummy_scene_.getActiveGaussianCountsByNode().at(id), count);
+
+        model->soft_delete(core::Tensor::ones_bool({count}, core::Device::CPU));
+        model->refresh_deleted_count();
+        EXPECT_EQ(dummy_scene_.getTrainingModelGaussianCount(), 0u);
+        EXPECT_EQ(dummy_scene_.getActiveGaussianCountsByNode().at(id), 0u);
+
+        model->clear_deleted();
         EXPECT_EQ(dummy_scene_.getTrainingModelGaussianCount(), count);
     }
 
@@ -2304,6 +2467,34 @@ namespace lfs::python {
         EXPECT_EQ(non_camera_group_counts.total, 0u);
     }
 
+    TEST_F(SceneValidityTest, CameraTrainingToggleIdentifiesEffectiveChanges) {
+        lfs::vis::SceneManager sm;
+        auto& scene = sm.getScene();
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 1);
+        const auto camera = scene.addCamera("frame.png", group, make_test_camera());
+        ASSERT_NE(camera, core::NULL_NODE);
+
+        std::vector<std::uint32_t> changes;
+        auto handler = core::events::state::SceneChanged::when(
+            [&](const auto& event) { changes.push_back(event.mutation_flags); });
+        (void)handler;
+        constexpr std::uint32_t visibility_changed = 1u << 5;
+        constexpr std::uint32_t camera_training_changed = 1u << 9;
+
+        scene.setCameraTrainingEnabled(camera, false);
+        ASSERT_EQ(changes.size(), 1u);
+        EXPECT_EQ(changes.back(), visibility_changed | camera_training_changed);
+        EXPECT_EQ(scene.getActiveCameraCount(), 0u);
+
+        scene.setCameraTrainingEnabled(camera, false);
+        EXPECT_EQ(changes.size(), 1u);
+
+        scene.setCameraTrainingEnabled(camera, true);
+        ASSERT_EQ(changes.size(), 2u);
+        EXPECT_EQ(changes.back(), visibility_changed | camera_training_changed);
+        EXPECT_EQ(scene.getActiveCameraCount(), 1u);
+    }
+
     TEST_F(SceneValidityTest, SceneManagerBlocksActiveCameraSubtreeAndAllowsInactiveCameraRemoval) {
         const ScopedServicesClear services_scope;
         lfs::vis::SceneManager sm;
@@ -2406,6 +2597,54 @@ namespace lfs::python {
         EXPECT_EQ(scene.getNodeById(nodes.model), nullptr);
         EXPECT_EQ(scene.getTrainingModelNodeName(), "");
         EXPECT_EQ(trainer_manager.getState(), lfs::vis::TrainingState::Idle);
+    }
+
+    TEST(TrainerManagerTest, RejectsNeedsRestartPropertyChangeDuringActiveTraining) {
+        lfs::core::param::ensure_optimization_properties_registered();
+        const auto meta_restart = lfs::core::prop::PropertyRegistry::instance().get_property("optimization", "use_bilateral_grid");
+        const auto meta_live = lfs::core::prop::PropertyRegistry::instance().get_property("optimization", "means_lr");
+        ASSERT_TRUE(meta_restart.has_value());
+        ASSERT_TRUE(meta_live.has_value());
+        EXPECT_TRUE(meta_restart->needs_restart());
+        EXPECT_FALSE(meta_live->needs_restart());
+
+        lfs::vis::TrainerManager manager;
+        // When trainer is not present or dataset is editable, changes are allowed
+        EXPECT_TRUE(manager.canChangeProperty(*meta_restart, false, true));
+        EXPECT_TRUE(manager.canChangeProperty(*meta_live, 0.001f, 0.002f));
+
+        core::Scene scene;
+        const core::NodeId cameras = scene.addGroup("Cameras");
+        scene.addCamera("camera.png", cameras, make_test_camera());
+        manager.setScene(&scene);
+        manager.setTrainer(std::make_unique<training::Trainer>(scene));
+
+        ASSERT_TRUE(transition_trainer_manager_for_test(manager, lfs::vis::TrainingState::Running));
+        EXPECT_FALSE(manager.isDatasetEditable());
+
+        // When training is running:
+        // 1. Changing a non-restart parameter is allowed
+        EXPECT_TRUE(manager.canChangeProperty(*meta_live, 0.001f, 0.002f));
+        // 2. Setting a restart-required parameter to its current value is allowed
+        EXPECT_TRUE(manager.canChangeProperty(*meta_restart, false, false));
+        // 3. Changing a restart-required parameter to a new value is rejected
+        EXPECT_FALSE(manager.canChangeProperty(*meta_restart, false, true));
+
+        // When paused mid-run, changes to restart-required parameters are still rejected
+        ASSERT_TRUE(transition_trainer_manager_for_test(manager, lfs::vis::TrainingState::Paused));
+        EXPECT_FALSE(manager.canChangeProperty(*meta_restart, false, true));
+        EXPECT_TRUE(manager.canChangeProperty(*meta_restart, false, false));
+
+        // A finished run starts fresh after consent, so its settings can change.
+        ASSERT_TRUE(transition_trainer_manager_for_test(manager, lfs::vis::TrainingState::Finished));
+        EXPECT_FALSE(manager.isDatasetEditable());
+        EXPECT_TRUE(manager.canChangeProperty(*meta_restart, false, true));
+        EXPECT_TRUE(manager.canChangeProperty(*meta_restart, false, false));
+
+        // After clearing trainer / resetting, changes are allowed again
+        ASSERT_TRUE(manager.clearTrainer());
+        EXPECT_TRUE(manager.isDatasetEditable());
+        EXPECT_TRUE(manager.canChangeProperty(*meta_restart, false, true));
     }
 
 } // namespace lfs::python

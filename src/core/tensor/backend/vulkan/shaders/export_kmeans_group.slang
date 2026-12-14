@@ -1,3 +1,4 @@
+#include "native_entry.slangh"
 // One task is 256 swizzled SH3 points that share a super-cluster. Each point
 // is scored only against that super's four nearest member lists.
 static const uint LFS_LOCAL_SIZE_X = 256;
@@ -18,21 +19,15 @@ struct Parameters {
     uint slots;
 };
 
-uint sh_at(uint p, uint slot, uint slots) {
-    return (p / 32u) * (slots * 32u) + slot * 32u + (p % 32u);
-}
-float sh_dim(Ptr<float, Access.Read> data, uint p, uint dim, uint slots) {
-    return data[sh_at(p, dim / 4u, slots) * 4u + (dim % 4u)];
-}
+#include "export_kmeans_sh.slangh"
 
 groupshared float tile[32 * 45];
 groupshared float tileNorm[32];
 groupshared int tileId[32];
 
 [numthreads(256, 1, 1)]
-void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Parameters p) {
-    const uint3 groups = spirv_asm { result:$$uint3 = OpLoad builtin(NumWorkgroups:uint3); };
-    Ptr<float, Access.Read> sh = (Ptr<float, Access.Read>)p.sh;
+void LFS_KERNEL_ENTRY(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Parameters p LFS_PHASE_ARGUMENT) {
+    const uint3 groups = dispatchGroups();
     Ptr<float, Access.Read> centroids = (Ptr<float, Access.Read>)p.centroids;
     Ptr<float, Access.Read> norms = (Ptr<float, Access.Read>)p.norms;
     Ptr<int, Access.ReadWrite> labels = (Ptr<int, Access.ReadWrite>)p.labels;
@@ -60,7 +55,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uniform Paramete
         const uint point = valid ? uint(sorted[sortedPos]) : 0;
         float vals[45];
         [ForceUnroll] for (uint d = 0; d < 45; ++d)
-            vals[d] = valid ? sh_dim(sh, point, d, p.slots) : 0;
+            vals[d] = valid ? sh_dim(p.sh, point, d, p.slots) : 0;
         float best = 1e30;
         int bestId = 0x7fffffff;
         uint starts[4], lengths[4];

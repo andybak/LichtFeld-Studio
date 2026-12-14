@@ -41,6 +41,7 @@ if(CMAKE_HOST_APPLE AND LFS_GRAPHICS_BACKEND STREQUAL "Metal")
 else()
     set(_lfs_default_tensor_vulkan ON)
 endif()
+option(LFS_TENSOR_HIP "Build the native HIP tensor backend" OFF)
 option(LFS_TENSOR_VULKAN "Build the Vulkan tensor backend" "${_lfs_default_tensor_vulkan}")
 # Metal tensor backend, Metal trainer kernels and the native Metal viewer.
 # Apple only. OFF with Vulkan graphics gives the pure-MoltenVK build.
@@ -63,6 +64,13 @@ if(LFS_GRAPHICS_BACKEND STREQUAL "Vulkan")
     set(LFS_GRAPHICS_VULKAN_BUILD ON)
 else()
     set(LFS_GRAPHICS_VULKAN_BUILD OFF)
+endif()
+# User shaders and VR draw with the vksplat viewport rasterizer, which Metal
+# tensor builds do not use.
+if(LFS_GRAPHICS_VULKAN_BUILD AND NOT LFS_TENSOR_METAL)
+    set(LFS_VKSPLAT_VIEWPORT_BUILD ON)
+else()
+    set(LFS_VKSPLAT_VIEWPORT_BUILD OFF)
 endif()
 unset(_lfs_default_graphics_backend)
 unset(_lfs_default_tensor_vulkan)
@@ -96,6 +104,14 @@ if(_lfs_vulkan_validation_feature AND LFS_USE_VULKAN)
 endif()
 list(REMOVE_DUPLICATES VCPKG_MANIFEST_FEATURES)
 unset(_lfs_vulkan_validation_feature)
+
+# Opt in to lower vcpkg disk usage at the cost of slower dependency rebuilds.
+# Set this before project() loads the toolchain; keep the appended flag out of
+# the cache so turning the option off restores the original install options.
+option(LFS_VCPKG_CLEAN_AFTER_BUILD "Clean vcpkg build artifacts after installation to save disk space (slower rebuilds)" OFF)
+if(LFS_VCPKG_CLEAN_AFTER_BUILD AND NOT "--clean-after-build" IN_LIST VCPKG_INSTALL_OPTIONS)
+    list(APPEND VCPKG_INSTALL_OPTIONS "--clean-after-build")
+endif()
 
 # vcpkg manifest install runs during CMake configure/regeneration, outside the
 # native build tool's `cmake --build -j ...` limit. Cap vcpkg separately before
@@ -173,14 +189,14 @@ if(CMAKE_HOST_APPLE)
     set(LFS_ENABLE_CUDA OFF CACHE BOOL "Build the CUDA language, toolkit, and CUDA trainer kernels" FORCE)
 endif()
 if(LFS_ENABLE_CUDA)
-    project(LichtFeld-Studio VERSION 0.5.3 LANGUAGES CUDA CXX C)
+    project(LichtFeld-Studio VERSION 0.5.5 LANGUAGES CUDA CXX C)
     set(LFS_HAS_CUDA ON)
 elseif(CMAKE_HOST_APPLE)
     # Objective-C++ builds the Metal tensor backend.
-    project(LichtFeld-Studio VERSION 0.5.3 LANGUAGES CXX C OBJCXX)
+    project(LichtFeld-Studio VERSION 0.5.5 LANGUAGES CXX C OBJCXX)
     set(LFS_HAS_CUDA OFF)
 else()
-    project(LichtFeld-Studio VERSION 0.5.3 LANGUAGES CXX C)
+    project(LichtFeld-Studio VERSION 0.5.5 LANGUAGES CXX C)
     set(LFS_HAS_CUDA OFF)
 endif()
 
@@ -233,6 +249,10 @@ if(LFS_HAS_CUDA)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared CACHE STRING "CUDA runtime linkage" FORCE)
 endif()
 
+# Whole-program CUDA embeds a separate device program per translation unit.
+# Shared weak template stubs can otherwise select a program with different math flags.
+add_compile_options($<$<COMPILE_LANG_AND_ID:CUDA,NVIDIA>:--static-global-template-stub=true>)
+
 # On Windows with a multi-config generator (MSVC/Visual Studio, Ninja Multi-Config),
 # route all build outputs to build/<Config>/ so Debug and Release binaries are
 # separated. Single-config generators (Ninja, NMake) use a flat binary dir —
@@ -263,6 +283,7 @@ add_custom_target(lfs_git_version ALL
     COMMAND ${CMAKE_COMMAND}
             "-DGIT_SRC_DIR=${CMAKE_SOURCE_DIR}"
             "-DGIT_VERSION_HEADER=${CMAKE_BINARY_DIR}/include/git_version.h"
+            "-DLFS_PROJECT_VERSION=${PROJECT_VERSION}"
             -P "${CMAKE_SOURCE_DIR}/cmake/GenerateGitVersion.cmake"
     COMMENT "Refreshing git_version.h"
     VERBATIM
@@ -481,6 +502,11 @@ if(MSVC)
     unset(_lfs_language)
 endif()
 
+# native_fs relies on MSVC's lexically_relative fix for \\?\ paths (LWG 3699, VS 2022 17.4).
+if(MSVC AND MSVC_VERSION LESS 1934)
+    message(FATAL_ERROR "LichtFeld Studio needs Visual Studio 2022 17.4 or newer, found MSVC ${MSVC_VERSION}")
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -506,17 +532,32 @@ endif()
 if(NVIDIA_SMI)
     execute_process(
             COMMAND ${NVIDIA_SMI} --query-gpu=compute_cap --format=csv,noheader
+            RESULT_VARIABLE NVIDIA_SMI_CAP_RESULT
             OUTPUT_VARIABLE DETECTED_COMPUTE_CAP
+            ERROR_QUIET
             OUTPUT_STRIP_TRAILING_WHITESPACE
     )
     string(REGEX REPLACE "\n.*" "" DETECTED_COMPUTE_CAP "${DETECTED_COMPUTE_CAP}")
 
     execute_process(
             COMMAND ${NVIDIA_SMI} --query-gpu=driver_version --format=csv,noheader
+            RESULT_VARIABLE NVIDIA_SMI_DRIVER_RESULT
             OUTPUT_VARIABLE NVIDIA_DRIVER_VERSION
+            ERROR_QUIET
             OUTPUT_STRIP_TRAILING_WHITESPACE
     )
     string(REGEX REPLACE "\n.*" "" NVIDIA_DRIVER_VERSION "${NVIDIA_DRIVER_VERSION}")
+    # nvidia-smi fails, printing its error to stdout, when the loaded driver and its libraries differ
+    # (a driver update before a reboot) or no GPU answers. CUDA itself may still work: fall back as if
+    # nvidia-smi were missing instead of reading the error as a version.
+    if(NOT NVIDIA_SMI_CAP_RESULT EQUAL 0 OR NOT NVIDIA_SMI_DRIVER_RESULT EQUAL 0 OR
+       NOT DETECTED_COMPUTE_CAP MATCHES "^[0-9]+\\.[0-9]+$" OR NOT NVIDIA_DRIVER_VERSION MATCHES "^[0-9]+(\\.[0-9]+)*$")
+        message(WARNING "nvidia-smi could not query the GPU (${DETECTED_COMPUTE_CAP}); "
+            "skipping the driver check. Reboot after a driver update.")
+        set(NVIDIA_SMI_FAILED TRUE)
+    endif()
+endif()
+if(NVIDIA_SMI AND NOT NVIDIA_SMI_FAILED)
     message(STATUS "Detected NVIDIA driver: ${NVIDIA_DRIVER_VERSION}")
     if(NVIDIA_DRIVER_VERSION VERSION_LESS "570")
         message(FATAL_ERROR "NVIDIA driver ${NVIDIA_DRIVER_VERSION} is too old. "
@@ -531,7 +572,7 @@ if(NVIDIA_SMI)
         set(LichtFeld-Studio_CUDA_ARCH "native")
     endif()
 else()
-    message(STATUS "nvidia-smi not found; using CUDA architecture 8.6 for this build")
+    message(STATUS "No GPU found through nvidia-smi; using CUDA architecture 8.6 for this build")
     set(DETECTED_COMPUTE_CAP 8.6)
     set(LichtFeld-Studio_CUDA_ARCH "86")
 endif()
@@ -650,6 +691,7 @@ find_package(libdeflate CONFIG REQUIRED)
 find_package(zstd CONFIG REQUIRED)
 find_package(xxHash CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(slang CONFIG REQUIRED)
 find_package(assimp REQUIRED)
 find_package(RmlUi CONFIG REQUIRED)
 
@@ -717,11 +759,14 @@ add_subdirectory(external EXCLUDE_FROM_ALL)
 # preprocessor and report the selected C++ language version accurately.
 # This is intentionally added after external/ so vendored targets keep their
 # upstream compiler settings.
+# Template-heavy C++ units can exceed the COFF section limit, especially in
+# Debug. Enable large objects consistently instead of maintaining a file allowlist.
 if(MSVC)
     add_compile_options(
         $<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor>
         $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
         $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
+        $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>
     )
 endif()
@@ -746,6 +791,7 @@ add_compile_definitions(
 # =============================================================================
 add_subdirectory(src/diagnostics) # Shared diagnostics/profiling module
 add_subdirectory(src/core)       # Core module (lfs::core namespace)
+
 if(LFS_BUILD_TRAINER)
     add_subdirectory(src/training)
     add_subdirectory(src/tcp)
@@ -784,8 +830,7 @@ if(LFS_HIDDEN_SYMBOLS AND NOT WIN32)
         foreach(_lfs_export_consumer IN ITEMS lfs_logger lfs_error lfs_file_io lfs_image_codecs lfs_media lfs_core lfs_visualizer lfs_mcp lfs_py)
             target_link_options(${_lfs_export_consumer} PRIVATE "LINKER:--no-undefined")
         endforeach()
-        # FFmpeg assembly uses direct references to archive-local data in the shared visualizer.
-        # SPZ globals must stay local too: the Python module links another copy of its archive.
+        # SPZ globals must stay local: the Python module links another copy of its archive.
         target_link_options(lfs_visualizer PRIVATE
             "LINKER:--exclude-libs,libspz_lib.a")
     endif()
@@ -813,14 +858,21 @@ add_executable(${PROJECT_NAME}
     src/app/mcp_node_resources.cpp
     src/app/mcp_node_editor_tools.cpp
     src/app/mcp_pointer_tool.cpp
+    src/app/mcp_shader_tools.cpp
+    src/app/mcp_editor_tools.cpp
     src/app/mcp_ui_registry_tools.cpp
     src/app/converter.cpp
+    src/app/batch_trainer.cpp
     src/app/licht_command.cpp
     src/app/converter_output_paths.cpp
     src/app/converter_overwrite.cpp
     resources/lichtfeld-studio.rc
     resources/lichtfeld-studio.manifest
 )
+# Image comparison scores with the training metrics.
+if(LFS_BUILD_TRAINER)
+    target_sources(${PROJECT_NAME} PRIVATE src/app/compare.cpp)
+endif()
 if(TARGET lfs_scene_upscaler_amd_fsr3)
     add_dependencies(${PROJECT_NAME} lfs_scene_upscaler_amd_fsr3)
 endif()
@@ -1022,7 +1074,7 @@ endif()
 # =============================================================================
 # vcpkg's VCPKG_APPLOCAL_DEPS feature may not copy all needed DLLs.
 # This explicitly copies vcpkg DLLs to ensure they're available at runtime.
-# 
+#
 # IMPORTANT: For Release builds, copy ONLY release DLLs to avoid loading debug CRT.
 # For Debug builds, copy both because some vcpkg packages (e.g., zlib) are release-only.
 if(WIN32 AND DEFINED VCPKG_TARGET_TRIPLET)
@@ -1049,43 +1101,35 @@ if(WIN32 AND DEFINED VCPKG_TARGET_TRIPLET)
     list(FILTER _vcpkg_release_dlls EXCLUDE REGEX "${_lfs_exr_cpp_dll_pattern}")
     list(FILTER _vcpkg_debug_dlls EXCLUDE REGEX "${_lfs_exr_cpp_dll_pattern}")
 
-    # Always copy release DLLs - needed for both Release and Debug builds
-    if(_vcpkg_release_dlls)
-        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${_vcpkg_release_dlls}
-                "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
-            COMMENT "Copying vcpkg release DLLs"
-        )
-    endif()
+    # Copy release DLLs first, then Debug overrides when applicable. Batches
+    # keep command lines short without starting a process for every DLL.
+    foreach(_dll_list IN ITEMS _vcpkg_release_dlls _vcpkg_debug_dlls)
+        list(LENGTH ${_dll_list} _dll_count)
+        if(_dll_count EQUAL 0)
+            continue()
+        endif()
+        set(_copy_operation copy_if_different)
+        if(_is_multi_config AND _dll_list STREQUAL "_vcpkg_debug_dlls")
+            set(_copy_operation "$<IF:$<CONFIG:Debug>,copy_if_different,true>")
+        endif()
+        math(EXPR _last_dll "${_dll_count} - 1")
+        foreach(_batch_start RANGE 0 ${_last_dll} 16)
+            list(SUBLIST ${_dll_list} ${_batch_start} 16 _dll_batch)
+            add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E ${_copy_operation}
+                    ${_dll_batch}
+                    "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+                VERBATIM
+            )
+        endforeach()
+    endforeach()
 
-    # Only copy debug DLLs for Debug builds (they link to debug CRT which breaks Release)
-    # For single-config generators (Ninja, Makefiles): check CMAKE_BUILD_TYPE
-    # For multi-config generators (VS, Xcode): use generator expression
     if(_is_multi_config)
-        # Multi-config: use generator expression to conditionally copy
-        if(_vcpkg_debug_dlls)
-            add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E $<IF:$<CONFIG:Debug>,copy_if_different,true>
-                    ${_vcpkg_debug_dlls}
-                    "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
-                COMMENT "Copying vcpkg debug DLLs (Debug config only)"
-            )
-        endif()
         message(STATUS "Post-build: vcpkg DLLs - release always, debug for Debug config only (multi-config)")
+    elseif(CMAKE_BUILD_TYPE STREQUAL "Debug" AND _vcpkg_debug_dlls)
+        message(STATUS "Post-build: vcpkg DLLs - copying both release and debug (Debug build)")
     else()
-        # Single-config: check CMAKE_BUILD_TYPE at configure time
-        if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND _vcpkg_debug_dlls)
-            add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    ${_vcpkg_debug_dlls}
-                    "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
-                COMMENT "Copying vcpkg debug DLLs"
-            )
-            message(STATUS "Post-build: vcpkg DLLs - copying both release and debug (Debug build)")
-        else()
-            message(STATUS "Post-build: vcpkg DLLs - copying release only (${CMAKE_BUILD_TYPE} build)")
-        endif()
+        message(STATUS "Post-build: vcpkg DLLs - copying release only (${CMAKE_BUILD_TYPE} build)")
     endif()
 endif()
 
@@ -1422,9 +1466,6 @@ elseif(WIN32)
             RUNTIME_OUTPUT_DIRECTORY              "${CMAKE_BINARY_DIR}/$<CONFIG>"
         )
     endif()
-    if(MSVC)
-        target_compile_options(${PROJECT_NAME} PRIVATE /bigobj)
-    endif()
 endif()
 
 if(UNIX)
@@ -1538,7 +1579,14 @@ set(CMAKE_INSTALL_OPENMP_LIBRARIES TRUE)
 include(GNUInstallDirs)
 include(InstallRequiredSystemLibraries)
 
-install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(WIN32 AND BUILD_PORTABLE)
+    if(NOT CMAKE_INSTALL_BINDIR STREQUAL "bin")
+        message(FATAL_ERROR "Windows portable packages require CMAKE_INSTALL_BINDIR=bin")
+    endif()
+    install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION "." COMPONENT runtime)
+else()
+    install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 install(TARGETS lfs_core lfs_error lfs_file_io lfs_image_codecs lfs_media
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -1558,6 +1606,18 @@ install(TARGETS lfs_event_bridge
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
+# Runtime shader compiler plus the one backend it loads: spirv-opt lives in
+# slang-glslang, which Slang looks for beside its own library. The build tree
+# uses both in place (vcpkg RPATH on Linux, the vcpkg DLL copy on Windows).
+if(WIN32)
+    set(_lfs_slang_runtime_dir ${CMAKE_INSTALL_BINDIR})
+else()
+    set(_lfs_slang_runtime_dir ${CMAKE_INSTALL_LIBDIR})
+endif()
+install(IMPORTED_RUNTIME_ARTIFACTS slang::slang slang::slang-glslang
+    RUNTIME DESTINATION ${_lfs_slang_runtime_dir}
+    LIBRARY DESTINATION ${_lfs_slang_runtime_dir})
+
 install(TARGETS lfs_visualizer
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -1567,7 +1627,7 @@ install(TARGETS lfs_mcp
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 if(LFS_MACOS_PORTABLE_APP)
-    install(FILES "${CMAKE_SOURCE_DIR}/LICENSE"
+    install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/LICENSE-EXCEPTION.txt"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/LichtFeld-Studio")
 
     configure_file("${CMAKE_SOURCE_DIR}/cmake/templates/LichtFeld-Studio-Info.plist.in"
@@ -1613,7 +1673,7 @@ if(LFS_MACOS_PORTABLE_APP)
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/MoltenVK")
     endif()
 else()
-    install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" DESTINATION ".")
+    install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/LICENSE-EXCEPTION.txt" DESTINATION ".")
 endif()
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/licenses/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses")
@@ -1623,13 +1683,16 @@ if(_LFS_VULKAN_RASTERIZER_SPV_DIR)
     install(DIRECTORY "${_LFS_VULKAN_RASTERIZER_SPV_DIR}/"
             DESTINATION "${INSTALL_RESOURCE_DIR}/shaders/vulkan_rasterizer"
             FILES_MATCHING
-            PATTERN "*.spv")
+            PATTERN "*.spv"
+            PATTERN "*.slang-module"
+            PATTERN "manifest.json")
 endif()
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/icon" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/fonts" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(FILES "${CMAKE_SOURCE_DIR}/src/rendering/resources/assets/JetBrainsMono-Regular.ttf" DESTINATION "${INSTALL_RESOURCE_DIR}/assets/fonts")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/themes" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/environments" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/vr" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(FILES "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/lichtfeld-icon.png" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(FILES "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/lichtfeld-splash-logo.png" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
 install(FILES "${CMAKE_SOURCE_DIR}/src/visualizer/gui/assets/lichtfeld-splash-logo-dark.png" DESTINATION "${INSTALL_RESOURCE_DIR}/assets")
@@ -1650,6 +1713,11 @@ install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/resources/locales" DES
 install(FILES "${CMAKE_SOURCE_DIR}/src/visualizer/gui/resources/locale_index.json"
         DESTINATION "${INSTALL_RESOURCE_DIR}")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/resources/viewer" DESTINATION "${INSTALL_RESOURCE_DIR}")
+if(LFS_MACOS_PORTABLE_APP)
+    # src/visualizer installs the node templates for the other layouts.
+    install(DIRECTORY "${CMAKE_SOURCE_DIR}/src/visualizer/gui/resources/node_templates"
+            DESTINATION "${INSTALL_RESOURCE_DIR}")
+endif()
 
 # Plugin development documentation
 set(DOC_INSTALL_DIR "${CMAKE_INSTALL_DATADIR}/doc/LichtFeld-Studio")
@@ -1725,7 +1793,8 @@ if(BUILD_PORTABLE)
             "${CMAKE_BINARY_DIR}/external/nvImageCodec"
             "${CUDAToolkit_BIN_DIR}"
             "${CUDAToolkit_BIN_DIR}/x64"
-            "${CUDAToolkit_LIBRARY_DIR}")
+            "${CUDAToolkit_LIBRARY_DIR}"
+            "$<TARGET_FILE_DIR:slang::slang>")
     if(DEFINED VCPKG_TARGET_TRIPLET)
         list(APPEND _RUNTIME_SEARCH_DIRS
                 "${LFS_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/bin"
@@ -1740,7 +1809,8 @@ if(BUILD_PORTABLE)
     endforeach()
 
     # Helper: bundle runtime dependencies for a target.
-    # On Windows DLLs must live beside the exe (bin/); on Linux they go in lib/.
+    # Windows DLLs stay in bin/; the portable root EXE uses a private assembly.
+    # Linux runtime libraries go in lib/.
     if(WIN32)
         set(_BUNDLE_DEST "${CMAKE_INSTALL_BINDIR}")
     else()
@@ -1871,4 +1941,108 @@ elseif(SCCACHE_PROGRAM)
         COMMAND ${SCCACHE_PROGRAM} --zero-stats
         COMMENT "Cleaning build and resetting sccache stats"
     )
+endif()
+
+# Generate release notices from the exact installed vcpkg triplet and payload.
+# This runs last so the shared-library inventory includes all runtime bundles.
+install(CODE "
+    set(_lfs_notice_output \"${CMAKE_BINARY_DIR}/generated/THIRD-PARTY-LICENSES.md\")
+    execute_process(
+        COMMAND \"${Python_EXECUTABLE}\" \"${CMAKE_SOURCE_DIR}/tools/generate_third_party_licenses.py\"
+            --source \"${CMAKE_SOURCE_DIR}\"
+            --triplet-dir \"${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}\"
+            --install-prefix \"\${CMAKE_INSTALL_PREFIX}\"
+            --output \"\${_lfs_notice_output}\"
+            --vcpkg-root \"${Z_VCPKG_ROOT_DIR}\"
+            --check
+        RESULT_VARIABLE _lfs_notice_result
+    )
+    if(NOT _lfs_notice_result EQUAL 0)
+        message(FATAL_ERROR \"Third-party notice generation or coverage check failed\")
+    endif()
+    file(INSTALL \"\${_lfs_notice_output}\" DESTINATION \"\${CMAKE_INSTALL_PREFIX}\")
+" COMPONENT runtime)
+
+if(WIN32 AND BUILD_PORTABLE)
+    # Resolve startup imports before main(), without changing the build-tree EXE.
+    configure_file(cmake/InstallWindowsPortableManifest.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/InstallWindowsPortableManifest.cmake @ONLY)
+    install(SCRIPT ${CMAKE_CURRENT_BINARY_DIR}/InstallWindowsPortableManifest.cmake
+        COMPONENT runtime)
+endif()
+
+option(BUILD_SPLAT_TRANSFER_TESTS "Build splat drag export contract tests" ${BUILD_FORMAT_TESTS})
+option(BUILD_SELECTION_OUTLINE_TESTS "Build selection outline request and persistence contracts" ${BUILD_VISUALIZER_TESTS})
+if(BUILD_SELECTION_OUTLINE_TESTS)
+    add_executable(lfs_selection_outline_contract tools/selection_outline_test/main.cpp)
+    target_include_directories(lfs_selection_outline_contract PRIVATE
+        src src/visualizer src/rendering/include src/io/include)
+    # The visualizer references the driver API. Link its toolkit stub explicitly
+    # so Debug/hidden-symbol builds also link on GPU-less Linux CI runners.
+    target_link_libraries(lfs_selection_outline_contract PRIVATE lfs_visualizer lfs_core CUDA::cuda_driver)
+    target_compile_features(lfs_selection_outline_contract PRIVATE cxx_std_23)
+    enable_testing()
+    add_test(NAME selection_outline_contract COMMAND lfs_selection_outline_contract)
+    set_tests_properties(selection_outline_contract PROPERTIES TIMEOUT 30
+        ENVIRONMENT "LFS_HOME=${CMAKE_BINARY_DIR}/outline-test-profile;LFS_PLUGIN_AUTOLOAD=0")
+endif()
+if(BUILD_SPLAT_TRANSFER_TESTS)
+    add_executable(lfs_splat_drag_axes_contract tools/splat_transfer_test/axes_contract.cpp)
+    target_include_directories(lfs_splat_drag_axes_contract PRIVATE src/visualizer)
+    target_link_libraries(lfs_splat_drag_axes_contract PRIVATE glm::glm)
+    target_compile_features(lfs_splat_drag_axes_contract PRIVATE cxx_std_23)
+    enable_testing()
+    add_test(NAME splat_drag_axes_contract COMMAND lfs_splat_drag_axes_contract)
+    add_executable(lfs_native_modal_frame_contract tools/splat_transfer_test/modal_frame_contract.cpp src/visualizer/core/main_loop.cpp)
+    target_include_directories(lfs_native_modal_frame_contract PRIVATE src/visualizer)
+    target_compile_definitions(lfs_native_modal_frame_contract PRIVATE LFS_VIS_EXPORTS)
+    target_compile_features(lfs_native_modal_frame_contract PRIVATE cxx_std_23)
+    target_link_libraries(lfs_native_modal_frame_contract PRIVATE lfs_core Threads::Threads)
+    add_executable(lfs_file_transfer_progress_contract tools/splat_transfer_test/progress_contract.cpp)
+    target_include_directories(lfs_file_transfer_progress_contract PRIVATE src/visualizer)
+    target_compile_features(lfs_file_transfer_progress_contract PRIVATE cxx_std_23)
+    target_link_libraries(lfs_file_transfer_progress_contract PRIVATE Threads::Threads)
+    enable_testing()
+    add_test(NAME file_transfer_progress_contract COMMAND lfs_file_transfer_progress_contract)
+    add_test(NAME native_modal_frame_contract COMMAND lfs_native_modal_frame_contract)
+    set_tests_properties(native_modal_frame_contract PROPERTIES TIMEOUT 30)
+    set_tests_properties(file_transfer_progress_contract PROPERTIES TIMEOUT 30)
+    add_executable(lfs_splat_transfer_test tools/splat_transfer_test/main.cpp src/visualizer/gui/utils/splat_transfer.cpp)
+    target_include_directories(lfs_splat_transfer_test PRIVATE src src/visualizer src/io)
+    target_compile_definitions(lfs_splat_transfer_test PRIVATE LFS_VIS_EXPORTS)
+    target_link_libraries(lfs_splat_transfer_test PRIVATE lfs_core lfs_io CUDA::cudart)
+    target_compile_features(lfs_splat_transfer_test PRIVATE cxx_std_23)
+    enable_testing()
+    add_test(NAME splat_transfer_contract COMMAND lfs_splat_transfer_test)
+    # Snapshot hydration and SH storage require CUDA. Hosted CPU runners still
+    # run all native/progress contracts and report this integration test skipped.
+    set_tests_properties(splat_transfer_contract PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
+    if(WIN32)
+        add_executable(lfs_native_drag_contract resources/lichtfeld-studio.rc src/visualizer/gui/utils/drag_drop_native.cpp tools/splat_transfer_test/windows_contract.cpp src/visualizer/gui/utils/native_file_drag.cpp src/visualizer/gui/utils/native_file_drag_wayland.cpp)
+        target_include_directories(lfs_native_drag_contract PRIVATE src/visualizer src/core/include)
+        target_compile_definitions(lfs_native_drag_contract PRIVATE LFS_NATIVE_DRAG_TESTS=1)
+        target_link_libraries(lfs_native_drag_contract PRIVATE lfs_core SDL3::SDL3 ole32 shell32 uuid psapi)
+        target_compile_features(lfs_native_drag_contract PRIVATE cxx_std_23)
+        add_test(NAME native_drag_contract COMMAND lfs_native_drag_contract)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        pkg_check_modules(LFS_DRAG_TEST_WAYLAND REQUIRED IMPORTED_TARGET wayland-client wayland-server)
+        add_executable(lfs_wayland_drag_contract tools/splat_transfer_test/wayland_contract.cpp src/visualizer/gui/utils/native_file_drag.cpp src/visualizer/gui/utils/native_file_drag_wayland.cpp)
+        target_include_directories(lfs_wayland_drag_contract PRIVATE src src/visualizer src/core/include)
+        target_compile_definitions(lfs_wayland_drag_contract PRIVATE LFS_HAS_WAYLAND_DRAG=1)
+        target_link_libraries(lfs_wayland_drag_contract PRIVATE SDL3::Headers PkgConfig::LFS_GTK3 PkgConfig::LFS_DRAG_TEST_WAYLAND Threads::Threads X11)
+        target_compile_features(lfs_wayland_drag_contract PRIVATE cxx_std_23)
+        add_test(NAME wayland_drag_contract COMMAND lfs_wayland_drag_contract)
+        add_executable(lfs_x11_drag_contract tools/splat_transfer_test/x11_contract.cpp src/visualizer/gui/utils/native_file_drag.cpp src/visualizer/gui/utils/native_file_drag_wayland.cpp)
+        target_include_directories(lfs_x11_drag_contract PRIVATE src src/visualizer src/core/include)
+        target_compile_definitions(lfs_x11_drag_contract PRIVATE LFS_HAS_WAYLAND_DRAG=1 LFS_NATIVE_DRAG_TESTS=1)
+        target_link_libraries(lfs_x11_drag_contract PRIVATE SDL3::Headers PkgConfig::LFS_GTK3 PkgConfig::LFS_DRAG_TEST_WAYLAND Threads::Threads X11)
+        target_compile_features(lfs_x11_drag_contract PRIVATE cxx_std_23)
+        find_program(LFS_XVFB_RUN xvfb-run)
+        if(LFS_XVFB_RUN)
+            add_test(NAME x11_drag_contract COMMAND "${LFS_XVFB_RUN}" -a $<TARGET_FILE:lfs_x11_drag_contract>)
+        else()
+            add_test(NAME x11_drag_contract COMMAND lfs_x11_drag_contract)
+        endif()
+        set_tests_properties(x11_drag_contract PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "GDK_BACKEND=x11" TIMEOUT 30)
+    endif()
 endif()

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <bitset>
 #include <cassert>
 #include <chrono>
@@ -32,7 +33,7 @@ namespace lfs::vis {
         CameraMotion,
         CameraSettle,
         SceneChange,
-        SettingsChange,
+        SettingsChange, // Declares that no splat data and no selection was written.
         Selection,
         Overlay,
         ViewportResize,
@@ -55,6 +56,7 @@ namespace lfs::vis {
         PythonRedraw,
         PythonFrameCallback,
         Mcp,
+        StochasticAccumulation,
         Count
     };
 
@@ -88,6 +90,7 @@ namespace lfs::vis {
         case FrameReason::PythonRedraw: return "PythonRedraw";
         case FrameReason::PythonFrameCallback: return "PythonFrameCallback";
         case FrameReason::Mcp: return "Mcp";
+        case FrameReason::StochasticAccumulation: return "StochasticAccumulation";
         case FrameReason::Count: break;
         }
         return "?";
@@ -161,6 +164,18 @@ namespace lfs::vis {
 
         [[nodiscard]] bool empty() const { return !present && render_views == 0; }
     };
+
+    // Adds a view with pending invalidations to the plan. Only a view no request planned
+    // renders for an unrequested scene change; a planned view keeps its requests' reasons.
+    inline void planDirtyView(FramePlan& plan, const ViewMask view, const DirtyMask dirty) {
+        if (!dirty || !view)
+            return;
+        if (!(plan.render_views & view))
+            plan.reasons.set(static_cast<std::size_t>(FrameReason::SceneChange));
+        plan.present = true;
+        plan.render_views |= view;
+        plan.view_flags[std::countr_zero(view)] |= dirty;
+    }
 
     struct LiveHolderInfo {
         FrameReason reason;
@@ -288,6 +303,12 @@ namespace lfs::vis {
             else
                 last_plan_started_ = now;
             return plan;
+        }
+
+        [[nodiscard]] bool hasPendingRequest(const FrameReason reason) const {
+            std::lock_guard lock(mutex_);
+            return std::any_of(one_shots_.begin(), one_shots_.end(),
+                               [reason](const FrameRequest& request) { return request.reason == reason; });
         }
 
         // Earliest time anything needs the loop awake; empty means block forever.

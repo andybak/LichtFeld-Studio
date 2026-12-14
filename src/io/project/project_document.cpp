@@ -4,8 +4,10 @@
  */
 
 #include "io/project_document.hpp"
+#include "core/native_fs.hpp"
 #include "io/sfm_observation_chapter.hpp"
 
+#include "collision_serialization.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/resource_messages.hpp"
@@ -23,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstring>
@@ -32,6 +35,7 @@
 #include <istream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <ranges>
@@ -46,6 +50,15 @@
 namespace lfs::io::project {
 
     namespace {
+
+        void set_camera_mask_capabilities(const SceneGraphChapter& scene, CommitOptions& commit) {
+            if (auto nodes = scene.nodes(); nodes && std::ranges::any_of(*nodes, [](const auto& node) {
+                                                return node.camera && node.camera->mask_asset_uuid;
+                                            })) {
+                commit.extra_reader_capabilities.set(CAMERA_MASK_ASSETS_V1);
+                commit.extra_writer_capabilities.set(CAMERA_MASK_ASSETS_V1);
+            }
+        }
 
         lfs::Error embedded_asset_error(std::string message) {
             return detail::project_error(lfs::ErrorCode::DataLoss, std::move(message), "Embedded scene asset failed");
@@ -116,11 +129,14 @@ namespace lfs::io::project {
         lfs::Error document_error(const lfs::ErrorCode code,
                                   std::string message,
                                   std::string detail,
-                                  const std::string_view field = {}) {
+                                  const std::string_view field = {},
+                                  const std::string_view message_key = {}) {
             lfs::SmallFields fields;
             if (!field.empty()) {
                 fields.add("field", field);
             }
+            if (!message_key.empty())
+                fields.add("message_key", message_key);
             return lfs::make_error(lfs::ErrorInit{
                 .code = code,
                 .domain = lfs::ErrorDomain::IO,
@@ -139,13 +155,14 @@ namespace lfs::io::project {
         lfs::Result<T> fail(const lfs::ErrorCode code,
                             std::string message,
                             std::string detail,
-                            const std::string_view field = {}) {
+                            const std::string_view field = {},
+                            const std::string_view message_key = {}) {
             if constexpr (std::same_as<T, void>) {
                 return lfs::Result<void>::failure(document_error(
-                    code, std::move(message), std::move(detail), field));
+                    code, std::move(message), std::move(detail), field, message_key));
             } else {
                 return document_error(
-                    code, std::move(message), std::move(detail), field);
+                    code, std::move(message), std::move(detail), field, message_key);
             }
         }
 
@@ -182,9 +199,9 @@ namespace lfs::io::project {
             return fourcc == FOURCC_PROJ || fourcc == FOURCC_PRMS ||
                    fourcc == FOURCC_SCNG || fourcc == FOURCC_SELM ||
                    fourcc == FOURCC_REFS || fourcc == FOURCC_SPLT ||
-                   fourcc == FOURCC_PCLD || fourcc == FOURCC_MESH ||
+                   fourcc == FOURCC_PCLD || fourcc == FOURCC_MESH || fourcc == FOURCC_COLV ||
                    fourcc == FOURCC_GUIL || fourcc == FOURCC_VIEW ||
-                   fourcc == FOURCC_EDTR || fourcc == FOURCC_SEQR || fourcc == FOURCC_NODE ||
+                   fourcc == FOURCC_SHDR || fourcc == FOURCC_EDTR || fourcc == FOURCC_SEQR || fourcc == FOURCC_NODE ||
                    fourcc == FOURCC_METR;
         }
 
@@ -198,7 +215,7 @@ namespace lfs::io::project {
                    fourcc == FOURCC_SCNG || fourcc == FOURCC_SELM ||
                    fourcc == FOURCC_REFS || fourcc == FOURCC_GUIL ||
                    fourcc == FOURCC_VIEW || fourcc == FOURCC_EDTR ||
-                   fourcc == FOURCC_SEQR || fourcc == FOURCC_NODE || fourcc == FOURCC_METR;
+                   fourcc == FOURCC_SHDR || fourcc == FOURCC_SEQR || fourcc == FOURCC_NODE || fourcc == FOURCC_METR;
         }
 
         bool has_unknown_json_root(const Fourcc fourcc,
@@ -212,7 +229,7 @@ namespace lfs::io::project {
             if (fourcc == FOURCC_PROJ) {
                 known = {"schema_version", "manifest", "project_uuid",
                          "created_at_unix_ns", "modified_at_unix_ns",
-                         "dataset_reference_uuid", "project_lineage",
+                         "dataset_reference_uuid", "training_initialization", "project_lineage",
                          "georeference", "license", "embed_decisions", "provenance",
                          "embedded_payloads"};
             } else if (fourcc == FOURCC_REFS) {
@@ -228,6 +245,8 @@ namespace lfs::io::project {
                 known = {"version", "render_settings", "panel_cameras",
                          "navigation", "split", "camera_bookmarks", "tools",
                          "sequencer_view", "active_camera_uuid"};
+            } else if (fourcc == FOURCC_SHDR) {
+                known = {"version", "api_version", "assets", "bindings", "contains_embedded_source"};
             } else if (fourcc == FOURCC_EDTR) {
                 known = {"version", "open_files", "active_file", "vim_mode",
                          "contains_embedded_secrets"};
@@ -549,12 +568,32 @@ namespace lfs::io::project {
         return {};
     }
 
+    struct MaterializedMaskFiles {
+        std::atomic<bool> camera_mask{false};
+        std::mutex mutex;
+        std::filesystem::path directory;
+        std::vector<std::filesystem::path> files;
+
+        ~MaterializedMaskFiles() {
+            std::error_code ignored;
+            for (const auto& file : files)
+                core::native_fs::remove(file, ignored);
+            if (!directory.empty())
+                core::native_fs::remove(directory, ignored); // Only our now-empty directory.
+        }
+    };
+
     struct LazyChunkValue::Impl {
+        std::shared_ptr<MaterializedMaskFiles> mask_files = std::make_shared<MaterializedMaskFiles>();
         std::shared_ptr<ProjectReader> reader;
         std::optional<ChunkInfo> source;
         std::optional<CleanProof> proof;
         std::shared_ptr<const void> owned;
         std::span<const std::byte> owned_bytes;
+        // A checkpoint compressed from a consumed payload, and its first
+        // bytes for header peeks.
+        std::shared_ptr<const PreparedChunk> prepared;
+        std::vector<std::byte> prefix;
         // Cache of container-decompressed logical bytes for Zstd /
         // ByteShuffleZstd sources. visit_stream prefers a bounded decode
         // stream and does not populate this. read_at still materializes
@@ -566,10 +605,17 @@ namespace lfs::io::project {
             if (owned) {
                 return owned_bytes.size();
             }
+            if (prepared) {
+                return prepared->logical_bytes();
+            }
             if (inflated) {
                 return inflated->size();
             }
             return source ? source->uncompressed_bytes : 0;
+        }
+
+        [[nodiscard]] bool has_bytes() const noexcept {
+            return owned || prepared || (reader && source);
         }
 
         [[nodiscard]] lfs::Result<std::span<const std::byte>>
@@ -579,6 +625,16 @@ namespace lfs::io::project {
                                                   owned_bytes.size());
             }
             if (inflated) {
+                return std::span<const std::byte>(inflated->data(),
+                                                  inflated->size());
+            }
+            if (prepared) {
+                auto decoded = prepared->decode();
+                if (!decoded) {
+                    return std::move(decoded).error();
+                }
+                inflated = std::make_shared<const std::vector<std::byte>>(
+                    std::move(*decoded));
                 return std::span<const std::byte>(inflated->data(),
                                                   inflated->size());
             }
@@ -658,8 +714,41 @@ namespace lfs::io::project {
             snapshot_uuid);
     }
 
+    lfs::Result<LazyChunkValue>
+    LazyChunkValue::from_owned_checkpoint(
+        SegmentedPayload bytes,
+        const lfs::core::Uuid& snapshot_uuid) {
+        if (bytes.size() == 0) {
+            return fail<LazyChunkValue>(
+                lfs::ErrorCode::InvalidArgument,
+                "The staged checkpoint is empty.",
+                "LazyChunkValue requires a non-empty CKPT payload",
+                "lazy_chunk.bytes");
+        }
+        if (snapshot_uuid.is_nil()) {
+            return fail<LazyChunkValue>(
+                lfs::ErrorCode::InvalidArgument,
+                "The snapshot UUID cannot be null.",
+                "Every owned training snapshot piece must carry one UUID",
+                "lazy_chunk.snapshot_uuid");
+        }
+        constexpr std::size_t PREFIX_BYTES = 4096;
+        static_assert(sizeof(lfs::core::CheckpointHeader) <= PREFIX_BYTES);
+        auto impl = std::make_unique<Impl>();
+        impl->prefix.resize(std::min(bytes.size(), PREFIX_BYTES));
+        bytes.read(0, impl->prefix);
+        const auto options = lazy_binary_options(FOURCC_CKPT, bytes.size());
+        auto prepared = ProjectWriter::prepare_chunk(std::move(bytes), options);
+        if (!prepared) {
+            return std::move(prepared).error();
+        }
+        impl->prepared = std::make_shared<const PreparedChunk>(std::move(*prepared));
+        impl->snapshot_uuid = snapshot_uuid;
+        return LazyChunkValue(std::move(impl));
+    }
+
     lfs::Result<LazyChunkValue> LazyChunkValue::share() const {
-        if (!impl_ || (!impl_->owned && !(impl_->reader && impl_->source))) {
+        if (!impl_ || !impl_->has_bytes()) {
             return fail<LazyChunkValue>(
                 lfs::ErrorCode::FailedPrecondition,
                 "The lazy chapter has no byte source.",
@@ -672,7 +761,10 @@ namespace lfs::io::project {
         clone->proof = impl_->proof;
         clone->owned = impl_->owned;
         clone->owned_bytes = impl_->owned_bytes;
+        clone->prepared = impl_->prepared;
+        clone->prefix = impl_->prefix;
         clone->snapshot_uuid = impl_->snapshot_uuid;
+        clone->mask_files = impl_->mask_files;
         return LazyChunkValue(std::move(clone));
     }
 
@@ -687,7 +779,7 @@ namespace lfs::io::project {
 
     bool LazyChunkValue::is_clean_reference() const noexcept {
         return impl_->reader && impl_->source && impl_->proof &&
-               !impl_->owned;
+               !impl_->owned && !impl_->prepared;
     }
 
     void LazyChunkValue::drop_clean_proof_for_testing() noexcept {
@@ -717,6 +809,20 @@ namespace lfs::io::project {
                 destination.data(),
                 impl_->owned_bytes.data() + offset,
                 destination.size());
+            return {};
+        }
+        if (impl_->prepared) {
+            if (offset + destination.size() <= impl_->prefix.size()) {
+                std::memcpy(destination.data(), impl_->prefix.data() + offset,
+                            destination.size());
+                return {};
+            }
+            auto logical = impl_->logical_owned_or_inflated();
+            if (!logical) {
+                return lfs::Result<void>::failure(std::move(logical).error());
+            }
+            std::memcpy(destination.data(), logical->data() + offset,
+                        destination.size());
             return {};
         }
         if (!impl_->reader || !impl_->source) {
@@ -756,6 +862,15 @@ namespace lfs::io::project {
                 impl_->owned_bytes.data(), impl_->owned_bytes.size()));
             std::istream stream(&buffer);
             return visitor(stream, impl_->owned_bytes.size());
+        }
+        if (impl_->prepared) {
+            auto logical = impl_->logical_owned_or_inflated();
+            if (!logical) {
+                return lfs::Result<void>::failure(std::move(logical).error());
+            }
+            SpanStreambuf buffer(*logical);
+            std::istream stream(&buffer);
+            return visitor(stream, logical->size());
         }
         if (!impl_->reader || !impl_->source) {
             return fail<void>(
@@ -801,7 +916,7 @@ namespace lfs::io::project {
              impl_->source->compression ==
                  Compression::ByteShuffleZstdFramed)) {
             const std::uint64_t materialize_max =
-                detail::max_materialized_bytes_for(*impl_->source);
+                detail::preferred_materialized_bytes_for(*impl_->source);
             if (impl_->source->stored_bytes <= materialize_max &&
                 impl_->source->uncompressed_bytes <= materialize_max) {
                 if (!visitor) {
@@ -844,6 +959,18 @@ namespace lfs::io::project {
         if (impl_->owned) {
             std::memcpy(
                 destination.data(), impl_->owned_bytes.data(), destination.size());
+            return {};
+        }
+        if (impl_->prepared) {
+            if (destination.size() <= impl_->prefix.size()) {
+                std::memcpy(destination.data(), impl_->prefix.data(), destination.size());
+                return {};
+            }
+            auto logical = impl_->logical_owned_or_inflated();
+            if (!logical) {
+                return lfs::Result<void>::failure(std::move(logical).error());
+            }
+            std::memcpy(destination.data(), logical->data(), destination.size());
             return {};
         }
         if (impl_->inflated) {
@@ -908,6 +1035,7 @@ namespace lfs::io::project {
         ParametersChapter parameters;
         GuiLayoutChapter gui_layout;
         ViewSessionChapter view;
+        ShaderLibraryChapter shaders;
         EditorSessionChapter editor;
         SequencerSessionChapter sequencer;
         NodesSessionChapter nodes;
@@ -916,6 +1044,7 @@ namespace lfs::io::project {
         std::unordered_map<lfs::core::Uuid, SplatChapterPayload> splats;
         std::unordered_map<lfs::core::Uuid, PointCloudPayload> point_clouds;
         std::unordered_map<lfs::core::Uuid, MeshPayload> meshes;
+        std::unordered_map<lfs::core::Uuid, std::shared_ptr<const lfs::core::CollisionVolume>> collisions;
         std::unordered_map<lfs::core::Uuid, LazyChunkValue> checkpoints;
         std::unordered_map<lfs::core::Uuid, LazyChunkValue> ppisp_payloads;
         std::unordered_map<lfs::core::Uuid, LazyChunkValue> dataset_sources;
@@ -929,6 +1058,10 @@ namespace lfs::io::project {
         std::set<ChunkKey, ChunkKeyLess> deferred_geometry_keys;
         std::map<ChunkKey, Hash128, ChunkKeyLess> content_hashes;
         std::set<ChunkKey, ChunkKeyLess> dirty;
+        std::set<ChunkKey, ChunkKeyLess>
+            recovery_autosave_live_keys;
+        std::set<ChunkKey, ChunkKeyLess>
+            recovery_autosave_tombstones;
         // Chapters normalized while loading must be materialized on the next
         // save instead of reusing their original clean byte spans. This is
         // intentionally separate from user-visible dirty state: accepting a
@@ -942,6 +1075,62 @@ namespace lfs::io::project {
 
         [[nodiscard]] ChunkKey key(const Fourcc fourcc) const {
             return singleton_key(fourcc, project_uuid);
+        }
+
+        // A captured checkpoint carries the preference at its training safe
+        // point. Other saves use the active PRMS preference.
+        [[nodiscard]] lfs::Result<bool> keep_all_checkpoints(const ProjectDocumentSaveOptions& options) const {
+            if (options.keep_all_checkpoints)
+                return *options.keep_all_checkpoints;
+            const auto strategy = parameters.dom().get<std::string>("active_strategy");
+            if (!strategy)
+                return false;
+            return parameters.checkpoint_retention(*strategy);
+        }
+
+        // Only a newly captured checkpoint replaces the durable training binding.
+        // A rebind, a metadata save, or a different model preserves all history.
+        // The source's scene is found under the document's own project UUID.
+        [[nodiscard]] lfs::Result<std::optional<ChunkKey>>
+        superseded_checkpoint(const std::optional<lfs::core::Uuid>& bound) const {
+            if (!source_reader || !bound || source_reader->find(FOURCC_CKPT, *bound))
+                return std::optional<ChunkKey>{};
+            const auto* old_scene = source_reader->find(key(FOURCC_SCNG));
+            if (!old_scene)
+                return std::optional<ChunkKey>{};
+            auto bytes = source_reader->read_chunk(*old_scene);
+            if (!bytes)
+                return std::move(bytes).error();
+            auto scene = SceneGraphChapter::from_bytes(*bytes);
+            if (!scene)
+                return std::move(scene).error();
+            auto old_model = scene->training_model_uuid();
+            auto new_model = scene_graph.training_model_uuid();
+            auto old_nodes = scene->nodes();
+            auto new_nodes = scene_graph.nodes();
+            if (!old_model)
+                return std::move(old_model).error();
+            if (!new_model)
+                return std::move(new_model).error();
+            if (!old_nodes)
+                return std::move(old_nodes).error();
+            if (!new_nodes)
+                return std::move(new_nodes).error();
+            std::optional<ChunkKey> superseded;
+            if (*old_model && *old_model == *new_model) {
+                for (const auto& node : *old_nodes) {
+                    if (node.uuid != **old_model || !node.payload || node.payload->fourcc != "CKPT")
+                        continue;
+                    const ChunkKey old_key{FOURCC_CKPT, node.payload->instance_uuid};
+                    const bool still_bound = std::ranges::any_of(*new_nodes, [&](const auto& current) {
+                        return current.payload && current.payload->fourcc == "CKPT" &&
+                               current.payload->instance_uuid == old_key.instance_uuid;
+                    });
+                    if (!still_bound && source_reader->find(old_key))
+                        superseded = old_key;
+                }
+            }
+            return superseded;
         }
 
         void mark(const Fourcc fourcc) {
@@ -958,6 +1147,37 @@ namespace lfs::io::project {
                 return {};
             }
             return std::move(*source);
+        }
+
+        [[nodiscard]] lfs::Result<std::shared_ptr<const lfs::core::CollisionVolume>>
+        decode_collision(const lfs::core::Uuid& uuid, std::span<const std::byte> bytes) try {
+            auto volume = decodeCollision(bytes);
+            collisions.emplace(uuid, volume);
+            deferred_geometry_keys.erase({FOURCC_COLV, uuid});
+            return volume;
+        } catch (const std::exception& error) {
+            // LFS-CENSUS-OK(empty-catch): decoding stays inside the project Result boundary.
+            return fail<std::shared_ptr<const lfs::core::CollisionVolume>>(
+                dynamic_cast<const std::bad_alloc*>(&error) ? lfs::ErrorCode::ResourceExhausted : lfs::ErrorCode::DataLoss,
+                "A collision payload could not be decoded.", error.what(), "COLV",
+                dynamic_cast<const std::bad_alloc*>(&error) ? "selection.operation_failed_generic" : "collision.data_invalid");
+        }
+
+        [[nodiscard]] lfs::Result<std::shared_ptr<const lfs::core::CollisionVolume>>
+        resolve_collision(const lfs::core::Uuid& uuid) {
+            if (const auto found = collisions.find(uuid); found != collisions.end())
+                return found->second;
+            const ChunkKey key{FOURCC_COLV, uuid};
+            const auto row = source_rows.find(key);
+            if (!source_reader || !deferred_geometry_keys.contains(key) || row == source_rows.end())
+                return fail<std::shared_ptr<const lfs::core::CollisionVolume>>(
+                    lfs::ErrorCode::DataLoss, "A saved collision payload is missing.",
+                    std::format("COLV instance {} is unavailable", uuid.to_string()), "COLV.instance_uuid", "collision.data_invalid");
+            auto bytes = source_reader->read_chunk(row->second.info);
+            if (!bytes)
+                return std::move(bytes).error().with_context("read collision payload", LFS_SOURCE_SITE_CURRENT(),
+                                                             lfs::SmallFields{}.add("message_key", std::string_view("collision.data_invalid")));
+            return decode_collision(uuid, *bytes);
         }
 
         void mark(const Fourcc fourcc, const lfs::core::Uuid& instance_uuid) {
@@ -1086,6 +1306,16 @@ namespace lfs::io::project {
             }
             const auto scng_at =
                 std::chrono::steady_clock::now();
+            for (const auto& node : *nodes) {
+                if (node.camera && node.camera->mask_asset_uuid &&
+                    !dataset_sources.contains(*node.camera->mask_asset_uuid)) {
+                    return fail<void>(lfs::ErrorCode::DataLoss,
+                                      "A saved camera mask is missing.",
+                                      "SCNG camera mask has no DSRC payload", "SCNG.camera.mask_asset_uuid");
+                }
+                if (node.camera && node.camera->mask_asset_uuid)
+                    dataset_sources.at(*node.camera->mask_asset_uuid).impl_->mask_files->camera_mask.store(true, std::memory_order_relaxed);
+            }
             auto pending = parameters.snapshot();
             if (!pending) {
                 return lfs::Result<void>::failure(std::move(pending).error());
@@ -1098,6 +1328,8 @@ namespace lfs::io::project {
             if (auto valid = view.validate(); !valid) {
                 return valid;
             }
+            if (auto valid = shaders.validate(); !valid)
+                return valid;
             if (auto valid = editor.validate(); !valid) {
                 return valid;
             }
@@ -1371,6 +1603,16 @@ namespace lfs::io::project {
             std::set<ChunkKey, ChunkKeyLess> bound_embedded;
             std::optional<lfs::core::Uuid> bound_checkpoint;
             for (const auto& node : *nodes) {
+                if (node.collision.has_value() != (node.type == "collision") ||
+                    (node.collision && (node.payload || (!collisions.contains(*node.collision) &&
+                                                         !deferred_geometry_keys.contains({FOURCC_COLV, *node.collision}))))) {
+                    return fail<void>(
+                        lfs::ErrorCode::DataLoss, "A collision payload is missing or incorrectly bound.",
+                        std::format("SCNG node {} requires an existing COLV instance", node.uuid.to_string()),
+                        "SCNG.nodes.collision");
+                }
+                if (node.collision)
+                    bound_embedded.insert({FOURCC_COLV, *node.collision});
                 const bool geometry =
                     node.type == "splat" || node.type == "pointcloud" ||
                     node.type == "mesh";
@@ -1534,6 +1776,8 @@ namespace lfs::io::project {
                 !result) {
                 return result;
             }
+            if (auto result = ensure_all_bound(collisions, FOURCC_COLV, "COLV"); !result)
+                return result;
             for (const auto& key : deferred_geometry_keys) {
                 if (!bound_embedded.contains(key)) {
                     return fail<void>(
@@ -1696,13 +1940,15 @@ namespace lfs::io::project {
 
         [[nodiscard]] lfs::Result<void>
         refresh_source_rows(const std::filesystem::path& path,
-                            const ReaderOptions& options = {}) {
-            auto reader = ProjectReader::open(path, options);
-            if (!reader) {
-                return lfs::Result<void>::failure(std::move(reader).error());
+                            const ReaderOptions& options = {},
+                            std::shared_ptr<ProjectReader> shared_reader = {}) {
+            if (!shared_reader) {
+                auto reader = ProjectReader::open(path, options);
+                if (!reader) {
+                    return lfs::Result<void>::failure(std::move(reader).error());
+                }
+                shared_reader = std::make_shared<ProjectReader>(std::move(*reader));
             }
-            auto shared_reader = std::make_shared<ProjectReader>(
-                std::move(*reader));
             std::map<ChunkKey, SourceRow, ChunkKeyLess> refreshed;
             std::unordered_map<lfs::core::Uuid, LazyChunkValue>
                 refreshed_checkpoints;
@@ -1783,6 +2029,10 @@ namespace lfs::io::project {
             }
             checkpoints = std::move(refreshed_checkpoints);
             ppisp_payloads = std::move(refreshed_ppisp);
+            for (auto& [uuid, payload] : refreshed_dataset_sources) {
+                if (const auto old = dataset_sources.find(uuid); old != dataset_sources.end())
+                    payload.impl_->mask_files = old->second.impl_->mask_files;
+            }
             dataset_sources = std::move(refreshed_dataset_sources);
             sfm_observations = std::move(refreshed_sfm_observations);
             dirty.clear();
@@ -1929,6 +2179,10 @@ namespace lfs::io::project {
             lazy_source_keys = std::move(disk_lazy_keys);
             checkpoints = std::move(staged_checkpoints);
             ppisp_payloads = std::move(staged_ppisp);
+            for (auto& [uuid, payload] : staged_dataset_sources) {
+                if (const auto old = dataset_sources.find(uuid); old != dataset_sources.end())
+                    payload.impl_->mask_files = old->second.impl_->mask_files;
+            }
             dataset_sources = std::move(staged_dataset_sources);
             sfm_observations = std::move(staged_sfm_observations);
             source_path = path;
@@ -2023,20 +2277,17 @@ namespace lfs::io::project {
                           const ProjectDocumentOpenOptions& options) {
         const auto open_started =
             std::chrono::steady_clock::now();
-        auto normalized = normalized_absolute_path(path);
+        auto normalized = options.retained_source ? lfs::Result<std::filesystem::path>(options.retained_source->path()) : normalized_absolute_path(path);
         if (!normalized) {
             return std::move(normalized).error();
         }
         const auto normalized_at =
             std::chrono::steady_clock::now();
-        auto reader = ProjectReader::open(*normalized, options.reader);
-        if (!reader) {
+        auto reader = options.retained_source ? lfs::Result<ProjectReader>(options.retained_source->share()) : ProjectReader::open(*normalized, options.reader);
+        if (!reader)
             return std::move(reader).error();
-        }
-        const auto reader_opened_at =
-            std::chrono::steady_clock::now();
-        auto shared_reader = std::make_shared<ProjectReader>(
-            std::move(*reader));
+        const auto reader_opened_at = std::chrono::steady_clock::now();
+        auto shared_reader = std::make_shared<ProjectReader>(std::move(*reader));
         auto impl = std::make_unique<Impl>();
         impl->project_uuid = shared_reader->superblock().project_uuid;
         impl->source_path = *normalized;
@@ -2050,6 +2301,7 @@ namespace lfs::io::project {
         bool have_parameters = false;
         bool have_gui_layout = false;
         bool have_view = false;
+        bool have_shaders = false;
         bool have_editor = false;
         bool have_sequencer = false;
         bool have_nodes = false;
@@ -2088,6 +2340,8 @@ namespace lfs::io::project {
             const bool opaque =
                 unsupported_known_encoding ||
                 (!managed && !lazy_binary && !thumbnail);
+            if (opaque && row.key.fourcc == FOURCC_SHDR)
+                impl->missing_opaque_preservation_capability = true;
             if (opaque || thumbnail) {
                 impl->source_rows.emplace(
                     row.key,
@@ -2153,20 +2407,22 @@ namespace lfs::io::project {
             const bool geometry_payload =
                 row.key.fourcc == FOURCC_SPLT ||
                 row.key.fourcc == FOURCC_PCLD ||
-                row.key.fourcc == FOURCC_MESH;
+                row.key.fourcc == FOURCC_MESH ||
+                row.key.fourcc == FOURCC_COLV;
             const auto materialized_max =
-                detail::max_materialized_bytes_for(row);
+                detail::preferred_materialized_bytes_for(row);
             const bool oversized_splat =
                 row.key.fourcc == FOURCC_SPLT &&
                 (row.stored_bytes > materialized_max ||
                  row.uncompressed_bytes > materialized_max);
-            if ((options.defer_geometry_payloads && geometry_payload) ||
-                oversized_splat) {
+            if ((options.defer_geometry_payloads && geometry_payload) || oversized_splat) {
                 impl->deferred_geometry_keys.insert(row.key);
                 continue;
             }
             const auto chapter_read_started =
                 std::chrono::steady_clock::now();
+            if (row.key.fourcc == FOURCC_SHDR && row.uncompressed_bytes > kMaxShaderChapterBytes)
+                return fail<ProjectDocument>(lfs::ErrorCode::ResourceExhausted, "Shader chapter exceeds the size limit.", "SHDR exceeds 32 MiB", "SHDR");
             auto bytes = shared_reader->read_chunk(row);
             chapter_read_ms +=
                 std::chrono::duration<double, std::milli>(
@@ -2248,6 +2504,15 @@ namespace lfs::io::project {
                     return std::move(chapter).error();
                 }
                 impl->selection = std::move(*chapter);
+                // In memory only. The stored chapter stays unchanged until a later selection edit.
+                if (impl->selection.groups().empty()) {
+                    auto group = lfs::core::defaultSelectionGroup();
+                    const auto id = group.id;
+                    (void)impl->selection.set_groups(
+                        {std::move(group)},
+                        id,
+                        static_cast<std::uint8_t>(id + 1));
+                }
                 have_selection = true;
             } else if (row.key.fourcc == FOURCC_PRMS) {
                 if (have_parameters) {
@@ -2316,6 +2581,16 @@ namespace lfs::io::project {
                     impl->missing_retained_json_capability = true;
                 }
                 have_view = true;
+            } else if (row.key.fourcc == FOURCC_SHDR) {
+                if (have_shaders)
+                    return fail<ProjectDocument>(lfs::ErrorCode::DataLoss, "Duplicate shader chapter.", "Only one SHDR is allowed", "SHDR");
+                auto chapter = ShaderLibraryChapter::from_bytes(*bytes);
+                if (!chapter)
+                    return std::move(chapter).error();
+                if (!chapter->warnings.empty())
+                    impl->normalized_source_keys.insert(row.key);
+                impl->shaders = std::move(*chapter);
+                have_shaders = true;
             } else if (row.key.fourcc == FOURCC_EDTR) {
                 if (have_editor) {
                     return fail<ProjectDocument>(
@@ -2413,6 +2688,10 @@ namespace lfs::io::project {
                 impl->meshes.emplace(row.key.instance_uuid,
                                      std::move(*payload));
                 impl->content_hashes.emplace(row.key, xxh3_128(*bytes));
+            } else if (row.key.fourcc == FOURCC_COLV) {
+                auto volume = impl->decode_collision(row.key.instance_uuid, *bytes);
+                if (!volume)
+                    return std::move(volume).error();
             }
         }
         const auto chapter_scan_finished =
@@ -2489,7 +2768,8 @@ namespace lfs::io::project {
                 chapter_scan_finished,
                 open_finished),
             milliseconds(open_started, open_finished));
-        sweep_stale_licht_artifacts(*normalized, false);
+        if (!options.retained_source)
+            sweep_stale_licht_artifacts(*normalized, false);
         return ProjectDocument(std::move(impl));
     }
 
@@ -2567,6 +2847,8 @@ namespace lfs::io::project {
                 (void)ignored;
                 names.insert("MESH");
             }
+            if (!impl_->collisions.empty())
+                names.insert("COLV");
             for (const auto& [uuid, ignored] : impl_->checkpoints) {
                 (void)uuid;
                 (void)ignored;
@@ -2607,6 +2889,7 @@ namespace lfs::io::project {
         append_loaded(impl_->splats, FOURCC_SPLT);
         append_loaded(impl_->point_clouds, FOURCC_PCLD);
         append_loaded(impl_->meshes, FOURCC_MESH);
+        append_loaded(impl_->collisions, FOURCC_COLV);
         for (const auto& key : impl_->deferred_geometry_keys) {
             result.push_back({
                 .fourcc = key.fourcc,
@@ -2707,6 +2990,12 @@ namespace lfs::io::project {
         return impl_->view;
     }
 
+    const ShaderLibraryChapter& ProjectDocument::shaders() const noexcept { return impl_->shaders; }
+    ShaderLibraryChapter& ProjectDocument::edit_shaders() noexcept {
+        impl_->mark(FOURCC_SHDR);
+        return impl_->shaders;
+    }
+
     const EditorSessionChapter& ProjectDocument::editor() const noexcept {
         return impl_->editor;
     }
@@ -2800,50 +3089,8 @@ namespace lfs::io::project {
                 "must share one non-null identity; payload must be non-empty",
                 "CKPT.instance_uuid");
         }
-        const auto bound = bound_checkpoint_uuid();
-        if (!bound) {
-            return lfs::Result<void>::failure(
-                std::move(bound).error());
-        }
-        const auto bound_uuid =
-            *bound ? **bound : lfs::core::Uuid{};
-        impl_->checkpoints.insert_or_assign(
-            instance_uuid, std::move(payload));
+        impl_->checkpoints.insert_or_assign(instance_uuid, std::move(payload));
         impl_->mark(FOURCC_CKPT, instance_uuid);
-
-        std::vector<std::pair<lfs::core::Uuid, int>> historical;
-        historical.reserve(impl_->checkpoints.size());
-        for (const auto& [uuid, checkpoint] : impl_->checkpoints) {
-            if (!bound_uuid.is_nil() && uuid == bound_uuid) {
-                continue;
-            }
-            int iteration = std::numeric_limits<int>::max();
-            std::array<std::byte, sizeof(lfs::core::CheckpointHeader)> prefix{};
-            if (auto peeked = checkpoint.peek_prefix(prefix); peeked) {
-                SpanStreambuf buffer(std::span<const std::byte>(
-                    prefix.data(), prefix.size()));
-                std::istream stream(&buffer);
-                if (auto header = lfs::core::load_checkpoint_header(
-                        stream, checkpoint.size());
-                    header && header->iteration >= 0) {
-                    iteration = header->iteration;
-                }
-            }
-            historical.emplace_back(uuid, iteration);
-        }
-        std::ranges::sort(historical, [](const auto& lhs, const auto& rhs) {
-            if (lhs.second != rhs.second) {
-                return lhs.second < rhs.second;
-            }
-            return lhs.first.to_string() < rhs.first.to_string();
-        });
-        while (historical.size() > CHECKPOINT_HISTORY_LIMIT) {
-            const auto evicted = historical.front().first;
-            historical.erase(historical.begin());
-            if (impl_->checkpoints.erase(evicted) != 0) {
-                impl_->mark(FOURCC_CKPT, evicted);
-            }
-        }
         return {};
     }
 
@@ -2872,6 +3119,38 @@ namespace lfs::io::project {
         return found == impl_->dataset_sources.end() ? nullptr : &found->second;
     }
 
+    lfs::Result<void> ProjectDocument::set_dataset_source(
+        const lfs::core::Uuid& instance_uuid, LazyChunkValue payload) {
+        if (instance_uuid.is_nil() || payload.size() == 0) {
+            return fail<void>(lfs::ErrorCode::InvalidArgument,
+                              "The dataset-source payload is invalid.",
+                              "DSRC requires a non-null instance UUID and nonempty bytes",
+                              "DSRC.instance_uuid");
+        }
+        // A retained Undo payload may come from an older head (or another
+        // document). Its source bytes remain valid, but its CleanProof cannot
+        // authorize reuse in this generation. The writer copies the retained
+        // stored bytes without decoding them when the proof is absent.
+        if (payload.is_clean_reference() &&
+            (!impl_->source_reader ||
+             payload.impl_->reader->superblock().file_uuid != impl_->source_reader->superblock().file_uuid ||
+             payload.impl_->reader->commit().commit_uuid != impl_->source_reader->commit().commit_uuid))
+            payload.impl_->proof.reset();
+        impl_->dataset_sources.insert_or_assign(instance_uuid, std::move(payload));
+        impl_->mark(FOURCC_DSRC, instance_uuid);
+        impl_->content_hashes.erase(ChunkKey{FOURCC_DSRC, instance_uuid});
+        return {};
+    }
+
+    bool ProjectDocument::remove_dataset_source(const lfs::core::Uuid& instance_uuid) {
+        if (impl_->dataset_sources.erase(instance_uuid) == 0)
+            return false;
+        const ChunkKey key{FOURCC_DSRC, instance_uuid};
+        impl_->mark(key.fourcc, key.instance_uuid);
+        impl_->content_hashes.erase(key);
+        return true;
+    }
+
     lfs::Result<std::filesystem::path> ProjectDocument::embedded_asset_directory() const {
         auto paths = core::UserPaths::resolve();
         if (!paths)
@@ -2883,7 +3162,7 @@ namespace lfs::io::project {
     lfs::Result<std::filesystem::path> ProjectDocument::materialize_embedded_asset(
         const core::Uuid& uuid, const std::string_view extension) const {
         if (extension != "ply" && extension != "sog" && extension != "ssog" &&
-            extension != "spz" && extension != "lfsenv")
+            extension != "spz" && extension != "lfsenv" && extension != "png")
             return embedded_asset_error("Unsupported embedded scene asset.");
         const auto* payload = find_dataset_source(uuid);
         if (!payload)
@@ -2891,25 +3170,33 @@ namespace lfs::io::project {
         auto directory = embedded_asset_directory();
         if (!directory)
             return std::move(directory).error();
+        std::unique_lock<std::mutex> mask_lock;
+        const auto mask_files = payload->impl_->mask_files;
+        if (extension == "png") {
+            mask_lock = std::unique_lock(mask_files->mutex);
+            if (mask_files->directory.empty())
+                mask_files->directory = directory->parent_path() / core::generate_uuid_v4().to_string();
+            *directory = mask_files->directory;
+        }
         std::filesystem::path temporary;
         try {
             for (const auto& folder : {directory->parent_path().parent_path(), directory->parent_path(), *directory}) {
-                if (std::filesystem::is_symlink(folder))
+                if (lfs::core::native_fs::is_symlink(folder))
                     return embedded_asset_error("The embedded asset cache was redirected.");
-                std::filesystem::create_directory(folder);
+                lfs::core::native_fs::create_directory(folder);
             }
-            std::filesystem::permissions(*directory, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
-            const auto available = std::filesystem::space(*directory).available;
+            lfs::core::native_fs::permissions(*directory, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace);
+            const auto available = lfs::core::native_fs::space(*directory).available;
             if (payload->size() > available || available - payload->size() < 64ull * 1024 * 1024)
                 return embedded_asset_error("There is not enough disk space to open the embedded scene asset.");
-            if (const auto* reader = source_reader()) {
-                if (const auto* chunk = reader->find(FOURCC_DSRC, uuid)) {
-                    if (auto verified = reader->verify_chunk(*chunk); !verified)
-                        return std::move(verified).error();
-                }
+            // Undo may retain bytes from an earlier generation whose current
+            // row is now a tombstone. Verify the payload's own immutable source.
+            if (payload->impl_->reader && payload->impl_->source) {
+                if (auto verified = payload->impl_->reader->verify_chunk(*payload->impl_->source); !verified)
+                    return std::move(verified).error();
             }
             const auto destination = *directory / (uuid.to_string() + "." + std::string(extension));
-            if (std::filesystem::is_symlink(destination))
+            if (lfs::core::native_fs::is_symlink(destination))
                 return embedded_asset_error("The embedded asset cache was redirected.");
             temporary = *directory / (core::generate_uuid_v4().to_string() + ".part");
             auto output = detail::NativeFile::create_new(temporary);
@@ -2930,23 +3217,35 @@ namespace lfs::io::project {
                 return (*output)->sync_all();
             });
             if (!copied) {
-                std::filesystem::remove(temporary);
+                lfs::core::native_fs::remove(temporary);
                 return std::move(copied).error();
             }
             (*output).reset(); // Release the file before publication on Windows.
             std::error_code ignored;
-            std::filesystem::remove(destination, ignored);
-            std::filesystem::rename(temporary, destination);
-            std::filesystem::permissions(destination, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-                                         std::filesystem::perm_options::replace);
+            lfs::core::native_fs::remove(destination, ignored);
+            lfs::core::native_fs::rename(temporary, destination);
+            lfs::core::native_fs::permissions(destination, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                                              std::filesystem::perm_options::replace);
+            if (extension == "png" && std::ranges::find(mask_files->files, destination) == mask_files->files.end())
+                mask_files->files.push_back(destination);
             return destination;
         } catch (const std::exception& error) {
             // LFS-CENSUS-OK(empty-catch): return the failure as a typed embedded-asset error after cleanup.
             std::error_code ignored;
             if (!temporary.empty())
-                std::filesystem::remove(temporary, ignored);
+                lfs::core::native_fs::remove(temporary, ignored);
             return embedded_asset_error(error.what());
         }
+    }
+
+    lfs::Result<ResolvedCameraMask> ProjectDocument::resolve_camera_mask(const core::Uuid& uuid) const {
+        const auto* payload = find_dataset_source(uuid);
+        if (payload)
+            payload->impl_->mask_files->camera_mask.store(true, std::memory_order_relaxed);
+        auto path = materialize_embedded_asset(uuid, "png");
+        if (!path)
+            return std::move(path).error();
+        return ResolvedCameraMask{std::move(*path), payload->impl_->mask_files};
     }
 
     std::vector<lfs::core::Uuid> ProjectDocument::dataset_source_uuids() const {
@@ -3010,7 +3309,7 @@ namespace lfs::io::project {
                     source.entry.chunk_uuid.to_string(), "project.dataset_embed");
             }
             std::error_code error;
-            const auto size = std::filesystem::file_size(source.source_path, error);
+            const auto size = lfs::core::native_fs::file_size(source.source_path, error);
             if (error || size != source.entry.bytes) {
                 return fail<ProjectDocumentSaveReport>(
                     lfs::ErrorCode::DataLoss,
@@ -3066,6 +3365,7 @@ namespace lfs::io::project {
         }
         auto writer = std::move(*writer_result);
         CommitOptions commit = options.commit;
+        set_camera_mask_capabilities(impl_->scene_graph, commit);
         if (auto scene_nodes = impl_->scene_graph.nodes(); scene_nodes && std::ranges::any_of(*scene_nodes, [](const auto& node) {
                                                                return node.payload && node.payload->fourcc == "DSRC";
                                                            })) {
@@ -3168,7 +3468,7 @@ namespace lfs::io::project {
                 (source.entry.kind == "sparse" || source.entry.kind == "meta") &&
                 source.entry.bytes <= MAX_COMPRESSED_DATASET_FILE_BYTES;
             if (materialize) {
-                std::ifstream input(source.source_path, std::ios::binary);
+                std::ifstream input(lfs::core::native_fs::native_path(source.source_path), std::ios::binary);
                 if (!input) {
                     return fail<ProjectDocumentSaveReport>(
                         lfs::ErrorCode::PermissionDenied,
@@ -3236,7 +3536,7 @@ namespace lfs::io::project {
             if (!stream) {
                 return std::move(stream).error();
             }
-            std::ifstream input(source.source_path, std::ios::binary);
+            std::ifstream input(lfs::core::native_fs::native_path(source.source_path), std::ios::binary);
             if (!input) {
                 return fail<ProjectDocumentSaveReport>(
                     lfs::ErrorCode::PermissionDenied,
@@ -3562,7 +3862,29 @@ namespace lfs::io::project {
         return removed;
     }
 
-    void ProjectDocument::remove_geometry_payloads_not_bound_by_scene() {
+    lfs::Result<void> ProjectDocument::set_collision(
+        const lfs::core::Uuid& instance_uuid,
+        std::shared_ptr<const lfs::core::CollisionVolume> volume) {
+        if (instance_uuid.is_nil() || !volume)
+            return fail<void>(lfs::ErrorCode::InvalidArgument,
+                              "A collision payload is invalid.", "COLV requires a non-null UUID and volume", "COLV", "collision.data_invalid");
+        if (const auto found = impl_->collisions.find(instance_uuid); found != impl_->collisions.end() && found->second == volume)
+            return {};
+        try {
+            volume->validate();
+        } catch (const std::exception& error) {
+            // LFS-CENSUS-OK(empty-catch): validate first adoption through the Result boundary.
+            return fail<void>(dynamic_cast<const std::bad_alloc*>(&error) ? lfs::ErrorCode::ResourceExhausted : lfs::ErrorCode::InvalidArgument,
+                              "A collision payload could not be validated.", error.what(), "COLV",
+                              dynamic_cast<const std::bad_alloc*>(&error) ? "selection.operation_failed_generic" : "collision.data_invalid");
+        }
+        impl_->deferred_geometry_keys.erase({FOURCC_COLV, instance_uuid});
+        impl_->collisions.insert_or_assign(instance_uuid, std::move(volume));
+        impl_->mark(FOURCC_COLV, instance_uuid);
+        return {};
+    }
+
+    void ProjectDocument::remove_geometry_payloads_not_bound_by_scene(std::span<const core::Uuid> previous_camera_masks) {
         auto nodes = impl_->scene_graph.nodes();
         if (!nodes) {
             return;
@@ -3570,6 +3892,12 @@ namespace lfs::io::project {
 
         std::set<ChunkKey, ChunkKeyLess> bound;
         for (const auto& node : *nodes) {
+            if (node.camera && node.camera->mask_asset_uuid)
+                bound.insert(ChunkKey{.fourcc = FOURCC_DSRC, .instance_uuid = *node.camera->mask_asset_uuid});
+            if (node.payload && node.payload->fourcc == "DSRC")
+                bound.insert(ChunkKey{.fourcc = FOURCC_DSRC, .instance_uuid = node.payload->instance_uuid});
+            if (node.collision)
+                bound.insert(ChunkKey{.fourcc = FOURCC_COLV, .instance_uuid = *node.collision});
             if (!node.payload) {
                 continue;
             }
@@ -3594,7 +3922,7 @@ namespace lfs::io::project {
         std::set<ChunkKey, ChunkKeyLess> orphans;
         const auto consider = [&](const ChunkKey& key) {
             if ((key.fourcc == FOURCC_SPLT || key.fourcc == FOURCC_PCLD ||
-                 key.fourcc == FOURCC_MESH) &&
+                 key.fourcc == FOURCC_MESH || key.fourcc == FOURCC_COLV) &&
                 !bound.contains(key)) {
                 orphans.insert(key);
             }
@@ -3620,6 +3948,8 @@ namespace lfs::io::project {
                 .instance_uuid = uuid,
             });
         }
+        for (const auto& uuid : impl_->collisions | std::views::keys)
+            consider(ChunkKey{.fourcc = FOURCC_COLV, .instance_uuid = uuid});
         for (const auto& key : impl_->deferred_geometry_keys) {
             consider(key);
         }
@@ -3636,11 +3966,35 @@ namespace lfs::io::project {
                 removed = remove_point_cloud(key.instance_uuid);
             } else if (key.fourcc == FOURCC_MESH) {
                 removed = remove_mesh(key.instance_uuid);
+            } else if (key.fourcc == FOURCC_COLV) {
+                removed = impl_->collisions.erase(key.instance_uuid) != 0;
+                removed = impl_->deferred_geometry_keys.erase(key) != 0 || removed;
+                if (removed)
+                    impl_->mark(key.fourcc, key.instance_uuid);
             }
             if (!removed) {
                 impl_->content_hashes.erase(key);
                 impl_->mark(key.fourcc, key.instance_uuid);
             }
+        }
+
+        // Only collect masks previously owned by cameras. DSRC also holds
+        // embedded images, calibration and opaque imported assets.
+        auto embedded = impl_->parameters.embedded_dataset();
+        if (!embedded)
+            return;
+        if (*embedded) {
+            for (const auto& entry : (**embedded).entries)
+                bound.insert(ChunkKey{.fourcc = FOURCC_DSRC, .instance_uuid = entry.chunk_uuid});
+        }
+        std::unordered_set<core::Uuid> masks(previous_camera_masks.begin(), previous_camera_masks.end());
+        for (const auto& [uuid, payload] : impl_->dataset_sources) {
+            if (payload.impl_->mask_files->camera_mask.load(std::memory_order_relaxed))
+                masks.insert(uuid);
+        }
+        for (const auto& uuid : masks) {
+            if (!bound.contains(ChunkKey{.fourcc = FOURCC_DSRC, .instance_uuid = uuid}))
+                (void)remove_dataset_source(uuid);
         }
     }
 
@@ -3687,7 +4041,14 @@ namespace lfs::io::project {
     lfs::Result<ProjectDocumentSaveReport>
     ProjectDocument::save(const std::filesystem::path& path,
                           const ProjectDocumentSaveOptions& options) {
-        return save_impl(path, options, nullptr);
+        auto saved = save_impl(path, options, nullptr);
+        if (!saved && impl_->source_path && impl_->source_reader) {
+            std::error_code error;
+            if (!detail::project_fs::exists(*impl_->source_path, error) && !error) {
+                return save_impl(path, options, nullptr);
+            }
+        }
+        return saved;
     }
 
     lfs::Result<ProjectDocumentSaveReport>
@@ -3873,11 +4234,58 @@ namespace lfs::io::project {
             sidecar_path, save_options, &options);
     }
 
+    lfs::Result<void>
+    ProjectDocument::prepare_recovery_autosave(
+        const std::filesystem::path& sidecar_path) {
+        auto sidecar = ProjectReader::open(sidecar_path);
+        if (!sidecar) {
+            return lfs::Result<void>::failure(
+                std::move(sidecar).error());
+        }
+        for (const auto& row : sidecar->chunks()) {
+            if (row.row_kind == RowKind::Tombstone) {
+                impl_->recovery_autosave_tombstones.insert(
+                    row.key);
+                continue;
+            }
+            if (row.row_kind != RowKind::Live) {
+                continue;
+            }
+            impl_->recovery_autosave_live_keys.insert(
+                row.key);
+            impl_->dirty.insert(row.key);
+            const auto forget_clean_proof =
+                [&row](auto& payloads) {
+                    const auto found =
+                        payloads.find(
+                            row.key.instance_uuid);
+                    if (found != payloads.end()) {
+                        found->second.impl_->proof.reset();
+                    }
+                };
+            if (row.key.fourcc == FOURCC_CKPT) {
+                forget_clean_proof(
+                    impl_->checkpoints);
+            } else if (row.key.fourcc == FOURCC_PPIS) {
+                forget_clean_proof(
+                    impl_->ppisp_payloads);
+            } else if (row.key.fourcc == FOURCC_DSRC) {
+                forget_clean_proof(
+                    impl_->dataset_sources);
+            } else if (row.key.fourcc == FOURCC_SFMO) {
+                forget_clean_proof(
+                    impl_->sfm_observations);
+            }
+        }
+        ++impl_->dirty_epoch;
+        return {};
+    }
+
     lfs::Result<ProjectDocumentSaveReport>
     ProjectDocument::save_impl(
         const std::filesystem::path& path,
         const ProjectDocumentSaveOptions& options,
-        const ProjectDocumentAutosaveOptions* autosave) {
+        const ProjectDocumentAutosaveOptions* autosave) try {
         const bool is_autosave = autosave != nullptr;
         const auto save_started = std::chrono::steady_clock::now();
         auto preview_finished = save_started;
@@ -3944,6 +4352,7 @@ namespace lfs::io::project {
         if (!normalized) {
             return std::move(normalized).error();
         }
+        std::shared_ptr<ProjectReader> recovery_base_reader;
         if (impl_->source_reader) {
             const auto compatibility =
                 impl_->source_reader->write_compatibility();
@@ -3962,8 +4371,8 @@ namespace lfs::io::project {
         if (impl_->missing_opaque_preservation_capability) {
             return fail<ProjectDocumentSaveReport>(
                 lfs::ErrorCode::Unsupported,
-                "This project is read-only because it contains opaque chapters without a preservation declaration.",
-                "safe append requires required_writer_capabilities bit 5 (OPAQUE_CHUNK_PRESERVATION)",
+                "This project is read-only because its opaque chapters cannot be safely updated.",
+                "opaque rows require writer capability bit 5 and supported encoding for managed shader state",
                 "commit.required_writer_capabilities");
         }
         if (impl_->missing_retained_json_capability) {
@@ -3995,8 +4404,11 @@ namespace lfs::io::project {
                     "base commit UUID, and positive sequence",
                     "autosave.binding");
             }
-            auto expected_sidecar = *impl_->source_path;
-            expected_sidecar += ".autosave";
+            const auto& base_path =
+                autosave->recovery_base_path
+                    ? *autosave->recovery_base_path
+                    : *impl_->source_path;
+            const auto expected_sidecar = autosave_sidecar_path(base_path);
             auto expected_normalized =
                 normalized_absolute_path(
                     expected_sidecar);
@@ -4010,7 +4422,28 @@ namespace lfs::io::project {
                         lfs::core::path_to_utf8(expected_sidecar)),
                     "autosave.path");
             }
-            if (impl_->source_reader->commit().commit_uuid !=
+            if (autosave->recovery_base_path) {
+                auto opened_base = ProjectReader::open(
+                    base_path,
+                    impl_->source_reader->reader_options());
+                if (!opened_base) {
+                    return std::move(opened_base).error();
+                }
+                if (opened_base->superblock().project_uuid !=
+                        impl_->project_uuid ||
+                    opened_base->commit().commit_uuid !=
+                        autosave->base_explicit_commit_uuid) {
+                    return fail<ProjectDocumentSaveReport>(
+                        lfs::ErrorCode::FailedPrecondition,
+                        "The recovery autosave base is no longer current.",
+                        "the original master identity or commit changed",
+                        "autosave.base_commit_uuid");
+                }
+                recovery_base_reader =
+                    std::make_shared<ProjectReader>(
+                        std::move(*opened_base));
+            } else if (
+                impl_->source_reader->commit().commit_uuid !=
                 autosave->base_explicit_commit_uuid) {
                 return fail<ProjectDocumentSaveReport>(
                     lfs::ErrorCode::FailedPrecondition,
@@ -4029,6 +4462,17 @@ namespace lfs::io::project {
         }
 
         CommitOptions commit = options.commit;
+        const bool has_shaders = !impl_->shaders.dom().get_json("assets")->empty() || !impl_->shaders.dom().get_json("bindings")->empty();
+        set_camera_mask_capabilities(impl_->scene_graph, commit);
+        const bool custom_reveal = impl_->sequencer.dom().get<int>("timeline.reveal_clip.effect") == 12;
+        commit.recompute_shader_capabilities = true;
+        commit.extra_reader_capabilities.set(USER_SHADERS_V1, custom_reveal);
+        commit.extra_writer_capabilities.set(USER_SHADERS_V1, has_shaders || custom_reveal);
+        if (has_shaders)
+            commit.extra_writer_capabilities.set(OPAQUE_CHUNK_PRESERVATION);
+        const auto files = impl_->editor.dom().get_json("open_files");
+        if (custom_reveal || (files && std::ranges::any_of(*files, [](const auto& f) { return f.contains("kind") && f["kind"] == "shader"; })))
+            commit.extra_writer_capabilities.set(RETAINED_JSON_FIELDS);
         if (auto scene_nodes = impl_->scene_graph.nodes(); scene_nodes && std::ranges::any_of(*scene_nodes, [](const auto& node) {
                                                                return node.payload && node.payload->fourcc == "DSRC";
                                                            })) {
@@ -4047,6 +4491,7 @@ namespace lfs::io::project {
             has_unknown_json_root(FOURCC_PRMS, impl_->parameters.dom()) ||
             has_unknown_json_root(FOURCC_GUIL, impl_->gui_layout.dom()) ||
             has_unknown_json_root(FOURCC_VIEW, impl_->view.dom()) ||
+            has_unknown_json_root(FOURCC_SHDR, impl_->shaders.dom()) ||
             has_unknown_json_root(FOURCC_EDTR, impl_->editor.dom()) ||
             has_unknown_json_root(FOURCC_SEQR, impl_->sequencer.dom()) ||
             has_unknown_json_root(FOURCC_NODE, impl_->nodes.dom());
@@ -4123,14 +4568,43 @@ namespace lfs::io::project {
         const ChunkKey parameters_key = impl_->key(FOURCC_PRMS);
         const ChunkKey gui_layout_key = impl_->key(FOURCC_GUIL);
         const ChunkKey view_key = impl_->key(FOURCC_VIEW);
+        const ChunkKey shader_key = impl_->key(FOURCC_SHDR);
         const ChunkKey editor_key = impl_->key(FOURCC_EDTR);
         const ChunkKey sequencer_key = impl_->key(FOURCC_SEQR);
         const ChunkKey nodes_key = impl_->key(FOURCC_NODE);
         const ChunkKey metrics_key = impl_->key(FOURCC_METR);
 
+        std::optional<ReferencesChapter> staged_references;
+        if (!impl_->source_path && !is_autosave && !options.leave_unbound) {
+            // The dataset was captured before this project had a directory.
+            auto dataset = staged_project->dataset_reference();
+            if (!dataset)
+                return std::move(dataset).error();
+            if (*dataset && !find_dataset_source(**dataset)) {
+                auto reference = impl_->references.find(**dataset);
+                if (!reference)
+                    return std::move(reference).error();
+                if (*reference && (*reference)->locator.base == LocatorBase::Absolute) {
+                    const auto live_path = lfs::core::utf8_to_path((*reference)->locator.preferred);
+                    if (live_path.is_absolute()) {
+                        auto locator = make_path_reference_locator(normalized->parent_path(), live_path);
+                        if (locator.base == LocatorBase::Project) {
+                            const auto relative = lfs::core::utf8_to_path(locator.preferred);
+                            if (*relative.begin() != "..") {
+                                if ((*reference)->locator.absolute_fallback)
+                                    locator.absolute_fallback = (*reference)->locator.absolute_fallback;
+                                staged_references = impl_->references;
+                                if (auto updated = staged_references->update_locator(**dataset, locator); !updated)
+                                    return std::move(updated).error();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (impl_->dirty_or_new(references_key)) {
-            add_encoded(references_key, impl_->references.to_bytes(),
-                        json_options());
+            const auto& references = staged_references ? *staged_references : impl_->references;
+            add_encoded(references_key, references.to_bytes(), json_options());
         }
         if (impl_->dirty_or_new(scene_key)) {
             add_encoded(scene_key, impl_->scene_graph.to_bytes(),
@@ -4156,6 +4630,8 @@ namespace lfs::io::project {
             add_encoded(view_key, impl_->view.to_bytes(),
                         json_options());
         }
+        if (has_shaders && impl_->dirty_or_new(shader_key))
+            add_encoded(shader_key, impl_->shaders.to_bytes(), json_options());
         if (impl_->dirty_or_new(editor_key)) {
             add_encoded(editor_key, impl_->editor.to_bytes(),
                         json_options());
@@ -4230,6 +4706,14 @@ namespace lfs::io::project {
             const auto size = bytes->size();
             add_encoded(key, std::move(*bytes), tensor_options(size));
         }
+        for (const auto& [uuid, volume] : impl_->collisions) {
+            const ChunkKey key{.fourcc = FOURCC_COLV, .instance_uuid = uuid};
+            if (!impl_->dirty_or_new(key))
+                continue;
+            auto bytes = encodeCollision(*volume);
+            const auto size = bytes.size();
+            add_encoded(key, std::move(bytes), tensor_options(size));
+        }
 
         auto embedded = staged_project->embedded_payload_provenance();
         if (!embedded) {
@@ -4287,6 +4771,8 @@ namespace lfs::io::project {
             nodes_key,
             metrics_key,
         };
+        if (has_shaders)
+            desired.insert(shader_key);
         if (options.omit_metrics)
             desired.erase(metrics_key);
         for (const auto& [uuid, ignored] : impl_->splats) {
@@ -4304,6 +4790,8 @@ namespace lfs::io::project {
             desired.insert(
                 ChunkKey{.fourcc = FOURCC_MESH, .instance_uuid = uuid});
         }
+        for (const auto& uuid : impl_->collisions | std::views::keys)
+            desired.insert(ChunkKey{.fourcc = FOURCC_COLV, .instance_uuid = uuid});
         desired.insert(
             impl_->deferred_geometry_keys.begin(),
             impl_->deferred_geometry_keys.end());
@@ -4326,6 +4814,103 @@ namespace lfs::io::project {
             (void)ignored;
             desired.insert(
                 ChunkKey{.fourcc = FOURCC_SFMO, .instance_uuid = uuid});
+        }
+
+        std::optional<ChunkKey> superseded;
+        auto keep_all_preference = impl_->keep_all_checkpoints(options);
+        if (!keep_all_preference)
+            return std::move(keep_all_preference).error();
+        const bool keep_all = *keep_all_preference;
+        if (!is_autosave && !keep_all) {
+            auto found = impl_->superseded_checkpoint(*bound_checkpoint);
+            if (!found)
+                return std::move(found).error();
+            superseded = *found;
+            if (superseded)
+                desired.erase(*superseded);
+        }
+        std::error_code source_error;
+        const bool missing_source = !is_autosave && impl_->source_path &&
+                                    !detail::project_fs::exists(*normalized, source_error);
+        if (source_error)
+            return fail<ProjectDocumentSaveReport>(lfs::ErrorCode::Unavailable,
+                                                   "The project destination could not be inspected.", source_error.message(), "project.path");
+        bool rewrite = missing_source;
+        std::uint64_t resulting_live = 0;
+        std::uint64_t superseded_bytes = 0;
+        std::map<ChunkKey, std::shared_ptr<const PreparedChunk>, ChunkKeyLess> prepared;
+        if (!is_autosave && !keep_all && impl_->source_reader) {
+            // Prepare once, then publish these exact compressed bytes in either
+            // mode. Counting logical tensor bytes would choose the wrong mode.
+            for (const auto& [key, chunk] : encoded) {
+                auto value = ProjectWriter::prepare_chunk(chunk.bytes, chunk.options);
+                if (!value)
+                    return std::move(value).error();
+                prepared.emplace(key, std::make_shared<const PreparedChunk>(std::move(*value)));
+            }
+            const auto prepare_lazy = [&](Fourcc fourcc, const auto& payloads) -> lfs::Result<void> {
+                for (const auto& [uuid, payload] : payloads) {
+                    const ChunkKey key{fourcc, uuid};
+                    if (!desired.contains(key) || !(payload.impl_->owned || payload.impl_->prepared))
+                        continue;
+                    if (payload.impl_->prepared) {
+                        prepared.emplace(key, payload.impl_->prepared);
+                        continue;
+                    }
+                    auto value = ProjectWriter::prepare_chunk(payload.impl_->owned_bytes,
+                                                              lazy_binary_options(fourcc, payload.size()));
+                    if (!value)
+                        return lfs::Result<void>::failure(std::move(value).error());
+                    prepared.emplace(key, std::make_shared<const PreparedChunk>(std::move(*value)));
+                }
+                return {};
+            };
+            if (auto r = prepare_lazy(FOURCC_CKPT, impl_->checkpoints); !r)
+                return std::move(r).error();
+            if (auto r = prepare_lazy(FOURCC_PPIS, impl_->ppisp_payloads); !r)
+                return std::move(r).error();
+            if (auto r = prepare_lazy(FOURCC_DSRC, impl_->dataset_sources); !r)
+                return std::move(r).error();
+            if (auto r = prepare_lazy(FOURCC_SFMO, impl_->sfm_observations); !r)
+                return std::move(r).error();
+            auto stats = project_storage_stats(*impl_->source_reader);
+            if (!stats)
+                return std::move(stats).error();
+            resulting_live = APPEND_REGION_OFFSET + COMMIT_RECORD_BYTES + INDEX_HEADER_BYTES;
+            const auto count = [&](std::uint64_t bytes) -> lfs::Result<void> {
+                auto sum = checked_add(resulting_live, bytes, "save.resulting_live_bytes");
+                if (!sum)
+                    return lfs::Result<void>::failure(std::move(sum).error());
+                resulting_live = *sum;
+                return {};
+            };
+            const auto occupied = [](const ChunkInfo& row) {
+                const auto trailing = (row.flags & TENSOR_PAYLOAD) != 0
+                                          ? (TENSOR_PAYLOAD_ALIGNMENT - (row.payload_offset + row.stored_bytes) % TENSOR_PAYLOAD_ALIGNMENT) % TENSOR_PAYLOAD_ALIGNMENT
+                                          : 0;
+                return row.payload_offset - row.header_offset + row.stored_bytes + trailing +
+                       (row.block_crc_table ? BLOCK_CRC_HEADER_BYTES + row.block_crc_table->entries.size() * sizeof(std::uint32_t) : 0);
+            };
+            if (superseded)
+                superseded_bytes = occupied(*impl_->source_reader->find(*superseded));
+            for (const auto& row : impl_->source_reader->chunks()) {
+                if (!row.is_live() || prepared.contains(row.key) ||
+                    ((is_project_managed_fourcc(row.key.fourcc) || is_lazy_binary_fourcc(row.key.fourcc)) && !desired.contains(row.key)) ||
+                    (row.key.fourcc == FOURCC_THMB && (options.remove_preview || !preview_png.empty())))
+                    continue;
+                if (auto r = count(occupied(row) + INDEX_ROW_BYTES); !r)
+                    return std::move(r).error();
+            }
+            for (const auto& [key, value] : prepared) {
+                (void)key;
+                if (auto r = count(value->occupied_bytes() + INDEX_ROW_BYTES); !r)
+                    return std::move(r).error();
+            }
+            if (!preview_png.empty()) {
+                if (auto r = count(preview_png.size() + CHUNK_HEADER_BYTES + INDEX_ROW_BYTES); !r)
+                    return std::move(r).error();
+            }
+            rewrite = rewrite || checkpoint_rewrite_required(stats->dead_bytes, superseded_bytes, resulting_live);
         }
 
         auto planned_bytes = preflight_bytes(encoded);
@@ -4414,7 +4999,9 @@ namespace lfs::io::project {
                         impl_->source_reader
                             ->reader_options(),
                     .writer_lock_anchor =
-                        *impl_->source_path,
+                        autosave->recovery_base_path
+                            ? *autosave->recovery_base_path
+                            : *impl_->source_path,
                     .writer_lock_lease =
                         autosave->writer_lock_lease,
                 });
@@ -4422,7 +5009,7 @@ namespace lfs::io::project {
                 return std::move(result).error();
             }
             writer.emplace(std::move(*result));
-        } else if (impl_->source_path) {
+        } else if (impl_->source_path && !rewrite) {
             auto result = ProjectWriter::append(
                 *normalized,
                 AppendOptions{
@@ -4430,12 +5017,13 @@ namespace lfs::io::project {
                         impl_->source_reader->reader_options(),
                     .index_compression = options.index_compression,
                     .disk_reserve_bytes = options.disk_reserve_bytes,
-                    .boundary_observer = {},
+                    .boundary_observer = options.boundary_observer,
                     .writer_lock_lease =
                         options.writer_lock_lease,
                     .writer_lock_wait =
                         options.writer_lock_wait,
                     .expected_project_uuid = impl_->project_uuid,
+                    .expected_commit_uuid = impl_->source_reader->commit().commit_uuid,
                 });
             if (!result) {
                 return std::move(result).error();
@@ -4458,19 +5046,124 @@ namespace lfs::io::project {
                     .creation_time_unix_ns = *created,
                     .index_compression = options.index_compression,
                     .disk_reserve_bytes = options.disk_reserve_bytes,
-                    .boundary_observer = {},
+                    .boundary_observer = options.boundary_observer,
                     .writer_lock_anchor =
                         std::nullopt,
                     .writer_lock_lease =
                         options.writer_lock_lease,
+                    .expected_project_uuid = impl_->source_reader || !options.allow_existing_destination_replacement ? impl_->project_uuid : lfs::core::Uuid{},
+                    .expected_commit_uuid = impl_->source_reader ? impl_->source_reader->commit().commit_uuid : lfs::core::Uuid{},
+                    .writer_lock_wait = options.writer_lock_wait,
+                    .compatibility = impl_->source_reader ? impl_->source_reader->reader_options() : ReaderOptions{},
                 });
             if (!result) {
                 return std::move(result).error();
             }
             writer.emplace(std::move(*result));
         }
+        if (rewrite && impl_->source_reader) {
+            const auto& source_commit = impl_->source_reader->commit();
+            commit.min_reader_version = std::max(commit.min_reader_version, source_commit.min_reader_version);
+            commit.min_safe_writer_version = std::max(commit.min_safe_writer_version, source_commit.min_safe_writer_version);
+            auto inherited_reader = source_commit.required_reader_capabilities;
+            auto inherited_writer = source_commit.required_writer_capabilities;
+            if (commit.recompute_shader_capabilities) {
+                inherited_reader.set(USER_SHADERS_V1, false);
+                inherited_writer.set(USER_SHADERS_V1, false);
+            }
+            commit.extra_reader_capabilities |= inherited_reader;
+            commit.extra_writer_capabilities |= inherited_writer;
+        }
         if (auto result = writer->plan_commit(commit); !result) {
             return std::move(result).error();
+        }
+        if (recovery_base_reader) {
+            // Payloads the original master does not contain are copied into
+            // the sidecar below. Count them here so disk preflight matches
+            // the bytes that copy actually writes.
+            const auto count_recovered_copy =
+                [&](const ChunkInfo& source,
+                    const bool opaque_carry) -> lfs::Result<void> {
+                if (opaque_carry || encoded.contains(source.key) ||
+                    recovery_base_reader->find(source.key) != nullptr) {
+                    return {};
+                }
+                if (!desired.contains(source.key) &&
+                    is_project_managed_fourcc(source.key.fourcc)) {
+                    return {};
+                }
+                auto added = checked_add(
+                    *planned_bytes, source.stored_bytes,
+                    "save.recovered_payload_bytes");
+                if (!added) {
+                    return lfs::Result<void>::failure(
+                        std::move(added).error());
+                }
+                *planned_bytes = *added;
+                return {};
+            };
+            for (const auto& [key, source] : impl_->source_rows) {
+                const bool recovery_lazy_override =
+                    impl_->recovery_autosave_live_keys.contains(key) &&
+                    (key.fourcc == FOURCC_CKPT ||
+                     key.fourcc == FOURCC_PPIS ||
+                     key.fourcc == FOURCC_DSRC ||
+                     key.fourcc == FOURCC_SFMO);
+                if (recovery_lazy_override) {
+                    continue;
+                }
+                const bool opaque_carry =
+                    desired.contains(key) && source.opaque &&
+                    impl_->recovery_autosave_live_keys.contains(key);
+                if (auto counted = count_recovered_copy(
+                        source.info, opaque_carry);
+                    !counted) {
+                    return std::move(counted).error();
+                }
+            }
+            const auto count_clean_lazy =
+                [&](const auto& payloads) -> lfs::Result<void> {
+                for (const auto& [uuid, payload] : payloads) {
+                    (void)uuid;
+                    if (!payload.is_clean_reference()) {
+                        continue;
+                    }
+                    if (auto counted = count_recovered_copy(
+                            *payload.impl_->source, false);
+                        !counted) {
+                        return counted;
+                    }
+                }
+                return {};
+            };
+            if (auto counted = count_clean_lazy(impl_->checkpoints);
+                !counted) {
+                return std::move(counted).error();
+            }
+            if (auto counted = count_clean_lazy(impl_->ppisp_payloads);
+                !counted) {
+                return std::move(counted).error();
+            }
+            if (auto counted = count_clean_lazy(impl_->dataset_sources);
+                !counted) {
+                return std::move(counted).error();
+            }
+            if (auto counted = count_clean_lazy(impl_->sfm_observations);
+                !counted) {
+                return std::move(counted).error();
+            }
+        }
+        if (rewrite && impl_->source_reader) {
+            // Count all retained compressed ranges, including embedded assets.
+            for (const auto& row : impl_->source_reader->chunks()) {
+                if (!row.is_live() || encoded.contains(row.key) || prepared.contains(row.key) ||
+                    ((is_project_managed_fourcc(row.key.fourcc) || is_lazy_binary_fourcc(row.key.fourcc)) && !desired.contains(row.key)))
+                    continue;
+                auto sum = checked_add(*planned_bytes, row.stored_bytes, "save.rewrite_bytes");
+                if (!sum)
+                    return std::move(sum).error();
+                *planned_bytes = *sum;
+            }
         }
         if (auto result = writer->preflight(*planned_bytes); !result) {
             return std::move(result).error();
@@ -4478,6 +5171,9 @@ namespace lfs::io::project {
         writer_setup_finished = std::chrono::steady_clock::now();
 
         ProjectDocumentSaveReport report;
+        report.rewrote_container = rewrite;
+        report.resulting_live_bytes = resulting_live;
+        report.superseded_checkpoint_bytes = superseded_bytes;
         std::optional<ChunkKey> rewritten_preview_key;
         if (!preview_png.empty()) {
             // A restored save can retain thumbnail chunks without a published
@@ -4511,8 +5207,36 @@ namespace lfs::io::project {
                 ++report.rewritten_chunks;
             }
         }
+        const auto add_autosave_base_reference =
+            [&](const ChunkInfo& source) -> lfs::Result<void> {
+            const ChunkInfo* base = &source;
+            if (recovery_base_reader) {
+                base = recovery_base_reader->find(source.key);
+                if (!base) {
+                    // Created after the last explicit save, so the original
+                    // master has no row to reference. Store the recovered
+                    // bytes in this sidecar; master rows stay references.
+                    return writer->copy_chunk_verbatim(
+                        *impl_->source_reader, source);
+                }
+            }
+            return writer->add_sidecar_base_reference(*base);
+        };
         for (const auto& [key, source] : impl_->source_rows) {
+            const bool recovery_lazy_override =
+                impl_->recovery_autosave_live_keys
+                    .contains(key) &&
+                (key.fourcc == FOURCC_CKPT ||
+                 key.fourcc == FOURCC_PPIS ||
+                 key.fourcc == FOURCC_DSRC ||
+                 key.fourcc == FOURCC_SFMO);
+            if (is_autosave &&
+                recovery_lazy_override) {
+                continue;
+            }
             if (options.remove_preview && key.fourcc == FOURCC_THMB) {
+                if (rewrite)
+                    continue;
                 if (auto removed = writer->erase(key); !removed) {
                     return std::move(removed).error();
                 }
@@ -4525,18 +5249,28 @@ namespace lfs::io::project {
                 if (encoded.contains(key)) {
                     continue;
                 }
-                auto result =
-                    is_autosave
-                        ? writer->add_sidecar_base_reference(
-                              source.info)
-                        : (source.opaque
-                               ? source.carry_opaque(*writer)
-                               : source.reuse(*writer));
+                lfs::Result<void> result;
+                if (is_autosave && source.opaque &&
+                    impl_->recovery_autosave_live_keys
+                        .contains(key)) {
+                    result = source.carry_opaque(*writer);
+                } else if (is_autosave) {
+                    result = add_autosave_base_reference(
+                        source.info);
+                } else if (rewrite) {
+                    result = writer->copy_chunk_verbatim(*impl_->source_reader, source.info);
+                } else {
+                    result = source.opaque
+                                 ? source.carry_opaque(*writer)
+                                 : source.reuse(*writer);
+                }
                 if (!result) {
                     return std::move(result).error();
                 }
                 if (source.opaque && !is_autosave) {
                     ++report.opaque_chunks_carried;
+                } else if (rewrite) {
+                    ++report.rewritten_chunks;
                 } else {
                     ++report.reused_chunks;
                 }
@@ -4544,10 +5278,15 @@ namespace lfs::io::project {
                 is_autosave &&
                 is_project_managed_fourcc(
                     key.fourcc)) {
+                if (recovery_base_reader &&
+                    !recovery_base_reader->find(key)) {
+                    // Absent from the master. A tombstone would be invalid;
+                    // leaving the key out keeps the overlay complete.
+                    continue;
+                }
                 if (auto seeded =
-                        writer
-                            ->add_sidecar_base_reference(
-                                source.info);
+                        add_autosave_base_reference(
+                            source.info);
                     !seeded) {
                     return std::move(seeded).error();
                 }
@@ -4557,21 +5296,24 @@ namespace lfs::io::project {
                 }
                 ++report.erased_chunks;
             } else if (is_project_managed_fourcc(key.fourcc)) {
+                if (rewrite) {
+                    ++report.erased_chunks;
+                    continue;
+                }
                 if (auto result = writer->erase(key); !result) {
                     return std::move(result).error();
                 }
                 ++report.erased_chunks;
             } else if (is_autosave) {
                 if (auto result =
-                        writer
-                            ->add_sidecar_base_reference(
-                                source.info);
+                        add_autosave_base_reference(
+                            source.info);
                     !result) {
                     return std::move(result).error();
                 }
                 ++report.opaque_chunks_carried;
             } else {
-                if (auto result = source.carry_opaque(*writer);
+                if (auto result = rewrite ? writer->copy_chunk_verbatim(*impl_->source_reader, source.info) : source.carry_opaque(*writer);
                     !result) {
                     return std::move(result).error();
                 }
@@ -4582,7 +5324,15 @@ namespace lfs::io::project {
             if (desired.contains(key)) {
                 continue;
             }
+            if (rewrite) {
+                ++report.erased_chunks;
+                continue;
+            }
             if (is_autosave) {
+                if (recovery_base_reader &&
+                    !recovery_base_reader->find(key)) {
+                    continue;
+                }
                 const auto* const base =
                     impl_->source_reader
                         ? impl_->source_reader->find(
@@ -4600,9 +5350,8 @@ namespace lfs::io::project {
                         "autosave.completeness");
                 }
                 if (auto seeded =
-                        writer
-                            ->add_sidecar_base_reference(
-                                *base);
+                        add_autosave_base_reference(
+                            *base);
                     !seeded) {
                     return std::move(seeded).error();
                 }
@@ -4612,32 +5361,54 @@ namespace lfs::io::project {
             }
             ++report.erased_chunks;
         }
+        if (recovery_base_reader) {
+            for (const auto& key :
+                 impl_->recovery_autosave_tombstones) {
+                const auto* const base =
+                    recovery_base_reader->find(key);
+                if (!base) {
+                    continue;
+                }
+                if (auto seeded =
+                        writer->add_sidecar_base_reference(
+                            *base);
+                    !seeded) {
+                    return std::move(seeded).error();
+                }
+                if (auto erased = writer->erase(key);
+                    !erased) {
+                    return std::move(erased).error();
+                }
+                ++report.erased_chunks;
+            }
+        }
         const auto write_lazy =
             [&](const Fourcc fourcc,
                 const auto& payloads) -> lfs::Result<void> {
             for (const auto& [uuid, payload] : payloads) {
+                const ChunkKey key{fourcc, uuid};
+                if (!desired.contains(key))
+                    continue;
                 if (payload.is_clean_reference()) {
                     assert(payload.impl_->proof);
                     auto result =
                         is_autosave
-                            ? writer
-                                  ->add_sidecar_base_reference(
-                                      *payload.impl_
-                                           ->source)
-                            : writer->reuse_if_clean(
-                                  *payload.impl_->proof,
-                                  payload.impl_->proof
-                                      ->mutation_epoch());
+                            ? add_autosave_base_reference(
+                                  *payload.impl_->source)
+                        : rewrite ? writer->copy_chunk_verbatim(*payload.impl_->reader, *payload.impl_->source)
+                                  : writer->reuse_if_clean(
+                                        *payload.impl_->proof,
+                                        payload.impl_->proof
+                                            ->mutation_epoch());
                     if (!result) {
                         return result;
                     }
-                    ++report.reused_chunks;
+                    if (rewrite)
+                        ++report.rewritten_chunks;
+                    else
+                        ++report.reused_chunks;
                     continue;
                 }
-                const ChunkKey key{
-                    .fourcc = fourcc,
-                    .instance_uuid = uuid,
-                };
                 // Owned staged bytes go through write_chunk (container zstd;
                 // begin_chunk is Stored-streaming only). File-backed sources
                 // without a clean proof are copied stored-byte-verbatim so a
@@ -4646,11 +5417,14 @@ namespace lfs::io::project {
                 // and chunk_version; those are correct for an unchanged
                 // payload. Counted as rewritten_chunks because stored bytes
                 // are physically rewritten.
-                if (payload.impl_->owned) {
+                if (payload.impl_->owned || payload.impl_->prepared) {
                     const auto options =
                         lazy_binary_options(fourcc, payload.size());
-                    if (auto written = writer->write_chunk(
-                            key, payload.impl_->owned_bytes, options);
+                    const PreparedChunk* ready = prepared.contains(key)
+                                                     ? prepared.at(key).get()
+                                                     : payload.impl_->prepared.get();
+                    if (auto written = ready ? writer->write_prepared_chunk(key, *ready)
+                                             : writer->write_chunk(key, payload.impl_->owned_bytes, options);
                         !written) {
                         return written;
                     }
@@ -4709,7 +5483,8 @@ namespace lfs::io::project {
         }
         for (const auto& [key, chunk] : encoded) {
             if (auto result =
-                    writer->write_chunk(key, chunk.bytes, chunk.options);
+                    prepared.contains(key) ? writer->write_prepared_chunk(key, *prepared.at(key))
+                                           : writer->write_chunk(key, chunk.bytes, chunk.options);
                 !result) {
                 return std::move(result).error();
             }
@@ -4750,6 +5525,8 @@ namespace lfs::io::project {
         }
 
         impl_->project = std::move(*staged_project);
+        if (staged_references)
+            impl_->references = std::move(*staged_references);
         impl_->content_hashes = std::move(hashes);
         if (auto refreshed = impl_->refresh_source_rows(*normalized);
             !refreshed) {
@@ -4759,6 +5536,11 @@ namespace lfs::io::project {
         report.commit_uuid = impl_->source_reader->commit().commit_uuid;
         report.snapshot_uuid = impl_->source_reader->commit().snapshot_uuid;
         return report;
+    } catch (const std::exception& error) {
+        // LFS-CENSUS-OK(empty-catch): serialization failures settle the save Result before publication.
+        const bool exhausted = dynamic_cast<const std::bad_alloc*>(&error) || dynamic_cast<const std::length_error*>(&error);
+        return fail<ProjectDocumentSaveReport>(exhausted ? lfs::ErrorCode::ResourceExhausted : lfs::ErrorCode::InvalidArgument,
+                                               "The project could not be serialized.", error.what(), "project.save");
     }
 
     lfs::Result<ProjectDocumentSaveReport>
@@ -4793,7 +5575,7 @@ namespace lfs::io::project {
                 lfs::ErrorCode::Unsupported,
                 "This project cannot be saved under another name by the current writer.",
                 impl_->missing_opaque_preservation_capability
-                    ? "opaque rows lack required writer capability bit 5"
+                    ? "opaque rows lack safe preservation support"
                     : "retained JSON fields lack required writer capability bit 6",
                 "commit.required_writer_capabilities");
         }
@@ -4804,9 +5586,15 @@ namespace lfs::io::project {
         if (!impl_->source_path) {
             return save(*normalized, options);
         }
-        if (*impl_->source_path == *normalized) {
+        std::error_code source_error;
+        const bool source_missing =
+            !detail::project_fs::exists(*impl_->source_path, source_error) && !source_error;
+        if (*impl_->source_path == *normalized && !source_missing) {
             return save(*normalized, options);
         }
+        // Retain the unlinked file for both staging and rollback. Lazy and
+        // opaque chapters may have no in-memory representation.
+        const auto retained_source = source_missing ? impl_->source_reader : nullptr;
 
         const auto original_project_uuid =
             impl_->project_uuid;
@@ -4814,6 +5602,23 @@ namespace lfs::io::project {
             options.save_as_project_uuid.is_nil()
                 ? original_project_uuid
                 : options.save_as_project_uuid;
+        // Leave out of the copy the checkpoint that a save in place would
+        // replace. save() cannot find the source's scene once the copy has its
+        // own project UUID, and dropping a copied checkpoint leaves dead bytes.
+        auto excluded_checkpoints = options.save_as_excluded_checkpoints;
+        auto keep_all = impl_->keep_all_checkpoints(options);
+        if (!keep_all)
+            return std::move(keep_all).error();
+        if (!*keep_all) {
+            auto bound = bound_checkpoint_uuid();
+            if (!bound)
+                return std::move(bound).error();
+            auto superseded = impl_->superseded_checkpoint(*bound);
+            if (!superseded)
+                return std::move(superseded).error();
+            if (*superseded)
+                excluded_checkpoints.push_back((*superseded)->instance_uuid);
+        }
 
         std::optional<detail::WriterLock>
             destination_lock;
@@ -4899,7 +5704,7 @@ namespace lfs::io::project {
             .private_staging = true,
             .progress = options.save_as_progress,
             .cancel = options.save_as_cancel,
-            .excluded_checkpoints = options.save_as_excluded_checkpoints,
+            .excluded_checkpoints = excluded_checkpoints,
         };
         const auto source_autosave =
             autosave_sidecar_path(original_path);
@@ -4920,7 +5725,63 @@ namespace lfs::io::project {
         }
 
         lfs::Result<void> compacted;
-        if (preserve_source_autosave) {
+        if (retained_source) {
+            compacted = [&]() -> lfs::Result<void> {
+                auto created = ProjectWriter::create(
+                    temporary, CreateOptions{
+                                   .project_uuid = save_as_project_uuid,
+                                   .file_uuid = file_uuid,
+                                   .creation_time_unix_ns = compaction_options.creation_time_unix_ns,
+                                   .disk_reserve_bytes = options.disk_reserve_bytes,
+                               });
+                if (!created) {
+                    return lfs::Result<void>::failure(std::move(created).error());
+                }
+                const auto& head = retained_source->commit();
+                if (auto planned = created->plan_commit(CommitOptions{
+                        .kind = CommitKind::Compaction,
+                        .commit_uuid = compaction_options.commit_uuid,
+                        .snapshot_uuid = compaction_options.snapshot_uuid,
+                        .wallclock_unix_ns = compaction_options.wallclock_unix_ns,
+                        .min_reader_version = head.min_reader_version,
+                        .min_safe_writer_version = head.min_safe_writer_version,
+                        .extra_reader_capabilities = head.required_reader_capabilities,
+                        .extra_writer_capabilities = head.required_writer_capabilities,
+                    });
+                    !planned) {
+                    return planned;
+                }
+                const auto keep_row = [&excluded_checkpoints](const ChunkInfo& row) {
+                    return row.is_live() &&
+                           !(row.key.fourcc == FOURCC_CKPT &&
+                             std::ranges::find(excluded_checkpoints, row.key.instance_uuid) !=
+                                 excluded_checkpoints.end());
+                };
+                std::uint64_t planned_bytes = 0;
+                for (const auto& row : retained_source->chunks() | std::views::filter(keep_row)) {
+                    auto total = checked_add(planned_bytes, row.stored_bytes, "save.preflight_bytes");
+                    if (!total) {
+                        return lfs::Result<void>::failure(std::move(total).error());
+                    }
+                    planned_bytes = *total;
+                }
+                if (auto preflight = created->preflight(planned_bytes); !preflight) {
+                    return preflight;
+                }
+                for (const auto& row : retained_source->chunks() | std::views::filter(keep_row)) {
+                    if (options.save_as_cancel && options.save_as_cancel()) {
+                        return fail<void>(lfs::ErrorCode::Cancelled,
+                                          "Project compaction was canceled.",
+                                          "the caller requested cancellation while copying payloads",
+                                          "compaction.cancel");
+                    }
+                    if (auto copied = created->copy_chunk_verbatim(*retained_source, row); !copied) {
+                        return copied;
+                    }
+                }
+                return created->commit();
+            }();
+        } else if (preserve_source_autosave) {
             // The sidecar belongs to the original project and must remain
             // available there. Save As uses the live document below, so
             // compact a private copy of the master without touching either
@@ -4946,7 +5807,7 @@ namespace lfs::io::project {
             compacted = ProjectWriter::compact_to(
                 original_path, temporary, compaction_options);
         }
-        if (!compacted &&
+        if (!retained_source && !compacted &&
             compacted.error().code() == lfs::ErrorCode::Unavailable) {
             // Save As is read-only on the original and may proceed while
             // another process holds its writer lock. In that case, first
@@ -4979,7 +5840,8 @@ namespace lfs::io::project {
                 const std::filesystem::path& source,
                 const lfs::core::Uuid& project_uuid,
                 const auto& preserved_dirty,
-                const auto& preserved_normalized_source_keys)
+                const auto& preserved_normalized_source_keys,
+                std::shared_ptr<ProjectReader> reader = {})
             -> lfs::Result<void> {
             auto rebound_project = impl_->project;
             if (auto updated =
@@ -5033,7 +5895,8 @@ namespace lfs::io::project {
             extract_dirty(
                 impl_->sfm_observations, dirty_sfm_observations,
                 FOURCC_SFMO);
-            auto refreshed = impl_->refresh_source_rows(source);
+            auto refreshed = impl_->refresh_source_rows(
+                source, {}, std::move(reader));
             if (!refreshed) {
                 for (auto& [uuid, payload] : dirty_checkpoints) {
                     impl_->checkpoints.insert_or_assign(
@@ -5098,7 +5961,8 @@ namespace lfs::io::project {
                 original_path,
                 original_project_uuid,
                 original_dirty,
-                original_normalized_source_keys);
+                original_normalized_source_keys,
+                retained_source);
         };
 
         if (auto rebound =
@@ -5253,14 +6117,39 @@ namespace lfs::io::project {
     stage_scene_graph(const SceneGraphChapter& chapter,
                       lfs::core::Scene& target,
                       const ScenePayloadResolver& resolver,
-                      bool payload_units_only);
+                      bool payload_units_only,
+                      const std::unordered_set<lfs::core::Uuid>* selected_payload_nodes);
+
+    bool ProjectDocument::has_deferred_collision_payloads() const {
+        return std::ranges::any_of(impl_->deferred_geometry_keys,
+                                   [](const auto& key) { return key.fourcc == FOURCC_COLV; });
+    }
+
+    lfs::Result<void> ProjectDocument::preload_collision_payloads(const std::function<bool()>& canceled) {
+        auto nodes = impl_->scene_graph.nodes();
+        if (!nodes)
+            return lfs::Status::failure(std::move(nodes).error());
+        for (const auto& node : *nodes) {
+            if (canceled && canceled())
+                return fail<void>(lfs::ErrorCode::Cancelled, "Project opening was cancelled.",
+                                  "Collision payload preparation was cancelled", "COLV");
+            if (!node.collision)
+                continue;
+            auto payload = impl_->resolve_collision(*node.collision);
+            if (!payload)
+                return lfs::Status::failure(std::move(payload).error());
+        }
+        return {};
+    }
 
     lfs::Result<std::unique_ptr<lfs::core::Scene>>
     ProjectDocument::stage_shell(
         lfs::core::Scene& destination) const {
         auto shell =
             stage_scene_shell(
-                impl_->scene_graph, destination, impl_->sfm_observation_source());
+                impl_->scene_graph, destination, impl_->sfm_observation_source(),
+                [this](const lfs::core::Uuid& uuid) { return impl_->resolve_collision(uuid); },
+                [this](const lfs::core::Uuid& uuid) { return resolve_camera_mask(uuid); });
         if (!shell) {
             return std::move(shell).error();
         }
@@ -5285,6 +6174,29 @@ namespace lfs::io::project {
         const ScenePayloadResolver& external_payloads,
         lfs::core::SplatTensorAllocator splat_allocator,
         std::function<void(std::size_t, std::size_t)> payload_progress) const {
+        return stage_hydration_filtered(
+            destination, external_payloads, std::move(splat_allocator),
+            std::move(payload_progress), std::nullopt);
+    }
+
+    lfs::Result<ProjectHydrationPlan>
+    ProjectDocument::stage_payload_hydration_for_nodes(
+        lfs::core::Scene& destination,
+        std::span<const lfs::core::Uuid> node_uuids,
+        lfs::core::SplatTensorAllocator splat_allocator,
+        std::function<void(std::size_t, std::size_t)> payload_progress) const {
+        return stage_hydration_filtered(
+            destination, {}, std::move(splat_allocator),
+            std::move(payload_progress), node_uuids);
+    }
+
+    lfs::Result<ProjectHydrationPlan>
+    ProjectDocument::stage_hydration_filtered(
+        lfs::core::Scene& destination,
+        const ScenePayloadResolver& external_payloads,
+        lfs::core::SplatTensorAllocator splat_allocator,
+        std::function<void(std::size_t, std::size_t)> payload_progress,
+        std::optional<std::span<const lfs::core::Uuid>> node_uuids) const {
         const auto hydration_started =
             std::chrono::steady_clock::now();
         double splat_read_ms = 0.0;
@@ -5298,8 +6210,17 @@ namespace lfs::io::project {
                     .count();
             };
         try {
+            const bool scoped = node_uuids.has_value();
+            std::unordered_set<lfs::core::Uuid> selected_nodes;
+            if (node_uuids) {
+                selected_nodes.insert(node_uuids->begin(), node_uuids->end());
+            }
+            const auto selected = [&](const lfs::core::Uuid& uuid) {
+                return !scoped || selected_nodes.contains(uuid);
+            };
             std::map<ChunkKey, Hash128, ChunkKeyLess>
-                hashes;
+                hashes = scoped ? impl_->content_hashes
+                                : std::map<ChunkKey, Hash128, ChunkKeyLess>{};
             std::unordered_map<
                 lfs::core::Uuid,
                 std::unique_ptr<lfs::core::SplatData>>
@@ -5318,12 +6239,13 @@ namespace lfs::io::project {
                 staged_meshes;
 
             const auto deferred_count =
-                [this](const Fourcc fourcc) {
+                [this, &selected](const Fourcc fourcc) {
                     return static_cast<std::size_t>(
                         std::ranges::count_if(
                             impl_->deferred_geometry_keys,
-                            [fourcc](const ChunkKey& key) {
-                                return key.fourcc == fourcc;
+                            [fourcc, &selected](const ChunkKey& key) {
+                                return key.fourcc == fourcc &&
+                                       selected(key.instance_uuid);
                             }));
                 };
             const auto read_deferred =
@@ -5358,6 +6280,9 @@ namespace lfs::io::project {
                 impl_->splats.size() + deferred_count(FOURCC_SPLT);
             for (const auto& [uuid, payload] :
                  impl_->splats) {
+                if (!selected(uuid)) {
+                    continue;
+                }
                 const ChunkKey key{
                     .fourcc = FOURCC_SPLT,
                     .instance_uuid = uuid,
@@ -5381,7 +6306,8 @@ namespace lfs::io::project {
                     uuid, std::move(*materialized));
             }
             for (const auto& key : impl_->deferred_geometry_keys) {
-                if (key.fourcc != FOURCC_SPLT) {
+                if (key.fourcc != FOURCC_SPLT ||
+                    !selected(key.instance_uuid)) {
                     continue;
                 }
                 if (!impl_->source_reader) {
@@ -5439,11 +6365,24 @@ namespace lfs::io::project {
             if (!bound_checkpoint) {
                 return std::move(bound_checkpoint).error();
             }
+            bool stage_checkpoint = !scoped;
+            if (scoped && bound_checkpoint->has_value()) {
+                auto nodes = impl_->scene_graph.nodes();
+                if (!nodes) {
+                    return std::move(nodes).error();
+                }
+                stage_checkpoint = std::ranges::any_of(
+                    *nodes, [&](const SceneNodeRecord& node) {
+                        return selected_nodes.contains(node.uuid) &&
+                               node.payload && node.payload->fourcc == "CKPT" &&
+                               node.payload->instance_uuid == **bound_checkpoint;
+                    });
+            }
             staged_checkpoint_splats.reserve(
-                bound_checkpoint->has_value() ? 1 : 0);
+                bound_checkpoint->has_value() && stage_checkpoint ? 1 : 0);
             for (const auto& [uuid, payload] :
                  impl_->checkpoints) {
-                if (!bound_checkpoint->has_value() ||
+                if (!stage_checkpoint || !bound_checkpoint->has_value() ||
                     uuid != **bound_checkpoint) {
                     continue;
                 }
@@ -5556,6 +6495,9 @@ namespace lfs::io::project {
                 impl_->point_clouds.size() +
                 deferred_count(FOURCC_PCLD));
             for (auto& [uuid, payload] : impl_->point_clouds) {
+                if (!selected(uuid)) {
+                    continue;
+                }
                 const ChunkKey key{
                     .fourcc = FOURCC_PCLD,
                     .instance_uuid = uuid,
@@ -5574,7 +6516,8 @@ namespace lfs::io::project {
                     uuid, payload.point_cloud());
             }
             for (const auto& key : impl_->deferred_geometry_keys) {
-                if (key.fourcc != FOURCC_PCLD) {
+                if (key.fourcc != FOURCC_PCLD ||
+                    !selected(key.instance_uuid)) {
                     continue;
                 }
                 auto bytes = read_deferred(key);
@@ -5595,6 +6538,9 @@ namespace lfs::io::project {
                 impl_->meshes.size() +
                 deferred_count(FOURCC_MESH));
             for (auto& [uuid, payload] : impl_->meshes) {
+                if (!selected(uuid)) {
+                    continue;
+                }
                 const ChunkKey key{
                     .fourcc = FOURCC_MESH,
                     .instance_uuid = uuid,
@@ -5612,7 +6558,8 @@ namespace lfs::io::project {
                 staged_meshes.emplace(uuid, payload.mesh());
             }
             for (const auto& key : impl_->deferred_geometry_keys) {
-                if (key.fourcc != FOURCC_MESH) {
+                if (key.fourcc != FOURCC_MESH ||
+                    !selected(key.instance_uuid)) {
                     continue;
                 }
                 auto bytes = read_deferred(key);
@@ -5649,20 +6596,25 @@ namespace lfs::io::project {
                 .sequencer = impl_->sequencer,
                 .nodes = impl_->nodes,
                 .metrics = impl_->metrics,
+                .shaders = impl_->shaders,
             };
 
             auto published_refs = references().records();
             if (!published_refs)
                 return std::move(published_refs).error();
-            for (const auto& ref : *published_refs) {
-                if (find_dataset_source(ref.uuid) && ref.kind == "environment_map") {
-                    auto asset = materialize_embedded_asset(ref.uuid, "lfsenv");
-                    if (!asset)
-                        return std::move(asset).error();
+            if (!scoped) {
+                for (const auto& ref : *published_refs) {
+                    if (find_dataset_source(ref.uuid) && ref.kind == "environment_map") {
+                        auto asset = materialize_embedded_asset(ref.uuid, "lfsenv");
+                        if (!asset)
+                            return std::move(asset).error();
+                    }
                 }
             }
             ScenePayloadResolver resolver;
+            resolver.camera_mask = [this](const lfs::core::Uuid& uuid) { return resolve_camera_mask(uuid); };
             resolver.sfm_observations = impl_->sfm_observation_source();
+            resolver.collision = [this](const lfs::core::Uuid& uuid) { return impl_->resolve_collision(uuid); };
             resolver.splat =
                 [&staged_splats,
                  &staged_checkpoint_splats,
@@ -5805,44 +6757,49 @@ namespace lfs::io::project {
                 return external_payloads.mesh(binding);
             };
 
-            bool payload_units_only = false;
-            for (const auto* node : destination.getNodes()) {
-                if (!node) {
-                    continue;
-                }
-                auto found = impl_->scene_graph.find(node->uuid);
-                if (found && found->has_value()) {
-                    payload_units_only = true;
-                    break;
+            bool payload_units_only = scoped;
+            if (!scoped) {
+                for (const auto* node : destination.getNodes()) {
+                    if (!node) {
+                        continue;
+                    }
+                    auto found = impl_->scene_graph.find(node->uuid);
+                    if (found && found->has_value()) {
+                        payload_units_only = true;
+                        break;
+                    }
                 }
             }
             auto staged_scene = stage_scene_graph(
                 impl_->scene_graph, destination, resolver,
-                payload_units_only);
+                payload_units_only, scoped ? &selected_nodes : nullptr);
             if (!staged_scene) {
                 return std::move(staged_scene).error();
             }
-            auto nodes = impl_->scene_graph.nodes();
-            if (!nodes) {
-                return std::move(nodes).error();
+            SelectionHydrationReport selection_report;
+            if (!scoped) {
+                auto nodes = impl_->scene_graph.nodes();
+                if (!nodes) {
+                    return std::move(nodes).error();
+                }
+                std::vector<lfs::core::Uuid> selection_owner_uuids;
+                selection_owner_uuids.reserve(nodes->size());
+                for (const auto& node : *nodes) {
+                    selection_owner_uuids.push_back(node.uuid);
+                }
+                auto staged_selection =
+                    stage_selection_chapter(
+                        impl_->selection, **staged_scene,
+                        selection_owner_uuids);
+                if (!staged_selection) {
+                    return std::move(staged_selection).error();
+                }
+                selection_report =
+                    std::move(staged_selection->report);
+                (*staged_scene)
+                    ->installRestoreSelectionState(
+                        std::move(staged_selection->state));
             }
-            std::vector<lfs::core::Uuid> selection_owner_uuids;
-            selection_owner_uuids.reserve(nodes->size());
-            for (const auto& node : *nodes) {
-                selection_owner_uuids.push_back(node.uuid);
-            }
-            auto staged_selection =
-                stage_selection_chapter(
-                    impl_->selection, **staged_scene,
-                    selection_owner_uuids);
-            if (!staged_selection) {
-                return std::move(staged_selection).error();
-            }
-            auto selection_report =
-                std::move(staged_selection->report);
-            (*staged_scene)
-                ->installRestoreSelectionState(
-                    std::move(staged_selection->state));
             encode_staged_splat_shN(**staged_scene);
 
             auto plan =

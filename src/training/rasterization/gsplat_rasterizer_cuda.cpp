@@ -8,11 +8,12 @@
 #include "core/cuda_error.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
-#include "core/sh_layout.hpp"
+#include "core/splat_exportable_storage.hpp"
 #include "core/tensor/backend/cuda/runtime/cuda_stream_context.hpp"
 #include "gsplat/GeometryFeatures.h"
 #include "gsplat/Ops.h"
 #include "lfs/training/ops/registry.hpp"
+#include "lfs/training/splat_dilation.hpp"
 #include "lfs/training/vram_ledger.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/grad_alpha.hpp"
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <format>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 
@@ -100,7 +102,6 @@ namespace lfs::training {
             core::Tensor camera_rays;
             core::Tensor geometry_bg;
             core::Tensor geometry_bg_image;
-            core::Tensor shN_dequant;
         };
 
         struct CudaGsplatState : lfs::gpu_ops::BackendState {
@@ -223,34 +224,18 @@ namespace lfs::training {
             const float* scales_ptr = scales.ptr<float>();
             const float* quats_ptr = quats.ptr<float>();
             const float* sh0_ptr = sh0.ptr<float>();
-            // gsplat is float-native — dequant q16 shN into a temporary float4
-            // buffer (does not mutate resident storage). FastGS path decodes in-registers.
-            core::Tensor shN_dequant_temp;
             const float* shN_ptr = nullptr;
+            const float* sh_value_bounds = nullptr;
+            core::Tensor shN_value_bounds;
             if (sh_degree > 0 && shN.is_valid() && shN.numel() > 0) {
                 if (params.sh.storage == lfs::gpu_ops::ShStorage::Q16 &&
                     splats.sh_value_bounds.is_valid()) {
-                    const auto n_prims = static_cast<std::size_t>(splats.means.shape()[0]);
-                    const auto rest =
-                        static_cast<std::uint32_t>(params.sh.layout_bases - 1);
-                    const auto n_floats = core::sh_swizzled_float_count(n_prims, rest);
-                    auto& dequant = caches.shN_dequant;
-                    if (!dequant.is_valid() || dequant.numel() < n_floats) {
-                        dequant = core::Tensor::empty(
-                            core::TensorShape({n_floats}), core::Device::GPU,
-                            core::DataType::Float32);
-                    }
-                    if (dequant.stream() != fwd_stream) {
-                        dequant.set_stream(fwd_stream);
-                    }
-                    shN_dequant_temp = dequant;
-                    training_sh_ops().decode_q16(
-                        splats.shN,
-                        splats.sh_value_bounds,
-                        shN_dequant_temp,
-                        n_prims,
-                        rest);
-                    shN_ptr = shN_dequant_temp.ptr<float>();
+                    // SH evaluation and its backward read the q16 codes with their block bounds.
+                    shN_value_bounds = splats.sh_value_bounds;
+                    shN_value_bounds.sync_to_stream(fwd_stream);
+                    shN_ptr = static_cast<const float*>(core::resolve_exportable_device_ptr(shN));
+                    sh_value_bounds = static_cast<const float*>(
+                        core::resolve_exportable_device_ptr(shN_value_bounds));
                 } else {
                     if (shN.dtype() != core::DataType::Float32) {
                         LOG_ERROR(
@@ -267,6 +252,14 @@ namespace lfs::training {
             // Background color and image pointers
             // bg_color and bg_image are mutually exclusive - use one or the other
             const bool use_bg_image = bg_image.is_valid() && !bg_image.is_empty();
+            // The kernels read the background with the strides of the rendered region.
+            if (use_bg_image &&
+                (bg_image.ndim() != 3 || bg_image.shape()[0] != 3 || bg_image.shape()[1] != image_height ||
+                 bg_image.shape()[2] != image_width)) {
+                throw std::runtime_error(std::format(
+                    "gsplat_rasterize_forward: background image {} does not match the {}x{} render",
+                    bg_image.shape().str(), image_width, image_height));
+            }
             const float* bg_color_ptr = nullptr;
             const float* bg_image_ptr = nullptr;
 
@@ -282,7 +275,7 @@ namespace lfs::training {
             }
 
             // Settings
-            constexpr float eps2d = 0.3f;
+            const float eps2d = antialiased ? kMipFilterDilation : kSplatDilation;
             constexpr float near_plane = 0.01f;
             constexpr float far_plane = 10000.0f;
             constexpr float radius_clip = 0.0f;
@@ -450,7 +443,8 @@ namespace lfs::training {
             const size_t depths_size = align(C * N * sizeof(float));
             const size_t dirs_size = (sh_degree > 0) ? align(C * N * 3 * sizeof(float)) : 0;
             const size_t conics_size = align(C * N * 3 * sizeof(float));
-            const size_t compensations_size = calc_compensations ? align(C * N * sizeof(float)) : 0;
+            // The mip filter writes the compensations and, after them, the dilations.
+            const size_t compensations_size = calc_compensations ? align(2 * C * N * sizeof(float)) : 0;
             const size_t tiles_per_gauss_size = align(C * N * sizeof(int32_t));
             const size_t tile_offsets_size =
                 align((C * num_tiles_y * num_tiles_x + 1u) * sizeof(int32_t));
@@ -486,8 +480,10 @@ namespace lfs::training {
             auto* conics_ptr_out = reinterpret_cast<float*>(ptr);
             ptr += conics_size;
             float* compensations_ptr_out = nullptr;
+            float* dilations_ptr_out = nullptr;
             if (calc_compensations) {
                 compensations_ptr_out = reinterpret_cast<float*>(ptr);
+                dilations_ptr_out = compensations_ptr_out + C * N;
                 ptr += compensations_size;
             }
             auto* tiles_per_gauss_ptr = reinterpret_cast<int32_t*>(ptr);
@@ -533,6 +529,7 @@ namespace lfs::training {
                 .tile_offsets = tile_offsets_ptr_out,
                 .last_ids = last_ids_ptr_out,
                 .compensations = compensations_ptr_out,
+                .dilations = dilations_ptr_out,
                 .isect_ids = nullptr,
                 .flatten_ids = nullptr,
                 .n_isects = 0};
@@ -574,7 +571,7 @@ namespace lfs::training {
                 tangential_ptr,
                 thin_prism_ptr,
                 result,
-                fwd_stream);
+                fwd_stream, sh_value_bounds);
             // isect_ids / flatten_ids are borrowed from the owner-held VMM cache —
             // never transfer ownership or free on error paths.
 
@@ -622,7 +619,7 @@ namespace lfs::training {
 
             // Build context for backward - store raw pointers
             GsplatRasterizeContext ctx;
-            if (channels == 8) {
+            if (channels == 8 || params.camera_rays) {
                 auto& rays = caches.camera_rays;
                 const core::TensorShape shape{H, W, 3UL};
                 if (!rays.is_valid() || rays.shape() != shape)
@@ -644,6 +641,7 @@ namespace lfs::training {
             ctx.tile_offsets_ptr = tile_offsets_ptr_out;
             ctx.last_ids_ptr = last_ids_ptr_out;
             ctx.compensations_ptr = compensations_ptr_out;
+            ctx.dilations_ptr = dilations_ptr_out;
 
             // Borrowed owner-held VMM pointers (valid through backward; do not free)
             ctx.isect_ids_ptr = result.isect_ids;
@@ -659,10 +657,10 @@ namespace lfs::training {
             ctx.scales = scales;
             ctx.opacities = opacities;
             ctx.sh0 = sh0;
-            // backward calls ctx.shN.ptr<float>(). When resident shN is q16
-            // (Float16 bit-patterns), the forward dequant temp is the float4 buffer
-            // the kernels actually read — must save that, not the raw codes.
-            ctx.shN = shN_dequant_temp.is_valid() ? shN_dequant_temp : shN;
+            ctx.shN = shN;
+            ctx.shN_value_bounds = shN_value_bounds;
+            ctx.shN_ptr = shN_ptr;
+            ctx.shN_bounds_ptr = sh_value_bounds;
 
             // Store camera pointers
             ctx.world_view_transform = std::move(world_view_transform);
@@ -750,7 +748,7 @@ namespace lfs::training {
         const cudaStream_t stream = core::getCurrentCUDAStream();
         core::bridgeStreams(ctx.stream, stream);
         for (const auto* input : std::initializer_list<const core::Tensor*>{&grad_image, &grad_alpha, &ctx.means, &ctx.quats,
-                                                                            &ctx.scales, &ctx.opacities, &ctx.sh0, &ctx.shN,
+                                                                            &ctx.scales, &ctx.opacities, &ctx.sh0, &ctx.shN, &ctx.shN_value_bounds,
                                                                             &ctx.bg_image, &ctx.bg_color, &ctx.world_view_transform, &pixel_error_map, &edge_weight_map}) {
             if (input->is_valid())
                 input->sync_to_stream(stream);
@@ -788,7 +786,8 @@ namespace lfs::training {
             size_t v_quats_size = align(N * 4 * sizeof(float));
             size_t v_scales_size = align(N * 3 * sizeof(float));
             size_t v_opacities_size = align(N * sizeof(float));
-            size_t v_sh_coeffs_size = align(N * K * 3 * sizeof(float));
+            // 64-bit product: N * K * 3 passes 2^32 at 89.5M Gaussians with K = 16 (SH degree 3).
+            size_t v_sh_coeffs_size = align(static_cast<size_t>(N) * K * 3 * sizeof(float));
 
             size_t total_bwd_size = v_render_colors_size + v_render_alphas_size +
                                     v_means_size + v_quats_size + v_scales_size +
@@ -931,7 +930,7 @@ namespace lfs::training {
                 ctx.scales.ptr<float>(),
                 ctx.opacities.ptr<float>(),
                 ctx.sh0.ptr<float>(),
-                (ctx.sh_degree > 0 && ctx.shN.is_valid() && ctx.shN.numel() > 0) ? ctx.shN.ptr<float>() : nullptr,
+                ctx.shN_ptr,
                 ctx.sh_degree,
                 ctx.sh_layout_degree,
                 bg_color_ptr,
@@ -971,6 +970,7 @@ namespace lfs::training {
                 ctx.means2d_ptr,
                 ctx.depths_ptr,
                 ctx.compensations_ptr,
+                ctx.dilations_ptr,
                 v_render_colors_ptr,
                 v_render_alphas_ptr,
                 v_means_ptr,
@@ -979,10 +979,12 @@ namespace lfs::training {
                 v_opacities_ptr,
                 v_sh_coeffs_ptr,
                 densification_info_ptr,
+                // Error row of the [2, N] densification statistics.
+                densification_info_ptr != nullptr ? densification_info_ptr + densification.shape()[1] : nullptr,
                 pixel_error_map_ptr,
                 edge_weight_map_ptr,
                 edge_score_out_ptr,
-                stream, ctx.batches, ctx.tiles_per_gauss_ptr);
+                stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
 
@@ -1108,7 +1110,6 @@ namespace lfs::training {
         caches.image_chw = {};
         caches.alpha_chw = {};
         caches.depth_chw = {};
-        caches.shN_dequant = {};
         caches.camera_rays = {};
         caches.geometry_bg = {};
         caches.geometry_bg_image = {};

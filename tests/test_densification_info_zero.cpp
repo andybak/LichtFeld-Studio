@@ -8,7 +8,6 @@
 #include "core/tensor.hpp"
 #include "cuda_backend_test.hpp"
 #include "training/kernels/mcmc_kernels.hpp"
-#include "training/kernels/mrnf_kernels.hpp"
 
 #include <algorithm>
 #include <gtest/gtest.h>
@@ -37,39 +36,6 @@ namespace {
 
 class DensificationInfoZeroTest : public lfs::test::CudaBackendTest {};
 
-TEST_F(DensificationInfoZeroTest, MrnfFoldKeepsVisibilityAndMaxesErrorAcrossSteps) {
-    constexpr size_t N = 8;
-    auto refine_max = Tensor::zeros({N}, Device::GPU);
-    std::vector<float> visibility(N, 0.f);
-    std::vector<float> error_max(N, 0.f);
-
-    const std::vector<std::pair<std::vector<float>, std::vector<float>>> steps = {
-        {{1, 0, 2, 0, 0, 3, 0, 0}, {0.5f, 0, 1.0f, 0, 0, 0.2f, 0, 0}},
-        {{0, 4, 0, 1, 0, 0, 2, 0}, {0.1f, 2.0f, 0, 0.3f, 0, 0, 1.5f, 0}},
-        {{1, 1, 1, 1, 1, 1, 1, 1}, {9, 8, 7, 6, 5, 4, 3, 2}},
-    };
-
-    for (const auto& [visible, error] : steps) {
-        for (size_t i = 0; i < N; ++i) {
-            visibility[i] += visible[i];
-            error_max[i] = std::max(error_max[i], error[i]);
-        }
-        auto info = make_info(visibility, error);
-        mrnf_strategy::launch_fold_densification_error_and_zero(
-            refine_max.ptr<float>(), info.ptr<float>(), N);
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-        const auto info_h = to_host(info);
-        for (size_t i = 0; i < N; ++i) {
-            EXPECT_FLOAT_EQ(info_h[i], visibility[i]) << "visibility row must persist, i=" << i;
-            EXPECT_FLOAT_EQ(info_h[N + i], 0.f) << "error row must be cleared, i=" << i;
-        }
-        const auto refine_h = to_host(refine_max);
-        for (size_t i = 0; i < N; ++i)
-            EXPECT_FLOAT_EQ(refine_h[i], error_max[i]) << "refine i=" << i;
-    }
-}
-
 TEST_F(DensificationInfoZeroTest, McmcMaxMatchesMultiStepReference) {
     constexpr size_t N = 6;
     auto err_max = Tensor::zeros({N}, Device::GPU);
@@ -88,6 +54,7 @@ TEST_F(DensificationInfoZeroTest, McmcMaxMatchesMultiStepReference) {
 
         mcmc::launch_max_error_and_zero_densification(
             err_max.ptr<float>(),
+            info.ptr<float>() + N,
             info.ptr<float>(),
             N);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -105,4 +72,21 @@ TEST_F(DensificationInfoZeroTest, McmcMaxMatchesMultiStepReference) {
     for (size_t i = 0; i < N; ++i) {
         EXPECT_FLOAT_EQ(a[i], err_ref[i]) << "error max i=" << i;
     }
+}
+
+TEST_F(DensificationInfoZeroTest, McmcMaxFoldsAnErrorRowWithoutWeights) {
+    constexpr size_t N = 5;
+    const std::vector<float> first = {0.5f, 0.f, 2.f, 1.f, 0.25f};
+    const std::vector<float> second = {0.1f, 3.f, 1.f, 1.5f, 0.f};
+    auto err_max = Tensor::zeros({N}, Device::CUDA);
+    for (const auto* row : {&first, &second}) {
+        auto error = Tensor::from_vector(*row, {N}, Device::CUDA);
+        mcmc::launch_max_error_and_zero_densification(err_max.ptr<float>(), error.ptr<float>(), nullptr, N);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        for (const float v : to_host(error))
+            EXPECT_FLOAT_EQ(v, 0.f);
+    }
+    const auto folded = to_host(err_max);
+    for (size_t i = 0; i < N; ++i)
+        EXPECT_FLOAT_EQ(folded[i], std::max(first[i], second[i])) << "i=" << i;
 }

@@ -1,5 +1,9 @@
+#include "core/native_fs.hpp"
 #include "core/tensor_backend.hpp"
 #include "dataset_scene_import_internal.hpp"
+#include <cassert>
+#include <mutex>
+#include <unordered_set>
 namespace lfs::training {
     namespace {
         int effectiveMinTrackLengthForLoad(const lfs::core::param::TrainingParameters& params) {
@@ -52,10 +56,78 @@ namespace lfs::training {
             return std::make_shared<lfs::core::PointCloud>(std::move(means), std::move(colors));
         }
 
+        // Mesh colors are linear, the point cloud stores display values: same 2.2 encode as the mesh viewer.
+        std::shared_ptr<lfs::core::PointCloud> pointCloudPreviewFromMesh(const lfs::core::MeshData& mesh) {
+            assert(mesh.vertices.ndim() == 2 && mesh.vertices.size(1) == 3);
+            const auto n = static_cast<size_t>(mesh.vertex_count());
+            auto means = mesh.vertices.cpu().contiguous();
+            auto colors = mesh.has_colors()
+                              ? (mesh.colors.cpu().slice(1, 0, 3).clamp(0.0f, 1.0f).pow(1.0f / 2.2f) * 255.0f + 0.5f)
+                                    .to(lfs::core::DataType::UInt8)
+                                    .contiguous()
+                              : lfs::core::Tensor::full({n, 3}, 255.0f, lfs::core::Device::CPU,
+                                                        lfs::core::DataType::UInt8);
+            assert(colors.size(0) == n && colors.size(1) == 3);
+            return std::make_shared<lfs::core::PointCloud>(std::move(means), std::move(colors));
+        }
+
+        // The init mesh is parsed once, by the import worker or the preview, and kept until training
+        // start converts it; a changed write time means the file was edited in between.
+        class PendingInitMesh {
+        public:
+            void keep(const std::filesystem::path& path, std::shared_ptr<lfs::core::MeshData> mesh) {
+                std::lock_guard lock(mutex_);
+                path_ = path;
+                write_time_ = writeTime(path);
+                mesh_ = std::move(mesh);
+            }
+
+            void clear() { keep({}, nullptr); }
+
+            [[nodiscard]] std::shared_ptr<lfs::core::MeshData> peek(const std::filesystem::path& path) {
+                std::lock_guard lock(mutex_);
+                return matches(path) ? mesh_ : nullptr;
+            }
+
+            [[nodiscard]] std::shared_ptr<lfs::core::MeshData> take(const std::filesystem::path& path) {
+                std::lock_guard lock(mutex_);
+                const bool match = matches(path);
+                auto mesh = std::move(mesh_);
+                return match ? mesh : nullptr;
+            }
+
+        private:
+            [[nodiscard]] bool matches(const std::filesystem::path& path) const {
+                const auto now = writeTime(path);
+                return mesh_ && path == path_ && (!now || now == write_time_);
+            }
+
+            static std::optional<std::filesystem::file_time_type> writeTime(const std::filesystem::path& path) {
+                std::error_code error;
+                const auto time = lfs::core::native_fs::last_write_time(path, error);
+                return error ? std::nullopt : std::optional{time};
+            }
+
+            std::mutex mutex_;
+            std::filesystem::path path_;
+            std::optional<std::filesystem::file_time_type> write_time_;
+            std::shared_ptr<lfs::core::MeshData> mesh_;
+        };
+
+        PendingInitMesh& pendingInitMesh() {
+            static PendingInitMesh pending;
+            return pending;
+        }
+
         lfs::Result<std::shared_ptr<lfs::core::PointCloud>>
-        loadInitReplacementPointCloud(const std::filesystem::path& init_file) {
+        loadInitReplacementPointCloud(const std::filesystem::path& init_file, const bool keep_mesh = false) {
             const auto filename = lfs::core::path_to_utf8(init_file.filename());
             const auto path_utf8 = lfs::core::path_to_utf8(init_file);
+
+            if (const auto pending = keep_mesh ? pendingInitMesh().peek(init_file) : nullptr) {
+                LOG_INFO("Init {} points from mesh vertices of {} (preview)", pending->vertex_count(), filename);
+                return pointCloudPreviewFromMesh(*pending);
+            }
 
             if (isPlainPointCloudPly(init_file)) {
                 auto pc_result = lfs::io::load_ply_point_cloud(init_file);
@@ -75,6 +147,15 @@ namespace lfs::training {
             if (!init_result) {
                 return initFileError(std::format(
                     "Failed to load '{}': {}", path_utf8, init_result.error().format()));
+            }
+
+            if (const auto* mesh_ptr = std::get_if<std::shared_ptr<lfs::core::MeshData>>(&init_result->data);
+                mesh_ptr && *mesh_ptr) {
+                auto preview = pointCloudPreviewFromMesh(**mesh_ptr);
+                if (keep_mesh)
+                    pendingInitMesh().keep(init_file, *mesh_ptr);
+                LOG_INFO("Init {} points from mesh vertices of {} (preview)", preview->size(), filename);
+                return preview;
             }
 
             auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&init_result->data);
@@ -110,8 +191,11 @@ namespace lfs::training {
             const lfs::io::LoadedScene& data,
             const bool verbose) {
             std::shared_ptr<lfs::core::PointCloud> point_cloud;
+            if (!params.init_path.has_value() || params.init_path->empty()) {
+                pendingInitMesh().clear();
+            }
             if (params.init_path.has_value() && !params.init_path->empty()) {
-                auto loaded = loadInitReplacementPointCloud(lfs::core::utf8_to_path(*params.init_path));
+                auto loaded = loadInitReplacementPointCloud(lfs::core::utf8_to_path(*params.init_path), true);
                 if (!loaded) {
                     return lfs::Status::failure(loaded.error());
                 }
@@ -120,10 +204,12 @@ namespace lfs::training {
             } else if (data.point_cloud && data.point_cloud->size() > 0) {
                 point_cloud = data.point_cloud;
             } else {
+                LOG_WARN("No sparse points available; using random initialization with {} points and extent {}",
+                         params.optimization.init_num_pts, params.optimization.init_extent);
+                point_cloud = createRandomPointCloud(params);
                 if (verbose) {
-                    LOG_INFO("No point cloud, using random initialization");
+                    LOG_INFO("Adding {} random points to scene", point_cloud->size());
                 }
-                point_cloud = createRandomPointCloud();
             }
 
             scene.setInitialPointCloud(point_cloud);
@@ -183,9 +269,16 @@ namespace lfs::training {
                         return std::unexpected(std::string(attached.error().user_message()));
                     }
 
-                    const auto& cameras = data.cameras;
+                    auto cameras = data.cameras;
                     const bool hold_out = params.optimization.holds_out_eval_images();
                     const int test_every = params.dataset.test_every;
+                    if (hold_out && !params.resume_checkpoint) {
+                        std::sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
+                            if (lhs->image_name() != rhs->image_name())
+                                return lhs->image_name() < rhs->image_name();
+                            return lhs->uid() < rhs->uid();
+                        });
+                    }
                     size_t train_count = 0;
                     size_t val_count = 0;
                     size_t mask_count = 0;
@@ -202,12 +295,18 @@ namespace lfs::training {
                         }
                     }
 
+                    const std::unordered_set<int> disabled(params.disabled_camera_uids.begin(), params.disabled_camera_uids.end());
+                    const auto add_camera = [&](const auto& camera, auto group) {
+                        const auto id = scene.addCamera(camera->image_name(), group, camera);
+                        if (disabled.contains(camera->uid()))
+                            scene.setCameraTrainingEnabled(id, false);
+                    };
                     const auto cameras_group_id = scene.addGroup("Cameras", dataset_id);
                     const auto train_cameras_id = scene.addCameraGroup(
                         "Training", cameras_group_id, train_count);
                     for (size_t i = 0; i < cameras.size(); ++i) {
                         if (!hold_out || (i % test_every) != 0) {
-                            scene.addCamera(cameras[i]->image_name(), train_cameras_id, cameras[i]);
+                            add_camera(cameras[i], train_cameras_id);
                         }
                     }
                     if (hold_out && val_count > 0) {
@@ -215,7 +314,7 @@ namespace lfs::training {
                             "Validation", cameras_group_id, val_count);
                         for (size_t i = 0; i < cameras.size(); ++i) {
                             if ((i % test_every) == 0) {
-                                scene.addCamera(cameras[i]->image_name(), val_cameras_id, cameras[i]);
+                                add_camera(cameras[i], val_cameras_id);
                             }
                         }
                     }
@@ -458,6 +557,7 @@ namespace lfs::training {
             migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
             if (deleted.is_valid()) {
                 migrated.deleted() = std::move(deleted);
+                migrated.refresh_deleted_count();
             }
             if (densification_info.is_valid()) {
                 migrated._densification_info = std::move(densification_info);
@@ -487,9 +587,8 @@ namespace lfs::training {
         return {};
     }
 
-    std::expected<void, std::string> loadTrainingDataIntoScene(
-        const lfs::core::param::TrainingParameters& params,
-        lfs::core::Scene& scene) {
+    lfs::io::Result<lfs::io::LoadResult> loadTrainingData(
+        const lfs::core::param::TrainingParameters& params) {
 
         auto data_loader = lfs::io::Loader::create();
 
@@ -517,7 +616,12 @@ namespace lfs::training {
             }};
 
         LOG_INFO("Loading dataset from: {}", lfs::core::path_to_utf8(params.dataset.data_path));
-        auto load_result = data_loader->load(params.dataset.data_path, load_options);
+        return data_loader->load(params.dataset.data_path, load_options);
+    }
+
+    std::expected<void, std::string> loadTrainingDataIntoScene(
+        const lfs::core::param::TrainingParameters& params, lfs::core::Scene& scene) {
+        auto load_result = loadTrainingData(params);
         if (!load_result) {
             return std::unexpected(std::format("Failed to load dataset: {}", load_result.error().format()));
         }
@@ -555,6 +659,25 @@ namespace lfs::training {
         lfs::io::LoadResult&& load_result) {
 
         return installLoadedDataset(params, scene, load_result, false);
+    }
+
+    void preloadInitMesh(const lfs::core::param::TrainingParameters& params) {
+        if (!params.init_path.has_value() || params.init_path->empty()) {
+            return;
+        }
+        const auto init_file = lfs::core::utf8_to_path(*params.init_path);
+        if (!lfs::io::is_mesh_file(init_file)) {
+            return;
+        }
+        auto loaded = lfs::io::Loader::create()->load(init_file);
+        if (auto* mesh = loaded ? std::get_if<std::shared_ptr<lfs::core::MeshData>>(&loaded->data) : nullptr;
+            mesh && *mesh) {
+            pendingInitMesh().keep(init_file, std::move(*mesh));
+        }
+    }
+
+    std::shared_ptr<lfs::core::MeshData> takePendingInitMesh(const std::filesystem::path& init_file) {
+        return pendingInitMesh().take(init_file);
     }
 
     lfs::Result<std::shared_ptr<lfs::core::PointCloud>> loadInitialPointCloud(

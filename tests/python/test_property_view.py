@@ -6,6 +6,7 @@ import json
 import math
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +34,7 @@ EXPECTED_NUMBER_ROWS = {
         0,
         100,
         1,
-        1_000_000,
+        2_147_483_647,
         True,
     ),
     "max_cap": (
@@ -149,7 +150,7 @@ EXPECTED_NUMBER_ROWS = {
         "training.tooltip.sh_upgrade_every",
         0,
         100,
-        100,
+        1,
         10_000,
         True,
     ),
@@ -360,6 +361,15 @@ EXPECTED_NUMBER_ROWS = {
         1_000_000.0,
         False,
     ),
+    "init_mesh_resolution": (
+        "training.init.mesh_resolution",
+        "training.tooltip.mesh_resolution",
+        0,
+        128,
+        16,
+        2048,
+        True,
+    ),
     "min_opacity": (
         "training.thresholds.min_opacity",
         "training.tooltip.min_opacity",
@@ -378,22 +388,157 @@ EXPECTED_NUMBER_ROWS = {
         math.inf,
         False,
     ),
-    "sparsify_steps": (
-        "training_params.sparsify_steps",
-        "training.tooltip.sparsify_steps",
+    "popspa_target_count": (
+        "training_params.popspa_target_count",
+        "training.tooltip.popspa_target_count",
         0,
         1_000,
-        1_000,
-        50_000,
+        1,
+        2_147_483_647,
         True,
     ),
-    "init_rho": (
-        "training_params.init_rho",
-        "training.tooltip.init_rho",
-        4,
+    "popspa_first_prune_count": (
+        "training_params.popspa_first_prune_count",
+        "training.tooltip.popspa_first_prune_count",
+        0,
+        1_000,
+        0,
+        2_147_483_647,
+        True,
+    ),
+    "popspa_sparsify_steps": (
+        "training_params.popspa_sparsify_steps",
+        "training.tooltip.popspa_sparsify_steps",
+        0,
+        100,
+        0,
+        2_147_483_647,
+        True,
+    ),
+    "popspa_refine_steps": (
+        "training_params.popspa_refine_steps",
+        "training.tooltip.popspa_refine_steps",
+        0,
+        100,
+        0,
+        2_147_483_647,
+        True,
+    ),
+    "popspa_projection_interval": (
+        "training_params.popspa_projection_interval",
+        "training.tooltip.popspa_projection_interval",
+        0,
+        1,
+        1,
+        2_147_483_647,
+        True,
+    ),
+    "popspa_seed": (
+        "training_params.popspa_seed",
+        "training.tooltip.popspa_seed",
+        0,
+        1,
+        0,
+        2_147_483_647,
+        True,
+    ),
+    "popspa_rho": (
+        "training_params.popspa_rho",
+        "training.tooltip.popspa_rho",
+        8,
+        5e-05,
+        9.999999960041972e-13,
+        1.0,
+        False,
+    ),
+    "popspa_erank_weight": (
+        "training_params.popspa_erank_weight",
+        "training.tooltip.popspa_erank_weight",
+        8,
         0.001,
         0.0,
-        0.01,
+        100.0,
+        False,
+    ),
+    "popspa_thin_scale_weight": (
+        "training_params.popspa_thin_scale_weight",
+        "training.tooltip.popspa_thin_scale_weight",
+        8,
+        0.1,
+        0.0,
+        100.0,
+        False,
+    ),
+    "popspa_erank_epsilon": (
+        "training_params.popspa_erank_epsilon",
+        "training.tooltip.popspa_erank_epsilon",
+        8,
+        1e-08,
+        9.999999960041972e-13,
+        1.0,
+        False,
+    ),
+    "popspa_means_lr": (
+        "training_params.popspa_means_lr",
+        "training.tooltip.popspa_means_lr",
+        8,
+        1.6e-07,
+        0.0,
+        1.0,
+        False,
+    ),
+    "popspa_scales_lr": (
+        "training_params.popspa_scales_lr",
+        "training.tooltip.popspa_scales_lr",
+        8,
+        0.0005,
+        0.0,
+        1.0,
+        False,
+    ),
+    "popspa_opacities_lr": (
+        "training_params.popspa_opacities_lr",
+        "training.tooltip.popspa_opacities_lr",
+        8,
+        0.005,
+        0.0,
+        1.0,
+        False,
+    ),
+    "popspa_quaternions_lr": (
+        "training_params.popspa_quaternions_lr",
+        "training.tooltip.popspa_quaternions_lr",
+        8,
+        0.0001,
+        0.0,
+        1.0,
+        False,
+    ),
+    "popspa_sh0_lr": (
+        "training_params.popspa_sh0_lr",
+        "training.tooltip.popspa_sh0_lr",
+        8,
+        0.00025,
+        0.0,
+        1.0,
+        False,
+    ),
+    "popspa_shn_lr": (
+        "training_params.popspa_shn_lr",
+        "training.tooltip.popspa_shn_lr",
+        8,
+        1.25e-05,
+        0.0,
+        1.0,
+        False,
+    ),
+    "popspa_ssim_weight": (
+        "training_params.popspa_ssim_weight",
+        "training.tooltip.popspa_ssim_weight",
+        8,
+        0.02,
+        0.0,
+        1.0,
         False,
     ),
     "ppisp_controller_lr": (
@@ -418,6 +563,10 @@ EXPECTED_NUMBER_ROWS = {
 
 
 EXPECTED_CHECKBOX_ROWS = {
+    "keep_all_checkpoints": (
+        "training.save.keep_all_checkpoints",
+        "training.tooltip.keep_all_checkpoints",
+    ),
     "use_exposure_correction": (
         "training_params.exposure_correction",
         "training.tooltip.exposure_correction",
@@ -474,6 +623,11 @@ EXPECTED_CHECKBOX_ROWS = {
         "training_params.ppisp_freeze_gaussians",
         "training.tooltip.ppisp_freeze_gaussians",
     ),
+    "pose_opt": ("training_params.pose_opt", "training.tooltip.pose_opt"),
+    "calibration_correction": (
+        "training_params.calibration_correction",
+        "training.tooltip.calibration_correction",
+    ),
     "random": ("training.init.random_init", "training.tooltip.random_init"),
     "enable_eval": (
         "training_params.enable_eval",
@@ -487,9 +641,9 @@ EXPECTED_CHECKBOX_ROWS = {
         "training_params.eval_flip",
         "training.tooltip.eval_flip",
     ),
-    "eval_mask_invert": (
-        "training_params.eval_mask_invert",
-        "training.tooltip.eval_mask_invert",
+    "eval_green_infill": (
+        "training_params.eval_green_infill",
+        "training.tooltip.eval_green_infill",
     ),
 }
 
@@ -548,10 +702,15 @@ EXPECTED_SELECT_ROWS = {
 
 EXPECTED_ADVANCED_IDS = (
     "means_lr_end",
+    "ray_depth_lr",
     "scaling_lr_end",
     "late_lr_anneal",
     "cropbox_lr_scale",
     "cropbox_loss_weight",
+    "crop_to_cropbox",
+    "cropbox_growth_inside",
+    "color_variance_weight",
+    "color_variance_warmup_iters",
     "scale_reg_decay_power",
     "erank_reg",
     "dc_reg",
@@ -562,7 +721,6 @@ EXPECTED_ADVANCED_IDS = (
     "densify_structure_weight",
     "morton_reorder_interval",
     "min_opacity",
-    "growth_grad_threshold",
     "grow_fraction",
     "opacity_decay",
     "scale_decay",
@@ -573,6 +731,9 @@ EXPECTED_ADVANCED_IDS = (
     "max_screen_share",
     "screen_share_penalty",
     "use_edge_map",
+    "ppisp_lr",
+    "ppisp_reg_weight",
+    "ppisp_warmup_steps",
     "ppisp_holdout_appearance",
 )
 
@@ -596,7 +757,6 @@ def _all_rows(lf):
 
 EXPECTED_RENDERED_PROP_IDS = (
     set(property_view.MIGRATED_PROP_IDS) | set(EXPECTED_ADVANCED_IDS)
-    | {"ppisp_lr", "ppisp_reg_weight", "ppisp_warmup_steps"}
 ) - set(property_view.BESPOKE_OR_HIDDEN)
 
 
@@ -604,13 +764,13 @@ def test_full_migration_inventory_and_schema_are_exact(lf):
     assert property_view.NUMBER_PROPS == tuple(EXPECTED_NUMBER_ROWS)
     assert property_view.BOOL_PROPS == tuple(EXPECTED_CHECKBOX_ROWS)
     assert property_view.SELECT_PROPS == tuple(EXPECTED_SELECT_ROWS)
-    assert len(property_view.MIGRATED_PROP_IDS) == 70
-    assert len(set(property_view.MIGRATED_PROP_IDS)) == 70
+    assert len(property_view.MIGRATED_PROP_IDS) == 89
+    assert len(set(property_view.MIGRATED_PROP_IDS)) == 89
 
     group_info = lf.ui.property_group_info("optimization")
     resolved_runs = property_view.resolve_runs(group_info)
     rendered = tuple(prop for run in resolved_runs for prop in run.prop_ids)
-    assert len(EXPECTED_RENDERED_PROP_IDS) == 97  # Backend has a bespoke selector.
+    assert len(EXPECTED_RENDERED_PROP_IDS) == 120  # Backend selector and headline-set select are bespoke.
     assert len(rendered) == len(set(rendered)) == len(EXPECTED_RENDERED_PROP_IDS)
     assert set(rendered) == EXPECTED_RENDERED_PROP_IDS
 
@@ -632,9 +792,10 @@ def test_auto_advanced_roster_and_exclusions_follow_declaration_order(lf):
         "ppisp_controller_activation_step",
         "bg_modulation",
         "headless",
-        "prune_ratio",
         "steps_scaler",
         "eval_mask",
+        "eval_mask_report",
+        "noise_infill_mesh",
     }
 
     future_group = {
@@ -651,13 +812,38 @@ def test_auto_advanced_roster_and_exclusions_follow_declaration_order(lf):
     )
 
 
+def test_registry_placement_groups_auto_rows_and_leaves_new_ones_in_more_parameters(lf):
+    group_info = lf.ui.property_group_info("optimization")
+    resolved = {run.id: run.prop_ids for run in property_view.resolve_runs(group_info)}
+    placed = [
+        prop_id
+        for run_id in property_view.REGISTRY_PLACEMENT
+        for prop_id in resolved[run_id]
+    ]
+    assert resolved["learning_rates_registry"] == (
+        "means_lr_end", "ray_depth_lr", "scaling_lr_end", "late_lr_anneal", "cropbox_lr_scale"
+    )
+    # Crop-at-end has no curated placement and remains in More Parameters.
+    assert sorted(placed) == sorted(set(EXPECTED_ADVANCED_IDS) - {"crop_to_cropbox"})
+    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == ("crop_to_cropbox",)
+
+    future_group = {
+        "properties": [*group_info["properties"], {"id": "future_scalar", "type": "float"}]
+    }
+    resolved = {run.id: run.prop_ids for run in property_view.resolve_runs(future_group)}
+    assert resolved[property_view.AUTO_ADVANCED_RUN_ID] == (
+        "crop_to_cropbox",
+        "future_scalar",
+    )
+
+
 def test_strategy_applicability_filters_auto_rows_and_search(lf):
     group_info = lf.ui.property_group_info("optimization")
     properties = {meta["id"]: meta for meta in group_info["properties"]}
     known_mrnf_only = {
         "means_lr_end",
+        "ray_depth_lr",
         "scaling_lr_end",
-        "growth_grad_threshold",
         "grow_fraction",
         "grow_until_iter",
         "opacity_decay",
@@ -807,6 +993,128 @@ def test_all_number_rows_match_registry_declarations(lf):
             assert prop_info["live_update"] is (prop_id != "opacity_lr")
 
 
+def test_iterations_input_accepts_and_clamps_at_the_trainer_limit(lf):
+    row = next(row for row in _all_rows(lf) if row["id"] == "iterations")
+    params = {"iterations": 30_000}
+    binding = property_view.SectionBinding("training", [row], lambda: params, {}, lambda _: None)
+
+    for text, expected in (("1,000,001", 1_000_001), ("2,147,483,648", 2_147_483_647)):
+        binding.update_draft("iterations", text)
+        assert binding.commit("iterations")
+        assert params["iterations"] == expected
+
+
+@pytest.mark.parametrize("case", ["reject", "locked", "unlocked", "unreachable", "ordinary"])
+def test_iteration_edit_through_the_training_panel(lf, monkeypatch, case):
+    from lfs_plugins.training_panel import TrainingPanel
+
+    params = lf.optimization_params()
+    # Headless bindings use the native default parameter store.
+    monkeypatch.setattr(type(params), "has_params", lambda self: True)
+    fields = ("iterations", "start_refine", "stop_refine", "reset_every", "refine_every",
+              "morton_reorder_interval", "sh_degree_interval", "grow_until_iter",
+              "color_variance_warmup_iters", "steps_scaler")
+
+    def snapshot():
+        return ([params.get(name) for name in fields], params.eval_steps, params.save_steps)
+
+    original, original_eval, original_save = snapshot()
+    panel = TrainingPanel()
+    panel._auto_scale_steps_locked = case != "unlocked"
+    row = next(row for row in _all_rows(lf) if row["id"] == "iterations")
+    binding = property_view.SectionBinding(
+        "training", [row], lambda: params, {}, lambda _: None,
+        value_setter=panel._set_property_view_value,
+    )
+    try:
+        params.iterations = 30_000
+        params.steps_scaler = 1.0
+        params.set("stop_refine", 60_000 if case == "reject" else 15_000)
+        for steps in ("eval", "save"):
+            getattr(params, f"clear_{steps}_steps")()
+            entries = [7_000, 30_000, 60_000] if case == "unreachable" else [7_000, 30_000]
+            for step in entries:
+                getattr(params, f"add_{steps}_step")(step)
+        before = snapshot()
+        target = {"reject": 1_500_000_000, "unreachable": 1_500_000_000, "ordinary": 30_015}.get(case, 2**31 - 1)
+        binding.update_draft("iterations", str(target))
+        if case == "reject":
+            assert not binding.commit("iterations")
+            assert snapshot() == before
+        else:
+            assert binding.commit("iterations")
+            assert params.iterations == target
+            expected = [(7_000 * target + 15_000) // 30_000, target]
+            if case == "ordinary":
+                expected = [7_003, target]
+            elif case == "unlocked":
+                expected = [7_000, 30_000]
+            assert params.eval_steps == expected
+            assert params.save_steps == expected
+            assert not params.validate()
+    finally:
+        if params.steps_scaler != 1.0:
+            params.apply_step_scaling(1.0)
+        for name, value in zip(fields, original):
+            params.set(name, value)
+        for kind, values in (("eval", original_eval), ("save", original_save)):
+            getattr(params, f"clear_{kind}_steps")()
+            for value in values:
+                getattr(params, f"add_{kind}_step")(value)
+
+
+def test_rejected_relock_preserves_panel_and_shows_warmup_error(lf, monkeypatch):
+    from lfs_plugins.training_panel import TrainingPanel
+
+    params = lf.optimization_params()
+    fields = ("iterations", "steps_scaler", "color_variance_warmup_iters", "color_variance_weight")
+    original = [params.get(name) for name in fields]
+    # The headless store exposes the native scaler and validator without a viewer's camera service.
+    def scale_for_cameras(count):
+        assert count == 300
+        params.apply_step_scaling(count / 300)
+
+    notices = []
+    monkeypatch.setattr(type(params), "has_params", lambda self: True)
+    monkeypatch.setattr(type(params), "auto_scale_steps", lambda self, count: scale_for_cameras(count))
+    monkeypatch.setattr(lf, "get_scene", lambda: SimpleNamespace(active_camera_count=300))
+    monkeypatch.setattr(lf.ui, "message_dialog", lambda title, message, style: notices.append((message, style)))
+    panel = TrainingPanel()
+    panel._on_step_scaling_lock_toggle()
+    panel._auto_scaled_for_cameras = 600
+    panel._auto_scale_user_override = True
+    try:
+        for name, value in zip(fields, (60000, 2.0, 59999, 1.0)):
+            params.set(name, value)
+        assert not params.validate()
+        panel._on_step_scaling_lock_toggle()
+        assert not panel._auto_scale_steps_locked
+        assert panel._auto_scaled_for_cameras == 600
+        assert panel._auto_scale_user_override
+        assert [params.get(name) for name in fields] == [60000, 2.0, 59999, 1.0]
+        assert len(notices) == 1
+        assert "color_variance_warmup_iters must be less than iterations" in notices[0][0]
+        assert notices[0][1] == "error"
+    finally:
+        params.set("color_variance_weight", 0.0)
+        params.set("color_variance_warmup_iters", 0)
+        for name, value in zip(fields, original):
+            params.set(name, value)
+
+
+def test_direct_step_scaling_preserves_parameters_on_rejection(lf):
+    params = lf.optimization_params()
+    original = (params.iterations, params.steps_scaler, params.eval_steps, params.save_steps)
+    try:
+        with pytest.raises(ValueError, match="iterations"):
+            params.apply_step_scaling(100_000.0)
+        assert (params.iterations, params.steps_scaler, params.eval_steps, params.save_steps) == original
+    finally:
+        if params.steps_scaler != original[1]:
+            params.apply_step_scaling(1.0)
+            params.steps_scaler = original[1]
+
+
 def test_checkbox_and_select_rows_match_registry_declarations(lf):
     rows = {row["id"]: row for row in _all_rows(lf)}
     params = lf.optimization_params()
@@ -931,8 +1239,8 @@ def test_focused_numeric_sync_preserves_drafts_but_accepts_authoritative_changes
 
 
 @pytest.mark.parametrize("prop_id,section", [
-    ("means_lr", "optimization"), ("use_normal_loss", "normal"),
-    ("use_exposure_correction", "appearance"),
+    ("means_lr", "learning_rates"), ("use_bilateral_grid", "appearance"), ("random", "init"),
+    ("use_normal_loss", "basic_params"), ("use_exposure_correction", "basic_params"),
 ])
 def test_search_ownership_and_advanced_ancestor(prop_id, section):
     run = next(run for spec in property_view.SECTIONS for run in spec.runs if prop_id in run.prop_ids)
@@ -940,20 +1248,22 @@ def test_search_ownership_and_advanced_ancestor(prop_id, section):
         run.id, [{**_number_row(), "id": prop_id}], {prop_id: 0.25}, {}, lambda _binding: None,
         search_accessor=lambda: prop_id,
     )
+    advanced = section != "basic_params"
     assert property_view.section_is_visible((binding,), section)
-    assert property_view.section_is_visible((binding,), "advanced_params") == (section not in {"camera", "appearance"})
-    assert not property_view.section_is_visible((binding,), "basic_params")
+    assert property_view.section_is_visible((binding,), "advanced_params") == advanced
+    assert property_view.section_is_visible((binding,), "basic_params") == (not advanced)
 
 
 @pytest.mark.parametrize("query", ["bilateral", "use_bilateral_grid"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_bilateral_search_keeps_toggle_and_advanced_ancestor_visible(lf, query, enabled):
-    section = next(spec for spec in property_view.SECTIONS if spec.id == "bilateral")
+    section = next(spec for spec in property_view.SECTIONS if spec.id == "appearance")
     group_info = lf.ui.property_group_info("optimization")
     defaults = lf.optimization_params()
+    runs = [run for run in section.runs if run.id in ("bilateral_toggle", "bilateral")]
     params = {
         prop_id: defaults.get(prop_id)
-        for run in section.runs for prop_id in run.prop_ids
+        for run in runs for prop_id in run.prop_ids
     }
     params["use_bilateral_grid"] = enabled
     bindings = [
@@ -969,7 +1279,7 @@ def test_bilateral_search_keeps_toggle_and_advanced_ancestor_visible(lf, query, 
                 enabled if condition == "dep_bilateral" else False
             ),
         )
-        for run in section.runs
+        for run in runs
     ]
 
     records = [record for binding in bindings for record in binding._records()]
@@ -977,7 +1287,7 @@ def test_bilateral_search_keeps_toggle_and_advanced_ancestor_visible(lf, query, 
     assert toggle["checked"] is enabled
     if not enabled or query == "use_bilateral_grid":
         assert [record["id"] for record in records] == ["use_bilateral_grid"]
-    assert property_view.section_is_visible(bindings, "bilateral")
+    assert property_view.section_is_visible(bindings, "appearance")
     assert property_view.section_is_visible(bindings, "advanced_params")
 
 
@@ -1136,7 +1446,7 @@ def test_search_auto_expand_does_not_mutate_collapse_state(monkeypatch):
     assert panel._collapsed == {"losses"}
 
 
-@pytest.mark.parametrize("prop_id,section", [("means_lr", "optimization"), ("use_normal_loss", "normal")])
+@pytest.mark.parametrize("prop_id,section", [("means_lr", "learning_rates"), ("use_bilateral_grid", "appearance")])
 def test_search_opens_advanced_and_restores_collapsed_sections(monkeypatch, prop_id, section):
     from lfs_plugins import training_panel
 
@@ -1324,6 +1634,25 @@ def _run_template_blocks(rml, run_id):
             pos = tag.end()
         blocks.append((opening.group(0), rml[opening.start() : pos]))
     return blocks
+
+
+def test_calibration_correction_row_sits_below_pose_refinement():
+    run_ids = [run.id for run in property_view.RUNS]
+    pose = run_ids.index("pose_opt_toggle")
+    assert run_ids[pose + 1] == "calibration_correction_toggle"
+    pose_run, calibration_run = property_view.RUNS[pose], property_view.RUNS[pose + 1]
+    assert calibration_run.prop_ids == ("calibration_correction",)
+    assert calibration_run.visibility_condition_id == pose_run.visibility_condition_id
+    assert calibration_run.disabled_condition_id == pose_run.disabled_condition_id
+
+    rml = TRAINING_RML.read_text(encoding="utf-8")
+    ((_, pose_block),) = _run_template_blocks(rml, "pose_opt_toggle")
+    ((_, calibration_block),) = _run_template_blocks(rml, "calibration_correction_toggle")
+    pose_end = rml.index(pose_block) + len(pose_block)
+    assert rml[pose_end : rml.index(calibration_block)].strip() == ""
+    assert calibration_block.replace(
+        "pv_calibration_correction_toggle_rows", "pv_pose_opt_toggle_rows"
+    ) == pose_block
 
 
 def test_run_templates_render_every_row_kind_they_contain(lf):

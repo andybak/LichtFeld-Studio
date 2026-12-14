@@ -40,25 +40,27 @@ namespace fast_lfs::rasterization {
         size_t per_primitive_buffers_size = 0;
         size_t per_tile_buffers_size = 0;
         size_t sorted_primitive_indices_size = 0;
+        unsigned char* contributor_masks = nullptr;
+        uint* contributor_positions = nullptr;
+        uint* primitive_touched = nullptr;
+        size_t contributor_storage_size = 0;
         size_t per_instance_sort_scratch_size = 0;
         size_t per_instance_sort_total_size = 0;
+        size_t visible_sort_scratch_size = 0;
+        unsigned tile_sort_key_bytes = 0;
         int n_instances = 0;
         int n_visible = 0;
         int sh_layout_bases = 1;
+        // The forward's dilation factor; the backward differentiates the same kernel.
+        float dilation_scale = 1.0f;
         uint64_t frame_id = 0;
         // The stream all of this context's kernels/allocations are ordered on;
         // releases (sorted indices, arena frame, helper buffers) must use it.
         cudaStream_t stream = nullptr;
-        // Add helper buffer pointers to avoid re-allocation in backward
-        void* grad_mean2d_helper = nullptr;
-        void* grad_conic_helper = nullptr;
-        void* grad_depth_helper = nullptr;
-        void* grad_opacity_helper = nullptr;
-        void* grad_color_helper = nullptr;
         void* primitive_normals = nullptr;
         const uint* primitive_work_indices = nullptr;
-        // Backward-phase allocator retained by the frame context for the
-        // optional normal helper, which is only known at backward dispatch.
+        // Backward-phase allocator for the gradient helpers, which backward_raw
+        // takes from the room the forward reserved for them.
         std::function<char*(size_t)> phase_allocator;
         std::shared_ptr<FastGSPhaseArena> phase_arena;
         // Error handling for OOM / pathological frames
@@ -106,13 +108,29 @@ namespace fast_lfs::rasterization {
 
     void release_forward_context(const ForwardContext& forward_ctx, cudaStream_t completion_stream);
 
+    // Scratch for the work between forward and backward on the context's stream,
+    // carved from the frame's phase slice above the retained forward outputs. The
+    // allocator returns null when the slice cannot grow and lives as long as the
+    // context. Its memory is reused by backward_raw, so nothing allocated from it
+    // may be read after that begins.
+    std::function<char*(size_t)> begin_loss_phase(const ForwardContext& forward_ctx);
+
+    // Read-only device buffers for correctness captures. Their lifetime is the
+    // context lifetime; callers synchronize its stream before reading them.
+    struct ForwardCaptureView {
+        const uint2* tile_ranges;
+        const uint* last_contributors;
+    };
+    ForwardCaptureView forward_capture_view(const ForwardContext& context, int width, int height);
+
     struct BackwardOutputs {
         bool success;
         const char* error_message;
     };
 
     BackwardOutputs backward_raw(
-        float* densification_info_ptr,            // Device pointer [2*N] or nullptr
+        float* densification_weight_ptr,          // Device pointer [N] or nullptr
+        float* densification_error_ptr,           // Device pointer [N] or nullptr
         const float* densification_error_map_ptr, // Device pointer [H*W] or nullptr
         const float* grad_image_ptr,              // Device pointer [3*H*W]
         const BackgroundAlphaGradient& background_grad,
@@ -128,7 +146,8 @@ namespace fast_lfs::rasterization {
         const float* w2c_ptr,                  // Device pointer [4*4]
         const float* cam_position_ptr,         // Device pointer [3]
         const ForwardContext& forward_ctx,
-        float* grad_w2c_ptr, // Device pointer [4*4] - output or nullptr
+        float* grad_w2c_ptr,          // Device pointer [4*4] - output or nullptr: dL/d(w2c), rows 0-2
+        float* grad_cam_position_ptr, // Device pointer [3] - output, required with grad_w2c_ptr: dL/d(cam_position)
         int n_primitives,
         int n_visible,
         int active_sh_bases,
@@ -151,7 +170,8 @@ namespace fast_lfs::rasterization {
         unsigned shN_value_n_cells = 0u,
         unsigned shN_value_bits = 0u,
         const float* edge_weight_map = nullptr,
-        float* edge_score_out = nullptr);
+        float* edge_score_out = nullptr,
+        const ColorVarianceLoss& color_variance = {});
 
     // Pre-compile all CUDA kernels to avoid JIT delays during rendering
     void warmup_kernels();

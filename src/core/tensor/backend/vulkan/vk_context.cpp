@@ -7,6 +7,7 @@
 #include "core/assert.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/user_paths.hpp"
 #include "core/vulkan_helpers.hpp"
@@ -144,7 +145,7 @@ namespace lfs::core::internal {
         }
 
         std::vector<char> read_binary_file(const std::filesystem::path& path) {
-            std::ifstream stream(path, std::ios::binary | std::ios::ate);
+            std::ifstream stream(lfs::core::native_fs::native_path(path), std::ios::binary | std::ios::ate);
             if (!stream) {
                 return {};
             }
@@ -494,6 +495,7 @@ namespace lfs::core::internal {
         caps_.vulkan_memory_model = adopted.vulkan_memory_model;
         caps_.vulkan_memory_model_device_scope = adopted.vulkan_memory_model_device_scope;
         caps_.cooperative_matrix = adopted.cooperative_matrix && caps_.subgroup_size == 32;
+        caps_.subgroup_size_control = caps_.subgroup_size_control && adopted.subgroup_size_control;
         caps_.host_visible_device_local = has_host_visible_device_local(memory_properties_);
         caps_.direct_host_uploads = false;
         caps_.external_memory = adopted.external_memory;
@@ -817,7 +819,7 @@ namespace lfs::core::internal {
             const std::filesystem::path directory =
                 paths->cacheDir() / "tensor_vulkan";
             std::error_code error;
-            std::filesystem::create_directories(directory, error);
+            lfs::core::native_fs::create_directories(directory, error);
             pipeline_cache_path_ =
                 (directory / std::format("{}_{}_{}.bin",
                                          uuid_string(caps_.device_uuid),
@@ -839,7 +841,7 @@ namespace lfs::core::internal {
             LOG_WARN("Discarding the Vulkan pipeline cache '{}': it failed to load ({})",
                      pipeline_cache_path_, static_cast<int>(result));
             std::error_code error;
-            std::filesystem::remove(pipeline_cache_path_, error);
+            lfs::core::native_fs::remove(pipeline_cache_path_, error);
             create_info.initialDataSize = 0;
             create_info.pInitialData = nullptr;
             result = vkCreatePipelineCache(device_, &create_info, nullptr, &pipeline_cache_);
@@ -870,19 +872,19 @@ namespace lfs::core::internal {
             const std::filesystem::path temporary =
                 destination.string() + std::format(".tmp.{}", context_id_);
             {
-                std::ofstream stream(temporary,
+                std::ofstream stream(lfs::core::native_fs::native_path(temporary),
                                      std::ios::binary | std::ios::trunc);
                 stream.write(data.data(), static_cast<std::streamsize>(data.size()));
                 if (!stream) {
-                    std::filesystem::remove(temporary, error);
+                    lfs::core::native_fs::remove(temporary, error);
                     return;
                 }
             }
-            std::filesystem::rename(temporary, destination, error);
+            lfs::core::native_fs::rename(temporary, destination, error);
             if (error) {
-                std::filesystem::remove(destination, error);
+                lfs::core::native_fs::remove(destination, error);
                 error.clear();
-                std::filesystem::rename(temporary, destination, error);
+                lfs::core::native_fs::rename(temporary, destination, error);
             }
         } catch (const std::exception& failure) {
             LOG_WARN("Vulkan pipeline cache not saved: {}", failure.what());
@@ -942,6 +944,15 @@ namespace lfs::core::internal {
 
     void VulkanContext::submit(const VkCommandBuffer command,
                                const uint64_t signal_value) {
+#ifdef __APPLE__
+        submit(command, signal_value, VK_NULL_HANDLE);
+    }
+
+    void VulkanContext::submit(const VkCommandBuffer command,
+                               const uint64_t signal_value, const VkFence completion) {
+#else
+        constexpr VkFence completion = VK_NULL_HANDLE;
+#endif
         if (dead()) {
             vk_check(this, VK_ERROR_DEVICE_LOST, "vkQueueSubmit2");
         }
@@ -959,15 +970,28 @@ namespace lfs::core::internal {
         submit_info.signalSemaphoreInfoCount = 1;
         submit_info.pSignalSemaphoreInfos = &signal_info;
         std::lock_guard lock(queue_mutex_);
-        vk_check(this, lfs::rendering::vk_queue_submit2_synced(queue_, 1, &submit_info, VK_NULL_HANDLE),
+        vk_check(this, lfs::rendering::vk_queue_submit2_synced(queue_, 1, &submit_info, completion),
                  "vkQueueSubmit2");
         publish_submitted_locked(signal_value);
     }
 
     void VulkanContext::submit_after(const VkCommandBuffer command, const uint64_t wait_value,
                                      const uint64_t signal_value) {
+#ifdef __APPLE__
+        submit_after(command, wait_value, signal_value, VK_NULL_HANDLE);
+    }
+
+    void VulkanContext::submit_after(const VkCommandBuffer command, const uint64_t wait_value,
+                                     const uint64_t signal_value, const VkFence completion) {
+#else
+        constexpr VkFence completion = VK_NULL_HANDLE;
+#endif
         if (wait_value == 0 || wait_value >= signal_value) {
+#ifdef __APPLE__
+            submit(command, signal_value, completion);
+#else
             submit(command, signal_value);
+#endif
             return;
         }
         if (dead()) {
@@ -991,10 +1015,21 @@ namespace lfs::core::internal {
         submit_info.signalSemaphoreInfoCount = 1;
         submit_info.pSignalSemaphoreInfos = &signal_info;
         std::lock_guard lock(queue_mutex_);
-        vk_check(this, lfs::rendering::vk_queue_submit2_synced(queue_, 1, &submit_info, VK_NULL_HANDLE),
+        vk_check(this, lfs::rendering::vk_queue_submit2_synced(queue_, 1, &submit_info, completion),
                  "vkQueueSubmit2");
         publish_submitted_locked(signal_value);
     }
+
+#ifdef __APPLE__
+    void VulkanContext::wait_tensor_queue_idle_locked() {
+        // A completed timeline does not guarantee that MoltenVK has retired
+        // Metal's command-buffer references. Before destroying device memory,
+        // wait for the queue itself while queue_mutex_ prevents new submits.
+        // Do not enter the recorder registry here: memory collection can run
+        // while its mutex is held, and recorder fences are recycled there.
+        vk_check(this, lfs::rendering::vk_queue_wait_idle_synced(queue_), "vkQueueWaitIdle(tensor queue)");
+    }
+#endif
 
     void VulkanContext::wait_consumer_queue_idle_locked() {
         if (consumer_queue_ == VK_NULL_HANDLE)

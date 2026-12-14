@@ -4,7 +4,10 @@
 #pragma once
 
 #include "core/provenance.hpp"
+#include "io/image_sequence_options.hpp"
+#include "io/video/video_frame_geometry.hpp"
 #include "io/video/video_reconstruction.hpp"
+#include "media/video_encode_codec.hpp"
 #include "media/video_output_extent.hpp"
 
 #include <cstdint>
@@ -70,14 +73,43 @@ namespace lfs::io::video {
         int crf = 18;
         std::optional<core::ProvenanceStamp> provenance{}; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
         VideoReconstructionSelection reconstruction{};
+        bool spherical_video = false;
+        media::VideoEncodeCodec codec = media::VideoEncodeCodec::H264;
+        std::optional<TensorImageSequenceOptions> image_sequence;
+        // FPS is framerate / framerate_denominator, e.g. 30000 / 1001.
+        int framerate_denominator = 1;
+        // Optional camera aspect terms. Zero retains legacy output-sized input.
+        // Otherwise writeFrame receives videoCameraRenderSize(...), and the
+        // encoder fits that camera image into width/height without changing FOV.
+        int camera_width = 0;
+        int camera_height = 0;
+        VideoFrameFit framing = VideoFrameFit::FIT;
     };
 
     [[nodiscard]] inline std::expected<void, std::string> validateVideoEncodingOptions(
         const VideoExportOptions& options) {
+        if ((options.camera_width != 0 || options.camera_height != 0) &&
+            (options.camera_width < 1 || options.camera_width > 8192 || options.camera_height < 1 || options.camera_height > 8192))
+            return std::unexpected("Invalid camera aspect ratio");
+        if (options.framing < VideoFrameFit::FIT || options.framing > VideoFrameFit::STRETCH)
+            return std::unexpected("Invalid video framing options");
+        if (options.image_sequence) {
+            if (options.width <= 0 || options.height <= 0 || videoFrameRateError(options.framerate, options.framerate_denominator) ||
+                static_cast<uint64_t>(options.width) * static_cast<uint64_t>(options.height) > static_cast<uint64_t>(std::numeric_limits<int>::max() / 4))
+                return std::unexpected("Invalid image sequence dimensions or framerate");
+            // Sequence writers take frames at the output size; only the video encoder reframes another camera aspect.
+            const auto camera = videoCameraRenderSize(options.width, options.height, options.camera_width,
+                                                      options.camera_height, options.framing);
+            if (!options.spherical_video && (camera.width != options.width || camera.height != options.height))
+                return std::unexpected("Image sequences need a camera aspect ratio matching their size");
+            return {};
+        }
         if (const auto error = videoOutputExtentError(options.width, options.height))
             return std::unexpected(std::string(*error));
-        if (auto error = videoEncodingRangeError(options.framerate, options.crf))
+        if (auto error = videoEncodingRangeError(options.framerate, options.crf, options.framerate_denominator))
             return std::unexpected(std::move(*error));
+        if (options.codec != media::VideoEncodeCodec::H264 && options.codec != media::VideoEncodeCodec::HEVC && options.codec != media::VideoEncodeCodec::AV1)
+            return std::unexpected("Unknown video codec (got " + std::to_string(static_cast<int>(options.codec)) + ")");
 
         return {};
     }
@@ -103,7 +135,8 @@ namespace lfs::io::video {
     }
 
     // Accepts "WxH" or "W x H" (x/X). Rejects empty, missing sides, signs, and trailing junk.
-    // Out-of-range and odd values are clamped to even [MIN_VIDEO_SIDE, MAX_VIDEO_SIDE].
+    // Positive dimensions must fit in int; out-of-range and odd values are clamped
+    // to even [MIN_VIDEO_SIDE, MAX_VIDEO_SIDE].
     [[nodiscard]] inline std::optional<VideoResolution> parseVideoResolution(const std::string_view text) {
         const char* p = text.data();
         const char* const end = p + text.size();
@@ -114,14 +147,15 @@ namespace lfs::io::video {
         const auto parse_uint = [&](int& out) -> bool {
             if (p >= end || *p < '0' || *p > '9')
                 return false;
-            long value = 0;
+            int value = 0;
             while (p < end && *p >= '0' && *p <= '9') {
-                value = value * 10 + (*p - '0');
-                if (value > static_cast<long>(std::numeric_limits<int>::max()))
+                const int digit = *p - '0';
+                if (value > (std::numeric_limits<int>::max() - digit) / 10)
                     return false;
+                value = value * 10 + digit;
                 ++p;
             }
-            out = static_cast<int>(value);
+            out = value;
             return true;
         };
 

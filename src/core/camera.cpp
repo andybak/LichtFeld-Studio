@@ -4,6 +4,7 @@
 
 #include "core/camera.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
+#include "core/cuda/mask_normalization.hpp"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/shared_image_ops.hpp"
 #if LFS_HAS_CUDA
@@ -12,6 +13,8 @@
 #include "core/image_io.hpp"
 #include "core/image_loader.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
+#include "core/normal_prior_rotation.hpp"
 #include "core/path_utils.hpp"
 #include "core/tensor_backend.hpp"
 #if LFS_HAS_CUDA
@@ -56,6 +59,48 @@ namespace lfs::core {
                    : resize_depth_prior(source, height, width, stream);
     }
 
+    static GpuBackend tensor_backend(const Tensor& tensor) {
+        return gpu_backend_of(tensor).value_or(default_gpu_backend());
+    }
+
+    static Tensor normalize_mask_bytes_for_backend(const Tensor& bytes) {
+#if LFS_HAS_CUDA
+        if (tensor_backend(bytes) == GpuBackend::CUDA)
+            return cuda::normalize_mask_bytes(bytes);
+#endif
+        const auto* const ops = shared_image_ops(tensor_backend(bytes));
+        if (!ops || !ops->convert)
+            throw std::runtime_error("Mask byte normalization is unavailable for the active tensor backend");
+        auto normalized = Tensor::empty(bytes.shape(), Device::GPU, DataType::Float32);
+        ops->convert(bytes, normalized, gpu_ops::ImageConversion::MaskU8HWToF32HW,
+                     bytes.shape()[0], bytes.shape()[1], 1, {});
+        return normalized;
+    }
+
+    static Tensor quantize_mask_to_grid_for_backend(Tensor& mask) {
+#if LFS_HAS_CUDA
+        if (tensor_backend(mask) == GpuBackend::CUDA)
+            return cuda::quantize_mask_to_byte_grid(mask, false);
+#endif
+        mask = mask.contiguous().clamp(0.0f, 1.0f);
+        auto bytes = mask.mul(255.0f).to(DataType::UInt8).contiguous();
+        mask = normalize_mask_bytes_for_backend(bytes);
+        return {};
+    }
+
+    static Tensor threshold_mask_for_backend(const Tensor& mask, const float threshold) {
+#if LFS_HAS_CUDA
+        if (tensor_backend(mask) == GpuBackend::CUDA)
+            return cuda::threshold_mask(mask, threshold);
+#endif
+        auto result = mask.contiguous();
+        const auto* const ops = shared_image_ops(tensor_backend(mask));
+        if (!ops || !ops->mask)
+            throw std::runtime_error("Mask thresholding is unavailable for the active tensor backend");
+        ops->mask(result, gpu_ops::MaskTransform::Threshold, threshold);
+        return result.to(DataType::UInt8).contiguous();
+    }
+
     static Tensor world_to_view(const Tensor& R, const Tensor& t) {
         // Create 4x4 identity matrix
         auto w2c = Tensor::eye(4, R.device());
@@ -94,6 +139,27 @@ namespace lfs::core {
                 result[row * 3 + col] = R_acc(row, col);
             }
         }
+        return result;
+    }
+
+    std::optional<std::array<float, 9>> normal_prior_rotation(
+        const Camera& camera, const bool world_space, const std::array<float, 9>& prior_world_rotation) {
+        std::array<float, 9> result{};
+        if (!world_space) {
+            if (!camera.is_undistort_prepared() || !is_view(camera.undistort_params()))
+                return std::nullopt;
+            const auto& view_to_source = camera.undistort_params().view_rotation;
+            for (size_t row = 0; row < 3; ++row)
+                for (size_t col = 0; col < 3; ++col)
+                    result[row * 3 + col] = view_to_source[col * 3 + row];
+            return result;
+        }
+
+        const auto w2c = camera_rotation_to_cpu_array(camera.R());
+        for (size_t row = 0; row < 3; ++row)
+            for (size_t col = 0; col < 3; ++col)
+                for (size_t k = 0; k < 3; ++k)
+                    result[row * 3 + col] += w2c[row * 3 + k] * prior_world_rotation[k * 3 + col];
         return result;
     }
 
@@ -210,12 +276,42 @@ namespace lfs::core {
 #endif
     }
 
+    std::shared_ptr<Camera> Camera::make_pinhole_view(const UndistortParams& params, const int uid,
+                                                      const std::string& image_name) const {
+        const auto rotation = Tensor::from_vector(
+                                  std::vector<float>(std::begin(params.view_rotation), std::end(params.view_rotation)),
+                                  {3, 3}, Device::CPU)
+                                  .transpose(0, 1)
+                                  .contiguous();
+        auto view = std::make_shared<Camera>(
+            rotation.matmul(_R.cpu()), rotation.matmul(_T.cpu().reshape({3, 1})).reshape({3}),
+            params.dst_fx, params.dst_fy, params.dst_cx, params.dst_cy, Tensor{}, Tensor{},
+            CameraModelType::PINHOLE, image_name, _image_path, _mask_path,
+            params.dst_width, params.dst_height, uid, _camera_id, _depth_path, _normal_path);
+        view->_photograph_uid = _uid;
+        view->_split = _split;
+        view->_has_alpha = _has_alpha;
+        view->_has_image = _has_image;
+        view->_mask_asset_uuid = _mask_asset_uuid;
+        view->_mask_asset_owner = _mask_asset_owner;
+        view->_in_memory_mask_raw = _in_memory_mask_raw;
+        view->_mask_revision = _mask_revision;
+        view->_sfm_observations = _sfm_observations;
+        view->_sfm_observation_source = _sfm_observation_source;
+        view->_sfm_observation_node = _sfm_observation_node;
+        view->_sfm_observation_count = _sfm_observation_count;
+        view->adopt_undistortion(params, UndistortDestination::Calibration);
+        view->prepare_undistortion();
+        view->restore_image_dimensions(view->camera_width(), view->camera_height(), false);
+        return view;
+    }
+
     Camera::~Camera() {
 #if LFS_HAS_CUDA
         // Destroy CUDA stream if it was created
         if (_stream) {
             release_cuda_stream(_stream);
-            LFS_CUDA_LOG_TEARDOWN(cudaStreamDestroy(_stream), _stream, "camera stream teardown");
+            LFS_CUDA_LOG_STREAM_DESTROY(_stream, "camera stream teardown");
             _stream = nullptr;
         }
 #endif
@@ -226,6 +322,7 @@ namespace lfs::core {
           _FoVy(other._FoVy),
           _uid(other._uid),
           _camera_id(other._camera_id),
+          _photograph_uid(other._photograph_uid),
           _focal_x(other._focal_x),
           _focal_y(other._focal_y),
           _center_x(other._center_x),
@@ -234,11 +331,15 @@ namespace lfs::core {
           _T(std::move(other._T)),
           _radial_distortion(std::move(other._radial_distortion)),
           _tangential_distortion(std::move(other._tangential_distortion)),
+          _camera_model_type(other._camera_model_type),
           _image_path(std::move(other._image_path)),
           _image_name(std::move(other._image_name)),
           _mask_path(std::move(other._mask_path)),
           _depth_path(std::move(other._depth_path)),
           _normal_path(std::move(other._normal_path)),
+          _depth_prior_size(other._depth_prior_size),
+          _normal_prior_size(other._normal_prior_size),
+          _has_alpha(other._has_alpha),
           _has_image(other._has_image),
           _split(other._split),
           _camera_width(other._camera_width),
@@ -246,6 +347,8 @@ namespace lfs::core {
           _image_width(other._image_width),
           _image_height(other._image_height),
           _image_size_loaded(other._image_size_loaded),
+          _source_image_width(other._source_image_width),
+          _source_image_height(other._source_image_height),
           _world_view_transform(std::move(other._world_view_transform)),
           _cam_position(std::move(other._cam_position)),
           _cached_mask(std::move(other._cached_mask)),
@@ -257,6 +360,9 @@ namespace lfs::core {
           _cached_mask_binarize(other._cached_mask_binarize),
           _cached_mask_was_undistorted(other._cached_mask_was_undistorted),
           _in_memory_mask_raw(std::move(other._in_memory_mask_raw)),
+          _mask_revision(other._mask_revision),
+          _mask_asset_uuid(other._mask_asset_uuid),
+          _mask_asset_owner(std::move(other._mask_asset_owner)),
           _cached_depth(std::move(other._cached_depth)),
           _depth_loaded(other._depth_loaded),
           _depth_quantization_step(other._depth_quantization_step),
@@ -264,6 +370,7 @@ namespace lfs::core {
           _normal_loaded(other._normal_loaded),
           _undistort_precomputed(other._undistort_precomputed),
           _undistort_prepared(other._undistort_prepared),
+          _undistort_destination(other._undistort_destination),
           _undistort_params(other._undistort_params),
           _calibration_revision(other.calibration_revision()),
           _stream(other._stream),
@@ -278,6 +385,7 @@ namespace lfs::core {
         other._normal_loaded = false;
         other._undistort_precomputed = false;
         other._undistort_prepared = false;
+        other._undistort_destination = UndistortDestination::Calibration;
     }
 
     Camera& Camera::operator=(Camera&& other) noexcept {
@@ -286,7 +394,7 @@ namespace lfs::core {
             // Destroy our current stream
             if (_stream) {
                 release_cuda_stream(_stream);
-                LFS_CUDA_LOG_TEARDOWN(cudaStreamDestroy(_stream), _stream, "camera stream teardown");
+                LFS_CUDA_LOG_STREAM_DESTROY(_stream, "camera stream teardown");
             }
 #endif
 
@@ -295,6 +403,7 @@ namespace lfs::core {
             _FoVy = other._FoVy;
             _uid = other._uid;
             _camera_id = other._camera_id;
+            _photograph_uid = other._photograph_uid;
             _focal_x = other._focal_x;
             _focal_y = other._focal_y;
             _center_x = other._center_x;
@@ -303,11 +412,15 @@ namespace lfs::core {
             _T = std::move(other._T);
             _radial_distortion = std::move(other._radial_distortion);
             _tangential_distortion = std::move(other._tangential_distortion);
+            _camera_model_type = other._camera_model_type;
             _image_path = std::move(other._image_path);
             _image_name = std::move(other._image_name);
             _mask_path = std::move(other._mask_path);
             _depth_path = std::move(other._depth_path);
             _normal_path = std::move(other._normal_path);
+            _depth_prior_size = other._depth_prior_size;
+            _normal_prior_size = other._normal_prior_size;
+            _has_alpha = other._has_alpha;
             _has_image = other._has_image;
             _split = other._split;
             _camera_width = other._camera_width;
@@ -315,6 +428,8 @@ namespace lfs::core {
             _image_width = other._image_width;
             _image_height = other._image_height;
             _image_size_loaded = other._image_size_loaded;
+            _source_image_width = other._source_image_width;
+            _source_image_height = other._source_image_height;
             _world_view_transform = std::move(other._world_view_transform);
             _cam_position = std::move(other._cam_position);
             _cached_mask = std::move(other._cached_mask);
@@ -326,6 +441,9 @@ namespace lfs::core {
             _cached_mask_binarize = other._cached_mask_binarize;
             _cached_mask_was_undistorted = other._cached_mask_was_undistorted;
             _in_memory_mask_raw = std::move(other._in_memory_mask_raw);
+            _mask_revision = other._mask_revision;
+            _mask_asset_uuid = other._mask_asset_uuid;
+            _mask_asset_owner = std::move(other._mask_asset_owner);
             _cached_depth = std::move(other._cached_depth);
             _depth_loaded = other._depth_loaded;
             _depth_quantization_step = other._depth_quantization_step;
@@ -333,6 +451,7 @@ namespace lfs::core {
             _normal_loaded = other._normal_loaded;
             _undistort_precomputed = other._undistort_precomputed;
             _undistort_prepared = other._undistort_prepared;
+            _undistort_destination = other._undistort_destination;
             _undistort_params = other._undistort_params;
             ++_calibration_revision;
             _sfm_observations = std::move(other._sfm_observations);
@@ -348,6 +467,7 @@ namespace lfs::core {
             other._normal_loaded = false;
             other._undistort_precomputed = false;
             other._undistort_prepared = false;
+            other._undistort_destination = UndistortDestination::Calibration;
         }
         return *this;
     }
@@ -355,6 +475,7 @@ namespace lfs::core {
     Camera::Camera(const Camera& other, const Tensor& transform)
         : _uid(other._uid),
           _camera_id(other._camera_id),
+          _photograph_uid(other._photograph_uid),
           _focal_x(other._focal_x),
           _focal_y(other._focal_y),
           _center_x(other._center_x),
@@ -369,6 +490,9 @@ namespace lfs::core {
           _mask_path(other._mask_path),
           _depth_path(other._depth_path),
           _normal_path(other._normal_path),
+          _depth_prior_size(other._depth_prior_size),
+          _normal_prior_size(other._normal_prior_size),
+          _has_alpha(other._has_alpha),
           _has_image(other._has_image),
           _split(other._split),
           _camera_width(other._camera_width),
@@ -376,7 +500,10 @@ namespace lfs::core {
           _image_width(other._image_width),
           _image_height(other._image_height),
           _image_size_loaded(other._image_size_loaded),
-          _cam_position(other._cam_position),
+          _source_image_width(other._source_image_width),
+          _source_image_height(other._source_image_height),
+          // Its own position, like the transform the caller hands it: moving one camera never moves the other.
+          _cam_position(other._cam_position.is_valid() ? other._cam_position.clone() : Tensor{}),
           _FoVx(other._FoVx),
           _FoVy(other._FoVy),
           _undistort_precomputed(other._undistort_precomputed),
@@ -384,12 +511,15 @@ namespace lfs::core {
           _undistort_params(other._undistort_params),
           _calibration_revision(other.calibration_revision()) {
         _world_view_transform = transform;
+        _mask_asset_uuid = other._mask_asset_uuid;
+        _mask_asset_owner = other._mask_asset_owner;
         _sfm_observations = other._sfm_observations;
         _sfm_observation_source = other._sfm_observation_source;
         _sfm_observation_node = other._sfm_observation_node;
         _sfm_observation_count = other._sfm_observation_count;
         _undistort_precomputed = other._undistort_precomputed;
         _undistort_prepared = other._undistort_prepared;
+        _undistort_destination = other._undistort_destination;
         _undistort_params = other._undistort_params;
 
 #if LFS_HAS_CUDA
@@ -514,6 +644,8 @@ namespace lfs::core {
             w = std::get<0>(result);
             h = std::get<1>(result);
         }
+        _source_image_width = w;
+        _source_image_height = h;
 
         LOG_DEBUG("load_image_size(): Base dimensions: {}x{}, resize_factor={}, max_width={}",
                   w, h, resize_factor, max_width);
@@ -598,8 +730,15 @@ namespace lfs::core {
     static bool path_is_under_root(const std::filesystem::path& stored,
                                    const std::filesystem::path& old_root,
                                    std::filesystem::path& relative_out) {
+        // A saved UNC root must not capture a native POSIX path that happens
+        // to spell /server/share after separator normalization.
+        if (path_to_utf8(old_root).starts_with("\\\\")) {
+            const auto text = path_to_utf8(stored);
+            if (!text.starts_with("\\\\") && !text.starts_with("//"))
+                return false;
+        }
         const auto relative =
-            stored.lexically_normal().lexically_relative(old_root.lexically_normal());
+            path_from_source_format(stored, old_root).lexically_normal().lexically_relative(path_from_source_format(old_root, old_root).lexically_normal());
         if (relative.empty()) {
             return false;
         }
@@ -627,30 +766,40 @@ namespace lfs::core {
     void Camera::rebase_asset_paths(const std::filesystem::path& old_root,
                                     const std::filesystem::path& new_root) {
         rebase_path_if_under(_image_path, old_root, new_root);
-        rebase_path_if_under(_mask_path, old_root, new_root);
+        if (!_mask_asset_uuid)
+            rebase_path_if_under(_mask_path, old_root, new_root);
         rebase_path_if_under(_depth_path, old_root, new_root);
         rebase_path_if_under(_normal_path, old_root, new_root);
     }
 
     void Camera::set_depth_path(std::filesystem::path path) {
         _depth_path = std::move(path);
+        _depth_prior_size = {};
         _depth_quantization_step = -1.0f;
         release_depth_cache();
     }
 
     void Camera::set_normal_path(std::filesystem::path path) {
         _normal_path = std::move(path);
+        _normal_prior_size = {};
         release_normal_cache();
     }
 
-    void Camera::set_mask_path(std::filesystem::path path) {
+    void Camera::set_mask_path(std::filesystem::path path, std::optional<Uuid> asset_uuid,
+                               std::shared_ptr<const void> asset_owner) {
         _mask_path = std::move(path);
+        _mask_asset_uuid = asset_uuid;
+        _mask_asset_owner = std::move(asset_owner);
+        if (asset_uuid)
+            _in_memory_mask_raw = Tensor();
+        ++_mask_revision;
         _cached_mask = Tensor();
         _mask_loaded = false;
     }
 
     void Camera::set_mask_tensor(Tensor mask) {
         _in_memory_mask_raw = std::move(mask);
+        ++_mask_revision;
         // Force reprocessing on the next load_and_get_mask call.
         _cached_mask = Tensor();
         _mask_loaded = false;
@@ -664,7 +813,8 @@ namespace lfs::core {
             .path = path,
             .resize_factor = warp_full_resolution ? 1 : resize_factor,
             .max_width = warp_full_resolution ? 0 : max_width,
-            .stream = _stream};
+            .stream = _stream,
+            .mask_grayscale = true};
 
         mask = load_image_cached(params);
 
@@ -682,6 +832,17 @@ namespace lfs::core {
         } else if (mask.ndim() == 3 && mask.shape()[0] == 1) {
             mask = mask.squeeze(0);
         }
+        if (warp_full_resolution) {
+            const auto scaled = prepare_undistort_params(
+                _undistort_params, static_cast<int>(mask.shape()[1]), static_cast<int>(mask.shape()[0]),
+                resize_factor, max_width);
+            if (const auto* ops = shared_image_ops(tensor_backend(mask)); ops && ops->undistort)
+                mask = ops->undistort(mask, scaled, true);
+            else
+                mask = undistort_mask_area(mask, scaled, _stream);
+        }
+        // Match the sidecar training cache before inversion and classification.
+        quantize_mask_to_grid_for_backend(mask);
         return mask;
     }
 
@@ -691,11 +852,6 @@ namespace lfs::core {
             mask = Tensor::full(mask.shape(), 1.0f, mask.device()) - mask;
         }
 
-        if (binarize && !(_undistort_prepared && apply_undistortion) &&
-            mask_threshold > 0.0f && mask_threshold < 1.0f) {
-            mask = mask.ge(mask_threshold).to(DataType::Float32);
-        }
-
         if (_undistort_prepared && apply_undistortion) {
             const auto scaled = prepare_undistort_params(
                 _undistort_params,
@@ -703,15 +859,17 @@ namespace lfs::core {
                 static_cast<int>(mask.shape()[0]),
                 resize_factor,
                 max_width);
-            mask = undistort_mask_area(mask, scaled, _stream);
+            if (const auto* ops = shared_image_ops(tensor_backend(mask)); ops && ops->undistort)
+                mask = ops->undistort(mask, scaled, true);
+            else
+                mask = undistort_mask_area(mask, scaled, _stream);
         }
 
         if (binarize) {
-            const float final_threshold = _undistort_prepared && apply_undistortion &&
-                                                  mask_threshold > 0.0f && mask_threshold < 1.0f
+            const float final_threshold = mask_threshold > 0.0f && mask_threshold <= 1.0f
                                               ? mask_threshold
                                               : 0.5f;
-            mask = mask.ge(final_threshold).to(DataType::UInt8).contiguous();
+            mask = threshold_mask_for_backend(mask, final_threshold);
         } else {
             // Keep Float32 [0,1] so undistorted samples match the pipelined
             // loader / fused-kernel domain (kMaskKeepMin). Rounding through
@@ -731,7 +889,7 @@ namespace lfs::core {
             stream_guard.emplace(_stream);
 #endif
         return finish_mask(read_mask_image(path, resize_factor, max_width, apply_undistortion), resize_factor,
-                           max_width, invert_mask, mask_threshold, binarize, apply_undistortion);
+                           max_width, invert_mask, mask_threshold, binarize, false);
     }
 
     Tensor Camera::load_and_get_mask(const int resize_factor, const int max_width,
@@ -751,16 +909,15 @@ namespace lfs::core {
 
         Tensor mask;
         if (_in_memory_mask_raw.is_valid()) {
-            // In-memory mask (set via set_mask_tensor). The plugin supplies it
-            // at the image's on-disk resolution; further resize_factor /
-            // max_width handling is the trainer's responsibility upstream.
+            // A source-grid mask follows the selected image file's resize.
+            // Already-resized and unknown-grid masks keep their accepted shape.
             mask = _in_memory_mask_raw;
             if (mask.device() != Device::GPU) {
                 mask = mask.to(Device::GPU, _stream);
                 finish_upload(_stream, "mask upload sync");
             }
             if (mask.dtype() == DataType::UInt8) {
-                mask = mask.to(DataType::Float32).div(255.0f);
+                mask = normalize_mask_bytes_for_backend(mask);
             } else if (mask.dtype() != DataType::Float32) {
                 mask = mask.to(DataType::Float32);
             }
@@ -770,14 +927,45 @@ namespace lfs::core {
             } else if (mask.ndim() == 3 && mask.shape()[2] == 1) {
                 mask = mask.squeeze(2);
             }
-        } else if (!_mask_path.empty() && std::filesystem::exists(_mask_path)) {
+            if (mask.ndim() == 2 && !(_undistort_prepared && apply_undistortion) &&
+                (resize_factor > 1 || max_width > 0)) {
+                if (_source_image_width <= 0 || _source_image_height <= 0) {
+                    if (_has_image && !_image_path.empty()) {
+                        std::error_code error;
+                        if (lfs::core::native_fs::exists(_image_path, error) && !error) {
+                            try {
+                                const auto [width, height, channels] = get_image_info(_image_path);
+                                if (width > 0 && height > 0) {
+                                    _source_image_width = width;
+                                    _source_image_height = height;
+                                }
+                            } catch (const std::exception& error) {
+                                LOG_DEBUG("Keeping injected mask after image size probe failed: {}", error.what());
+                            }
+                        }
+                    }
+                    if (_source_image_width <= 0 || _source_image_height <= 0) {
+                        _source_image_width = _camera_width;
+                        _source_image_height = _camera_height;
+                    }
+                }
+                if (_source_image_width > 0 && _source_image_height > 0 &&
+                    mask.shape()[0] == static_cast<size_t>(_source_image_height) &&
+                    mask.shape()[1] == static_cast<size_t>(_source_image_width)) {
+                    const auto [target_width, target_height] = resized_image_dimensions(
+                        _source_image_width, _source_image_height, resize_factor, max_width);
+                    if (target_width != _source_image_width || target_height != _source_image_height)
+                        mask = resize_prior(mask, target_height, target_width, gpu_ops::Resample::LanczosGray, _stream);
+                }
+            }
+        } else if (!_mask_path.empty() && lfs::core::native_fs::exists(_mask_path)) {
             mask = read_mask_image(_mask_path, resize_factor, max_width, apply_undistortion);
         } else {
             return Tensor();
         }
 
         mask = finish_mask(std::move(mask), resize_factor, max_width, invert_mask, mask_threshold, binarize,
-                           apply_undistortion);
+                           apply_undistortion && _in_memory_mask_raw.is_valid());
         _cached_mask = mask;
         _mask_loaded = true;
         _cached_mask_resize_factor = resize_factor;
@@ -799,7 +987,7 @@ namespace lfs::core {
         // Loading stays on this camera's stream so uploads, intermediates and their reuse are ordered.
         const CUDAStreamGuard stream_guard(_stream);
 
-        if (_depth_path.empty() || !std::filesystem::exists(_depth_path)) {
+        if (_depth_path.empty() || !lfs::core::native_fs::exists(_depth_path)) {
             return Tensor();
         }
 
@@ -875,7 +1063,7 @@ namespace lfs::core {
         // Loading stays on this camera's stream so uploads, intermediates and their reuse are ordered.
         const CUDAStreamGuard stream_guard(_stream);
 
-        if (_normal_path.empty() || !std::filesystem::exists(_normal_path)) {
+        if (_normal_path.empty() || !lfs::core::native_fs::exists(_normal_path)) {
             return Tensor();
         }
 
@@ -928,7 +1116,8 @@ namespace lfs::core {
         // Decode vectors before validity-aware resampling and normalization.
         normal = normal.mul(2.0f).sub(1.0f);
 
-        if (decode.srgb || decode.flip_yz || decode.world_space) {
+        const auto rotation = normal_prior_rotation(*this, decode.world_space, decode.world_rotation);
+        if (decode.srgb || decode.flip_yz || rotation) {
             auto normal_cpu = normal.cpu().contiguous();
             const size_t pixel_count = normal_cpu.shape()[1] * normal_cpu.shape()[2];
             if (decode.srgb) {
@@ -937,22 +1126,8 @@ namespace lfs::core {
             if (decode.flip_yz) {
                 flip_normal_prior_yz_chw(normal_cpu.ptr<float>(), pixel_count);
             }
-            if (decode.world_space) {
-                const std::array<float, 9> r_w2c = camera_rotation_to_cpu_array(_R);
-                std::array<float, 9> world_to_camera{};
-                for (size_t row = 0; row < 3; ++row) {
-                    for (size_t col = 0; col < 3; ++col) {
-                        float sum = 0.0f;
-                        for (size_t k = 0; k < 3; ++k) {
-                            sum += r_w2c[row * 3 + k] * decode.world_rotation[k * 3 + col];
-                        }
-                        world_to_camera[row * 3 + col] = sum;
-                    }
-                }
-                transform_normal_prior_world_to_camera_chw(
-                    normal_cpu.ptr<float>(),
-                    pixel_count,
-                    world_to_camera);
+            if (rotation) {
+                transform_normal_prior_world_to_camera_chw(normal_cpu.ptr<float>(), pixel_count, *rotation);
             }
             normal = normal_cpu.to(Device::GPU, _stream);
             finish_upload(_stream, "normal upload sync");
@@ -1002,8 +1177,9 @@ namespace lfs::core {
             _camera_model_type, blank_pixels));
     }
 
-    void Camera::adopt_undistortion(const UndistortParams& params) noexcept {
+    void Camera::adopt_undistortion(const UndistortParams& params, const UndistortDestination destination) noexcept {
         _undistort_params = params;
+        _undistort_destination = destination;
         _undistort_precomputed = true;
         ++_calibration_revision;
     }
@@ -1015,6 +1191,31 @@ namespace lfs::core {
         precompute_undistortion(blank_pixels);
         if (!_undistort_precomputed)
             return;
+
+        // The calibration can describe a larger image than the selected image folder.
+        // Keep the source calibration intact, but size the shared destination grid
+        // at the file's resolution before applying the training resize and cap.
+        if (_undistort_destination == UndistortDestination::Calibration &&
+            _has_image && lfs::core::native_fs::exists(_image_path)) {
+            const auto [width, height, channels] = get_image_info(_image_path);
+            auto& params = _undistort_params;
+            if (width < params.src_width || height < params.src_height) {
+                const int dst_width = std::max(1, static_cast<int>(std::lround(
+                                                      static_cast<double>(params.dst_width) *
+                                                      std::min(width, params.src_width) / params.src_width)));
+                const int dst_height = std::max(1, static_cast<int>(std::lround(
+                                                       static_cast<double>(params.dst_height) *
+                                                       std::min(height, params.src_height) / params.src_height)));
+                const float scale_x = static_cast<float>(dst_width) / params.dst_width;
+                const float scale_y = static_cast<float>(dst_height) / params.dst_height;
+                params.dst_fx *= scale_x;
+                params.dst_fy *= scale_y;
+                params.dst_cx *= scale_x;
+                params.dst_cy *= scale_y;
+                params.dst_width = dst_width;
+                params.dst_height = dst_height;
+            }
+        }
 
         _focal_x = _undistort_params.dst_fx;
         _focal_y = _undistort_params.dst_fy;
@@ -1109,10 +1310,39 @@ namespace lfs::core {
         }
     }
 
+    void Camera::set_pose(const Tensor& R, const Tensor& T) {
+        set_pose(R, T, nullptr);
+    }
+
+    void Camera::set_pose(const Tensor& R, const Tensor& T, const float* shared_centre) {
+        auto R_cpu = R.cpu().contiguous();
+        auto T_cpu = T.cpu().contiguous();
+        if (R_cpu.numel() != 9 || T_cpu.numel() != 3)
+            throw std::invalid_argument("Camera::set_pose expects a 3x3 R and a 3-element T");
+        const auto r = R_cpu.to_vector();
+        const auto t = T_cpu.to_vector();
+        const std::array<float, 16> w2c{r[0], r[1], r[2], t[0], r[3], r[4], r[5], t[1],
+                                        r[6], r[7], r[8], t[2], 0.0f, 0.0f, 0.0f, 1.0f};
+        std::array<float, 3> centre{};
+        if (!shared_centre) {
+            for (int j = 0; j < 3; ++j)
+                centre[j] = -(r[j] * t[0] + r[3 + j] * t[1] + r[6 + j] * t[2]);
+            shared_centre = centre.data();
+        }
+        set_device_pose(Tensor::from_vector(std::vector<float>(w2c.begin(), w2c.end()), {4, 4}, Device::CPU),
+                        Tensor::from_vector(std::vector<float>(shared_centre, shared_centre + 3), {3}, Device::CPU));
+        _R = R_cpu.reshape({3, 3});
+        _T = T_cpu.reshape({3});
+    }
+
+    void Camera::set_device_pose(const Tensor& world_to_camera, const Tensor& position) {
+        const GpuBackendScope scope(*gpu_backend_of(_world_view_transform));
+        _world_view_transform.copy_from(world_to_camera.to(_world_view_transform.device()).reshape(_world_view_transform.shape()));
+        _cam_position.copy_from(position.to(_cam_position.device()).reshape(_cam_position.shape()));
+    }
+
     bool Camera::has_distortion() const noexcept {
-        // Equirectangular is a complete projection model handled natively by the
-        // rasterizer; there is no pinhole image to "undistort" to, so it must not
-        // be routed through the undistortion path.
+        // A panorama has no lens correction of its own.
         if (_camera_model_type == CameraModelType::EQUIRECTANGULAR)
             return false;
         if (_radial_distortion.is_valid() && _radial_distortion.numel() > 0)

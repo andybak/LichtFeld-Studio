@@ -32,6 +32,8 @@ endif()
 add_library(lfs_video STATIC
         include/io/video/video_encoder_interface.hpp
         include/io/video/video_export_options.hpp
+        include/io/video/video_frame_rate.hpp
+        include/io/video/video_frame_geometry.hpp
         include/io/video/video_extensions.hpp
         include/io/video/video_reconstruction.hpp
         video/video_encoder.hpp
@@ -42,12 +44,15 @@ add_library(lfs_video STATIC
         hdr_tonemap_tensor.cpp
         linear_video_tensor.cpp
         image_output.cpp
+        image_sequence.cpp
 )
 if(LFS_USE_VULKAN)
     target_sources(lfs_video PRIVATE hdr_libplacebo.cpp)
 else()
     target_sources(lfs_video PRIVATE hdr_libplacebo_unavailable.cpp)
 endif()
+target_sources(lfs_video PRIVATE sharpness_tensor.cpp)
+lfs_add_gpu_program(lfs_video sharpness_program SOURCE sharpness.slang COMPUTE countEdges)
 lfs_add_gpu_program(lfs_video hdr_tonemap_program SOURCE hdr_tonemap.slang COMPUTE chroma_vertical decode measure resample gamut render
     DEPENDS "${CMAKE_SOURCE_DIR}/src/core/tensor/programs/video_sampling.slangh" "${CMAKE_SOURCE_DIR}/src/core/include/core/video_color_math.h" "${CMAKE_SOURCE_DIR}/src/core/include/core/color_transfer.h")
 if(LFS_HAS_CUDA)
@@ -56,6 +61,7 @@ if(LFS_HAS_CUDA)
         video/color_convert.cu
         video/cuda_frame_handoff.hpp
         video/cuda_frame_handoff.cpp
+        cuda/sharpness_score.cpp
         media_cuda_backend.cpp)
 endif()
 
@@ -80,7 +86,8 @@ target_link_libraries(lfs_video
         spdlog::spdlog
         nlohmann_json::nlohmann_json
         $<$<BOOL:${LFS_HAS_CUDA}>:CUDA::cudart>
-        $<$<BOOL:${LFS_HAS_CUDA}>:CUDA::cuda_driver>
+        $<$<BOOL:${LFS_HAS_CUDA}>:lfs_cuda_driver>
+        TBB::tbb
 )
 
 # libplacebo's static pkg-config dependency chain includes shaderc and
@@ -157,6 +164,7 @@ endif()
 
 add_library(lfs_io STATIC
         argument_parser.cpp
+    collision_export.cpp
         # Implementation file only (header is in include/io/)
         loader.cpp
         ppisp_file.cpp
@@ -231,6 +239,7 @@ add_library(lfs_io STATIC
         loaders/checkpoint_loader.cpp
         loaders/mesh_loader.hpp
         loaders/mesh_loader.cpp
+        loaders/skinned_mesh_loader.cpp
         mesh/texture_loader.hpp
         mesh/texture_loader.cpp
         cache_image_loader.cpp
@@ -265,12 +274,16 @@ add_library(lfs_io STATIC
 )
 target_sources(lfs_io PRIVATE splat_decimate.cpp)
 target_sources(lfs_io PRIVATE
+    masked_image_fill.hpp
+    masked_image_fill_host.cpp
     pipelined_image_loader.cpp
     pipelined_image_loader_portable.cpp)
 if(LFS_HAS_CUDA)
     target_sources(lfs_io PRIVATE
         nvcodec_image_loader.hpp
         nvcodec_image_loader.cpp
+        cuda/masked_image_fill.cu
+        cuda/image_sharpen.cu
         pipelined_image_loader_cuda.cpp)
 else()
     target_sources(lfs_io PRIVATE pipelined_image_loader_host.cpp)
@@ -398,8 +411,8 @@ set_target_properties(lfs_io PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Compiler options
 target_compile_options(lfs_io PRIVATE
-        $<$<CXX_COMPILER_FRONTEND_VARIANT:GNU>:-Wall -Wextra -Wpedantic>
-        $<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/W4>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_FRONTEND_VARIANT:GNU>>:-Wall -Wextra -Wpedantic>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>>:/W4>
 )
 
 # AVX2 support for ply.cpp

@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "lfs/training/ops/photometric_vulkan.hpp"
+#include "blur_ssim_portable.hpp"
 #include "vulkan/dispatch.hpp"
 #include <climits>
 #include <cmath>
@@ -34,15 +35,19 @@ namespace lfs::training {
         struct PhotoState : BackendState {
             Tensor arena, map, cs, gradient, raw_gradient;
             Tensor horizontal, full_map, full_cs, losses, normalizer, l1_gradient;
-            Tensor error_storage;
+            Tensor error_storage, step_partials;
+            StepScratchAllocator step_scratch;
+            BlurSsimPrograms blur_programs;
+            bool borrowed_layout = false;
             PhotoPath kind = PhotoPath::L1;
             size_t required = 0, capacity = 0, partial_offset = 0, partial_stride = 0;
             core::TensorShape shape;
             void ensure(PhotoPath path, core::TensorShape dims) {
                 const size_t e = dims.elements(), pixels = dims[0] * dims[2] * dims[3];
                 std::vector<size_t> sizes{4 * (path == PhotoPath::SSIM ? e : pixels)};
-                for (int j = 0; j < (decoupled(path) ? 4 : 3); ++j)
-                    sizes.push_back(2 * e);
+                if (!step_scratch)
+                    for (int j = 0; j < (decoupled(path) ? 4 : 3); ++j)
+                        sizes.push_back(2 * e);
                 if (path == PhotoPath::SSIM)
                     sizes.push_back(4 * e);
                 sizes.push_back(4 * e);
@@ -54,10 +59,11 @@ namespace lfs::training {
                 for (size_t bytes : sizes)
                     required = aligned(required) + bytes;
                 required = aligned(required);
-                if (!arena.is_valid() || kind != path || required > capacity) {
+                if (!arena.is_valid() || kind != path || borrowed_layout != bool(step_scratch) || required > capacity) {
                     arena = Tensor::empty_exact({required / 4});
                     capacity = required;
                 }
+                borrowed_layout = bool(step_scratch);
                 kind = path;
                 shape = dims;
                 size_t offset = 0;
@@ -71,9 +77,14 @@ namespace lfs::training {
                 map = field(sizes[0], map_shape);
                 partial_offset = aligned(offset);
                 partial_stride = aligned(2 * e) / 2;
-                offset = partial_offset;
-                for (int j = 0; j < (decoupled(path) ? 4 : 3); ++j)
-                    offset = aligned(offset) + 2 * e;
+                const size_t partial_count = decoupled(path) ? 4 : 3;
+                if (step_scratch) {
+                    step_partials = step_scratch(partial_count * aligned(2 * e)).storage;
+                } else {
+                    offset = partial_offset;
+                    for (size_t j = 0; j < partial_count; ++j)
+                        offset = aligned(offset) + 2 * e;
+                }
                 if (path == PhotoPath::SSIM)
                     offset = aligned(offset) + 4 * e;
                 gradient = field(4 * e, dims);
@@ -172,7 +183,7 @@ namespace lfs::training {
                 ensure_buffer(s.full_map, dims);
                 ensure_buffer(s.full_cs, dims);
                 p.horizontal = address(s.horizontal);
-                p.partials = derivatives ? address(s.arena) + s.partial_offset : 0;
+                p.partials = derivatives ? (s.step_partials.is_valid() ? address(s.step_partials) : address(s.arena) + s.partial_offset) : 0;
                 p.partial_stride = s.partial_stride;
                 p.ssim = address(s.full_map);
                 p.cs = address(s.full_cs);
@@ -183,6 +194,8 @@ namespace lfs::training {
                     writes.push_back(ref(s.horizontal));
                 if (derivatives)
                     writes.push_back(ref(s.arena));
+                if (s.step_partials.is_valid())
+                    writes.push_back(ref(s.step_partials));
                 if (s.raw_gradient.is_valid())
                     writes.push_back(ref(s.raw_gradient));
                 auto reads = inputs;
@@ -233,11 +246,84 @@ namespace lfs::training {
                     raw_grad = raw_grad.squeeze(0);
             }
         }
+        // The blur-tolerant SSIM through the portable program in ops/blur_ssim.slang. Its partials are scoped to this
+        // evaluation: the command recorder keeps storage live through its last queued access and the allocator can
+        // then reuse it.
+        void evaluate_blur(PhotoSaved& saved, In corrected, In raw, In target, In mask,
+                           const PhotoParams& options, Out loss, Out grad, Out raw_grad) {
+            const auto a = corrected.contiguous(), y = target.contiguous();
+            const auto r = decoupled(options.path) ? raw.contiguous() : a;
+            const auto m = masked(options.path) ? mask.contiguous() : Tensor{};
+            const auto shape = a.shape();
+            const bool batched = a.ndim() == 4;
+            const auto dims = batched ? shape : a.unsqueeze(0).shape();
+            LFS_ASSERT_MSG(options.blur_sigma > 0 && options.blur_sigma <= 1.5f && dims.rank() == 4, "Invalid blur loss parameters");
+            const size_t batches = dims[0], h = dims[2], w = dims[3];
+            const size_t count = a.numel();
+            auto& state = *static_cast<PhotoState*>(saved.backend.get());
+            ensure_buffer(state.gradient, shape);
+            grad = state.gradient;
+            if (decoupled(options.path)) {
+                ensure_buffer(state.raw_gradient, shape);
+                raw_grad = state.raw_gradient;
+            } else
+                raw_grad = {};
+            const core::TensorShape maps{batches, 1, h, w};
+            ensure_buffer(state.map, maps);
+            ensure_buffer(state.cs, maps);
+            saved.ssim_map = state.map;
+            saved.cs_map = state.cs;
+            // Sharp and blurred partials (fp16 x 4), v and u (fp16 x 2), the forward's partial sums.
+            const size_t sizes[] = {count * 8, count * 8, count * 4, 2048 * sizeof(float)};
+            size_t offsets[4], bytes = 0;
+            for (size_t i = 0; i < 4; ++i) {
+                offsets[i] = bytes;
+                bytes = aligned(bytes + sizes[i]);
+            }
+            const auto storage = state.step_scratch ? state.step_scratch(bytes).storage
+                                                    : Tensor::empty({bytes}, Device::GPU, DataType::UInt8);
+            const auto view = [&](const size_t i) {
+                return Tensor::view_sharing_storage(storage, offsets[i], core::TensorShape({sizes[i]}), 0, DataType::UInt8,
+                                                    "training.photometric.blur");
+            };
+            const Tensor result = Tensor::empty({size_t{2}}, Device::GPU);
+            const Tensor loss_value = result.slice(0, 0, 1), mask_sum = result.slice(0, 1, 2);
+            blur_tolerant_ssim(state.blur_programs,
+                               {.corrected = batched ? a : a.unsqueeze(0),
+                                .raw = batched ? r : r.unsqueeze(0),
+                                .photo = batched ? y : y.unsqueeze(0),
+                                .mask = m},
+                               {.ssim_map = state.map,
+                                .cs_map = state.cs,
+                                .sharp = view(0),
+                                .blurred = view(1),
+                                .vu = view(2),
+                                .partials = view(3),
+                                .loss = loss_value,
+                                .mask_sum = m.is_valid() ? mask_sum : Tensor{},
+                                .grad = grad,
+                                .grad_raw = raw_grad},
+                               options.blur_sigma, options.ssim_weight, options.denominator);
+            if (m.is_valid()) {
+                // A passed denominator is the one the reduction used; otherwise this reads the one it formed.
+                saved.mask_denominator = options.denominator > 0 ? options.denominator : mask_sum.item();
+                saved.empty_mask = saved.mask_denominator <= 1e-8f;
+            } else {
+                saved.empty_mask = false;
+            }
+            loss = loss_value;
+        }
         State create() { return std::make_unique<PhotoState>(); }
         void evaluate(PhotoSaved& saved, In corrected, In raw, In target, In mask, const PhotoParams& options,
                       Out loss, Out grad, Out raw_grad) {
             auto& s = state(saved);
+            if (options.blur_sigma > 0) {
+                evaluate_blur(saved, corrected, raw, target, mask, options, loss, grad, raw_grad);
+                return;
+            }
             run(s, corrected, raw, target, mask, options, loss, grad, raw_grad);
+            if (options.calibration_fit && masked(options.path))
+                saved.mask_denominator = options.denominator > 0 ? options.denominator : s.normalizer.item() * float(corrected.numel() / mask.numel()) + 1e-8f;
             if (options.path != PhotoPath::L1) {
                 bind(saved.ssim_map, s.map);
                 bind(saved.cs_map, s.cs);
@@ -252,6 +338,39 @@ namespace lfs::training {
                 bind(saved.cs_map, temporary.cs);
             }
             return loss * -1.f + 1.f;
+        }
+        Tensor masked_metric_map(In predicted, In target, In mask) {
+            auto a = image(predicted, false), t = image(target, true);
+            LFS_ASSERT_MSG(a.shape() == t.shape(), "Photometric image shapes must match");
+            LFS_ASSERT_MSG(mask.is_valid() && mask.device() == Device::GPU &&
+                               (mask.ndim() == 2 || (mask.ndim() == 3 && mask.shape()[0] == 1)) &&
+                               (mask.dtype() == DataType::Float32 || mask.dtype() == DataType::UInt8 || mask.dtype() == DataType::Bool),
+                           "Photometric mask must be GPU float, byte or bool HW or 1HW");
+            auto m = mask.contiguous();
+            if (m.ndim() == 3)
+                m = m.squeeze(0);
+            LFS_ASSERT_MSG(m.shape()[0] == a.shape()[2] && m.shape()[1] == a.shape()[3], "Photometric mask shape must match");
+            auto map = Tensor::empty(a.shape(), Device::GPU);
+            Params p{};
+            p.corrected = address(a);
+            p.target = address(t);
+            p.mask = address(m);
+            p.ssim = address(map);
+            p.count = static_cast<uint32_t>(a.numel());
+            p.channels = a.shape()[1];
+            p.height = a.shape()[2];
+            p.width = a.shape()[3];
+            p.batch = a.shape()[0];
+            p.stage = 1;
+            p.path = static_cast<uint32_t>(PhotoPath::MaskedFused);
+            p.target_byte = t.dtype() == DataType::UInt8;
+            p.mask_byte = m.dtype() != DataType::Float32;
+            p.weight = 1.0f;
+            const size_t tiles = ((size_t(p.width) + 15) / 16) * ((size_t(p.height) + 15) / 16) * p.batch * p.channels;
+            const std::array reads{ref(a), ref(t), ref(m)};
+            const std::array writes{ref(map)};
+            vulkan::dispatch("photometric_fused", p, reads, writes, vulkan::groups(tiles * 256), p.stage | (p.path << 3));
+            return map;
         }
         void map_to_error(In map, Out error) {
             LFS_ASSERT_MSG(map.is_valid() && map.dtype() == DataType::Float32 && map.is_contiguous() &&
@@ -314,6 +433,8 @@ namespace lfs::training {
                 return;
             auto& s = state(saved);
             s.arena = {};
+            s.step_scratch = {};
+            s.step_partials = {};
             s.map = {};
             s.cs = {};
             s.gradient = {};
@@ -321,7 +442,12 @@ namespace lfs::training {
             s.required = s.capacity = 0;
             s.kind = PhotoPath::L1;
         }
-        const PhotometricOps ops{create, evaluate, metric, error_map, map_to_error, workspace_bytes, shrink, reset};
+        const PhotometricOps ops{create, evaluate, metric, masked_metric_map, error_map, map_to_error, workspace_bytes, shrink, reset, nullptr,
+                                 [](PhotoSaved& saved, const StepScratchAllocator& allocate) {
+                                     auto& s = state(saved);
+                                     s.step_partials = {};
+                                     s.step_scratch = allocate;
+                                 }};
     } // namespace
     const gpu_ops::PhotometricOps& vulkan_photometric_ops() { return ops; }
 } // namespace lfs::training

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "app/application.hpp"
+#include "app/batch_trainer.hpp"
+#include "app/compare.hpp"
 #include "app/converter.hpp"
 #include "app/gpu_preflight.hpp"
 #include "app/licht_command.hpp"
@@ -13,6 +15,7 @@
 #include "core/error.hpp"
 #include "core/executable_path.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/session_breadcrumb.hpp"
 #include "core/tensor_backend.hpp"
@@ -24,9 +27,11 @@
 #include "lfs_core_abi_stamp.h"
 #include "preferences.hpp"
 #include "preprocessing/preprocess.hpp"
+#include "preprocessing/video_mask_command.hpp"
 #include "python/plugin_runner.hpp"
 #include "python/runner.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #if LFS_HAS_CUDA
 #include <cuda_runtime.h>
@@ -37,6 +42,10 @@
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace {
 #if defined(__APPLE__) && defined(LFS_GRAPHICS_VULKAN)
@@ -51,7 +60,7 @@ namespace {
         const auto bundled_manifest = lfs::core::getExecutableDir().parent_path() /
                                       "share/vulkan/icd.d/MoltenVK_icd.json";
         std::error_code bundled_error;
-        if (std::filesystem::is_regular_file(bundled_manifest, bundled_error)) {
+        if (lfs::core::native_fs::is_regular_file(bundled_manifest, bundled_error)) {
             (void)lfs::core::environment::set_value("VK_DRIVER_FILES", bundled_manifest.string());
         }
         // A portable bundle must not silently use the build machine's Homebrew ICD.
@@ -59,7 +68,7 @@ namespace {
         const auto try_prefix = [](const std::filesystem::path& prefix) {
             const auto manifest = prefix / "etc/vulkan/icd.d/MoltenVK_icd.json";
             std::error_code error;
-            if (!std::filesystem::is_regular_file(manifest, error))
+            if (!lfs::core::native_fs::is_regular_file(manifest, error))
                 return false;
             return lfs::core::environment::set_value("VK_DRIVER_FILES", manifest.string());
         };
@@ -123,6 +132,7 @@ namespace {
     // process* (NVML per-PID, not device-wide cudaMemGetInfo). Each phase is the delta
     // against the previous probe so the sum reconstructs the total context cost.
     void analyzeCudaContextDistribution() {
+        lfs::core::activate_selected_cuda_device();
         auto& p = lfs::diagnostics::VramProfiler::instance();
 
         // Phase 1: primary context creation. cudaFree(nullptr) is a documented idiom that
@@ -204,6 +214,7 @@ namespace {
             } else if constexpr (std::is_same_v<T, lfs::io::args::TensorBackendSelftestMode>) {
                 const char* name = mode.backend == lfs::core::GpuBackend::Vulkan  ? "vulkan"
                                    : mode.backend == lfs::core::GpuBackend::Metal ? "metal"
+                                   : mode.backend == lfs::core::GpuBackend::HIP   ? "hip"
                                                                                   : "cuda";
                 const lfs::Status status = lfs::core::tensor_backend_selftest(mode.backend);
                 if (status) {
@@ -217,6 +228,16 @@ namespace {
                 // Converting trains nothing, so any tensor backend can run it.
                 preflightGpuOrExit(false, true);
                 return lfs::app::run_converter(mode.params);
+            } else if constexpr (std::is_same_v<T, lfs::io::args::VoxelizeMode>) {
+                if (lfs::core::default_gpu_backend() != lfs::core::GpuBackend::CUDA) {
+                    std::println(stderr, "Collision generation requires the CUDA tensor backend.");
+                    return 1;
+                }
+#if LFS_HAS_CUDA
+                applyCudaContextTuning();
+#endif
+                preflightGpuOrExit(false);
+                return lfs::app::run_voxelizer(mode);
             } else if constexpr (std::is_same_v<T, lfs::io::args::Mesh2SplatMode>) {
                 preflightGpuOrExit(false);
                 return lfs::app::run_mesh2splat(mode.params);
@@ -229,28 +250,78 @@ namespace {
                     preflightGpuOrExit(false);
                 }
                 return lfs::preprocessing::run_preprocess(mode.params);
+            } else if constexpr (std::is_same_v<T, lfs::io::args::VideoMaskMode>) {
+                if (!mode.params.download_only)
+                    preflightGpuOrExit(false);
+                return lfs::preprocessing::run_video_masking(mode.params);
+            } else if constexpr (std::is_same_v<T, lfs::io::args::CompareMode>) {
+                if constexpr (!LFS_BUILD_TRAINER) {
+                    std::println(stderr, "Image comparison is not included in this build.");
+                    return 1;
+                } else {
+                    preflightGpuOrExit(false);
+                    return lfs::app::run_compare(mode.params);
+                }
             } else if constexpr (std::is_same_v<T, lfs::io::args::PluginMode>) {
                 return lfs::python::run_plugin_command(mode);
             } else if constexpr (std::is_same_v<T, lfs::io::args::LichtMode>) {
                 return lfs::app::run_licht_command(mode);
+            } else if constexpr (std::is_same_v<T, lfs::io::args::BatchTrainingMode>) {
+                if constexpr (!LFS_BUILD_TRAINER) {
+                    std::println(stderr, "Batch training is not included in this build.");
+                    return 1;
+                } else {
+                    if (!mode.params.dry_run) {
+                        preflightGpuOrExit(false);
+                    }
+                    return lfs::app::run_batch_training(mode.params);
+                }
             } else if constexpr (std::is_same_v<T, lfs::io::args::TrainingMode>) {
+                const auto& params = *mode.params;
+                if (params.optimization.headless && !params.python_scripts.empty() &&
+                    params.dataset.data_path.empty() && !params.dataset_project &&
+                    !params.resume_checkpoint && !params.resume_project) {
+                    // Script-only headless invocations do not initialize the GPU or training.
+                    static bool output_failed = false;
+                    lfs::python::set_output_callback([](const std::string& text, const bool is_error) {
+                        if (std::fwrite(text.data(), 1, text.size(), is_error ? stderr : stdout) != text.size())
+                            output_failed = true;
+                    });
+                    const auto status = lfs::python::run_scripts(params.python_scripts, false);
+                    if (!status)
+                        std::println(stderr, "Error: {}", status.error().user_message());
+                    lfs::python::finalize();
+                    lfs::python::set_output_callback({});
+                    const bool output_flushed = std::fflush(stdout) == 0;
+                    const bool error_flushed = std::fflush(stderr) == 0;
+                    const int code = status && !output_failed && output_flushed && error_flushed ? 0 : 1;
+                    if (code == 0)
+                        lfs::core::mark_clean_exit();
+                    lfs::core::flush_and_exit(code);
+                }
                 if constexpr (!LFS_BUILD_TRAINER) {
                     if (mode.params->optimization.headless && !mode.params->render_path) {
                         std::println(stderr, "Training is not included in this build.");
                         return 1;
                     }
                 }
+#ifdef __GLIBC__
+                // Training workers create many short-lived glibc arenas. Limit their
+                // retained heap without overriding an explicit user setting.
+                if (std::getenv("MALLOC_ARENA_MAX") == nullptr)
+                    (void)mallopt(M_ARENA_MAX, 4);
+#endif
                 LOG_INFO("LichtFeld Studio");
                 LOG_INFO("version {} | tag {}", GIT_TAGGED_VERSION, GIT_COMMIT_HASH_SHORT);
 
                 const bool interactive =
                     !mode.params->optimization.headless && !mode.params->render_path;
-                // A Vulkan viewer still constructs a CUDA trainer when a dataset opens.
-                // The primary context has to exist before that open.
+                // Only a CUDA session needs a primary CUDA context. An explicit
+                // Vulkan choice must stay independent of the NVIDIA device.
 #if LFS_HAS_CUDA
                 const bool warm_cuda_context =
-                    lfs::core::gpu_backend_available(lfs::core::GpuBackend::CUDA) &&
-                    (lfs::core::default_gpu_backend() == lfs::core::GpuBackend::CUDA || interactive);
+                    lfs::core::configured_gpu_backend() == lfs::core::GpuBackend::CUDA &&
+                    lfs::core::gpu_backend_available(lfs::core::GpuBackend::CUDA);
 
                 // Driver-level tuning must precede *any* CUDA call, including the pre-flight
                 // gate and the cudaFree(nullptr) inside analyzeCudaContextDistribution.
@@ -269,7 +340,7 @@ namespace {
                 // plugin, and mesh2splat must not create a CUDA primary context just
                 // for HUD metrics.
 #if LFS_HAS_CUDA
-                if (warm_cuda_context) {
+                if (warm_cuda_context && lfs::core::configured_gpu_backend() == lfs::core::GpuBackend::CUDA) {
                     analyzeCudaContextDistribution();
                 }
 #endif
@@ -344,6 +415,8 @@ int main(int argc, char* argv[]) {
                                         ? lfs::vis::TensorPreferenceState{}
                                         : lfs::vis::UserPreferences::instance().sanitizeTensorBackend();
     const auto options_status = lfs::core::set_tensor_backend_options(tensor_preferences.options);
+    lfs::vis::recordGpuStartupPreferences(use_default_preferences ? lfs::vis::TensorPreferenceState{}
+                                                                  : lfs::vis::UserPreferences::instance().tensorBackend());
     // An automatic preference leaves the choice to default_gpu_backend().
     const auto backend_status = tensor_preferences.backend
                                     ? lfs::core::set_default_gpu_backend(*tensor_preferences.backend)
@@ -362,7 +435,9 @@ int main(int argc, char* argv[]) {
     const int exit_code = lfs::core::run_with_exception_firewall(
         [&result] { return run_mode(std::move(*result)); });
     // CLI modes return here without the viewer's explicit GPU teardown. Drain
-    // their backends before validation layers and driver libraries are unloaded.
+    // their backends before validation layers and driver libraries are unloaded:
+    // static destruction is too late (on Windows the CUDA runtime has unloaded by
+    // then, and each release it refuses is reported as a failure).
     // Licht embedding and its help path never initialize a GPU; teardown probes CUDA.
     if (!cpu_only_licht_mode)
         lfs::core::teardown_gpu_before_exit();

@@ -19,6 +19,7 @@
 #include <glm/glm.hpp>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <vulkan/vulkan.h>
@@ -38,6 +39,7 @@ namespace lfs::vis {
         using RenderRequest = PointSceneRenderer::RenderRequest;
         using CropBox = PointSceneRenderer::CropBox;
         using CropEllipsoid = PointSceneRenderer::CropEllipsoid;
+        using CropPolygon = PointSceneRenderer::CropPolygon;
 
         static constexpr float kDepthSamplePending = PointSceneRenderer::kDepthSamplePending;
         using DepthSampleRequest = PointSceneRenderer::DepthSampleRequest;
@@ -52,9 +54,11 @@ namespace lfs::vis {
             VulkanContext& context,
             const RenderRequest& request,
             RenderTargetId target);
+        // uint8_rgba copies the attachment. The default stays the float RGB readback.
         [[nodiscard]] std::expected<std::shared_ptr<lfs::core::Tensor>, std::string> readOutputImage(
             VulkanContext& context,
-            RenderTargetId target);
+            RenderTargetId target,
+            bool uint8_rgba = false);
 
         [[nodiscard]] bool hasRenderTarget(RenderTargetId target) const;
         [[nodiscard]] bool releaseRenderTarget(RenderTargetId target);

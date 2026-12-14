@@ -3,6 +3,7 @@
 
 #include "core/image_codecs.hpp"
 #include "core/image_exr.hpp"
+#include "core/native_fs.hpp"
 #include <Imath/half.h>
 #include <OpenEXR/ImfChannelList.h>
 #include <OpenEXR/ImfDeepScanLineOutputFile.h>
@@ -43,7 +44,7 @@ namespace {
         std::ofstream file_;
 
     public:
-        explicit OutputStream(const std::filesystem::path& p) : exr::OStream("fixture"), file_(p, std::ios::binary) {}
+        explicit OutputStream(const std::filesystem::path& p) : exr::OStream("fixture"), file_(lfs::core::native_fs::native_path(p), std::ios::binary) {}
         void write(const char c[], int n) override {
             if (!file_.write(c, n))
                 throw std::runtime_error("fixture write failed");
@@ -55,7 +56,7 @@ namespace {
         std::ifstream file_;
 
     public:
-        explicit InputStream(const std::filesystem::path& p) : exr::IStream("fixture"), file_(p, std::ios::binary) {}
+        explicit InputStream(const std::filesystem::path& p) : exr::IStream("fixture"), file_(lfs::core::native_fs::native_path(p), std::ios::binary) {}
         bool read(char c[], int n) override {
             if (!file_.read(c, n))
                 throw std::runtime_error("fixture read failed");
@@ -80,7 +81,7 @@ namespace {
         }
         ~Fixture() {
             std::error_code ec;
-            std::filesystem::remove(path, ec);
+            lfs::core::native_fs::remove(path, ec);
         }
 
         void write(exr::Compression compression, bool tiled, exr::PixelType type,
@@ -173,6 +174,14 @@ namespace {
         codec::Image parallel;
         ASSERT_TRUE(codec::decode_exr(fixture.path, parallel, error, 4)) << error;
         EXPECT_EQ(parallel.data, image.data);
+        std::ifstream stream(lfs::core::native_fs::native_path(fixture.path), std::ios::binary);
+        const std::vector<uint8_t> encoded{std::istreambuf_iterator<char>(stream), {}};
+        codec::Image memory;
+        ASSERT_TRUE(codec::decode_memory(encoded.data(), encoded.size(), memory, error)) << error;
+        EXPECT_EQ(memory.data, image.data);
+        ASSERT_TRUE(codec::decode_exr_memory(encoded, memory, error, 4)) << error;
+        EXPECT_EQ(memory.data, image.data);
+
         EXPECT_EQ(image.width, fixture.width);
         EXPECT_EQ(image.height, fixture.height);
         EXPECT_EQ(image.channels, 4);
@@ -266,6 +275,11 @@ namespace {
         codec::Image parallel;
         ASSERT_TRUE(codec::decode_exr(f.path, parallel, error, 4)) << error;
         EXPECT_EQ(parallel.data, image.data);
+        std::ifstream stream(lfs::core::native_fs::native_path(f.path), std::ios::binary);
+        const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(stream), {}};
+        codec::Image memory;
+        ASSERT_TRUE(codec::decode_exr_memory(bytes, memory, error)) << error;
+        EXPECT_EQ(memory.data, image.data);
         const auto* pixels = reinterpret_cast<const float*>(image.data.data());
         for (size_t i = 0; i < values.size(); ++i) {
             const float expected = static_cast<float>(values[i]);
@@ -336,6 +350,7 @@ namespace {
             ASSERT_LE(offset + 8 + packed, bytes.size());
             std::fill_n(bytes.begin() + static_cast<std::ptrdiff_t>(offset + 8), packed, std::bit_cast<char>(uint8_t{0xff}));
             write_bytes(damaged.path, bytes);
+            const auto good_bytes = read_bytes(good.path);
             std::vector<std::future<void>> jobs;
             for (int i = 0; i < 8; ++i) {
                 jobs.push_back(std::async(std::launch::async, [&, i] {
@@ -344,7 +359,10 @@ namespace {
                     image.data = {42};
                     std::string error = "stale diagnostic";
                     const bool corrupt = (i % 2) == 0;
-                    const bool success = codec::decode_exr(corrupt ? damaged.path : good.path, image, error, 4);
+                    const auto& input = corrupt ? bytes : good_bytes;
+                    const bool success = (i & 2)
+                                             ? codec::decode_exr_memory({reinterpret_cast<const uint8_t*>(input.data()), input.size()}, image, error, 4)
+                                             : codec::decode_exr(corrupt ? damaged.path : good.path, image, error, 4);
                     EXPECT_EQ(success, !corrupt);
                     if (corrupt) {
                         EXPECT_EQ(image.width, 7);
@@ -461,7 +479,38 @@ namespace {
             EXPECT_FALSE(codec::probe(f.path, info, error));
             EXPECT_FALSE(error.empty());
             EXPECT_FALSE(codec::decode(f.path, image, error));
+            const auto file_error = error;
+            std::ifstream stream(lfs::core::native_fs::native_path(f.path), std::ios::binary);
+            const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(stream), {}};
+            image = {7, 8, 3, codec::SampleType::UInt8, {1, 2, 3}};
+            EXPECT_FALSE(codec::decode_exr_memory(bytes, image, error));
+            EXPECT_EQ(error, file_error);
+            EXPECT_EQ(image.data, (std::vector<uint8_t>{1, 2, 3}));
         }
+    }
+    TEST(ExrCodecRegression, UnicodeLongPathMatchesReferenceWithoutWindowsOptIn) {
+        namespace fs = lfs::core::native_fs;
+#ifdef LFS_REQUIRE_LONG_PATHS_DISABLED
+        ASSERT_EQ(fs::process_long_paths_enabled(), std::optional<bool>(false));
+#endif
+        Fixture fixture;
+        const auto root = fs::temp_directory_path() / ("lfs-exr-long-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        struct Cleanup {
+            fs::path path;
+            ~Cleanup() {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+                EXPECT_FALSE(ec);
+            }
+        } cleanup{root};
+        auto directory = root;
+        for (int i = 0; i < 12; ++i)
+            directory /= fs::path(u8"directory_\u6e2c\u8a66_01234567890123456789");
+        fs::create_directories(directory);
+        fixture.path = directory / fs::path(u8"lighting_\u6e2c\u8a66.EXR");
+        ASSERT_GT(fixture.path.native().size(), 260u);
+        fixture.write(exr::ZIP_COMPRESSION, false, exr::HALF);
+        expect_reference(fixture, false);
     }
     TEST(ExrCodecRegression, UnicodeAndUppercaseExtension) {
         Fixture f;

@@ -8,6 +8,19 @@
 - Ninja for preset builds
 - Apple Clang from Xcode 26+ (macOS), GCC 14+ (Linux) or Visual Studio 2022 v17.10+ (Windows)
 
+The manifest pins FFmpeg 9.0.2 and `ffnvcodec` 13.0.19.0 (NVENC API 13.0).
+NVENC video export requires NVIDIA driver **570.0 or newer on Windows and Linux**
+and a GPU supporting the selected codec. CUDA and the GPU model may impose a
+higher minimum. WSL uses the Windows host driver. See
+[video export requirements](development/media-hevc-export.md#nvidia-driver-requirements)
+for provider and fallback behavior; this requirement does not apply to macOS
+VideoToolbox or software-only video processing.
+
+FFmpeg 9 changes its library ABI. Reconfigure and rebuild all linked targets
+through vcpkg after updating; do not replace FFmpeg DLLs from another build.
+The separately installed `ffmpeg`/`ffprobe` fixture tools do not determine the
+version linked into LichtFeld Studio.
+
 Windows builds require the **C++ Clang Compiler for Windows** Visual Studio
 Installer individual component in addition to the regular C++ desktop workload.
 It provides `clang-cl`, which is used only to build libplacebo (an unconditional
@@ -75,7 +88,7 @@ already exist:
 git clone --recurse-submodules https://github.com/MrNeRF/LichtFeld-Studio.git
 cd LichtFeld-Studio
 git clone https://github.com/microsoft/vcpkg.git ../vcpkg
-git -C ../vcpkg checkout dc1232a6e05dcc49703091e83743e3b4df9b9b7c
+git -C ../vcpkg checkout a35a4bc4b5beb29c20cd8653f7d2248010de1223
 ../vcpkg/bootstrap-vcpkg.sh -disableMetrics
 export VCPKG_ROOT="$(cd ../vcpkg && pwd)"
 ```
@@ -318,6 +331,8 @@ cloud exist on disk.
 
 ## Distribution Contents
 
+Linux:
+
 ```
 dist/
 ├── bin/
@@ -327,6 +342,14 @@ dist/
 ├── share/LichtFeld-Studio/ # Shaders, icons, fonts
 └── LICENSE                 # GPL-3.0
 ```
+
+Windows portable packages contain `LichtFeld-Studio.exe` at the root, runtime
+DLLs and `bin.manifest` in `bin/`, Python's standard library in `Lib/`, and
+resources in `share/LichtFeld-Studio/`. Launch the root executable and keep the
+whole package together; `bin/bin.manifest` is required to resolve its DLLs.
+Use a full `cmake --install` to assemble the distribution. Packaging requires
+the Windows SDK `mt.exe` selected by CMake to update the installed executable's
+manifest before distribution signing.
 
 ## CMake Options
 
@@ -369,7 +392,7 @@ cache entry.
 
 **"no kernel image is available"** - GPU is older than `BUILD_CUDA_MIN_SM`. Rebuild with lower value.
 
-**Missing libraries on target** - Use `run_lichtfeld.sh` (Linux) or ensure DLLs are with .exe (Windows).
+**Missing libraries on target** - Use `run_lichtfeld.sh` (Linux). For Windows portable packages, keep `bin/` and `bin/bin.manifest` beside the root executable; DLLs stay inside `bin/`. Regular Windows builds keep their existing DLL layout.
 
 **"SDL3 was found, but the resolved SDL build does not expose an X11 or Wayland video backend"** - A stale vcpkg SDL3 artifact is being reused. Remove SDL3 from the local vcpkg install/build cache, then reconfigure with binary-cache bypass enabled:
 

@@ -60,10 +60,15 @@ def _install_recording_lf(monkeypatch):
         "SCALE",
         "ALIGN",
         "CROP_BOX",
+        "WALK",
+        "VR",
+        "EDITOR",
+        "IMAGE_PREVIEW",
     )
     action_names = (
         "NONE",
         "CAMERA_ORBIT",
+        "EXIT_WALK",
         "CAMERA_PAN",
         "CAMERA_ZOOM",
         "CAMERA_ROLL",
@@ -131,6 +136,7 @@ def _install_recording_lf(monkeypatch):
         "TOOL_SCALE",
         "TOOL_MIRROR",
         "TOOL_ALIGN",
+        "TOOL_SCALE_DISTANCE",
         "PIE_MENU",
         "DEPTH_ADJUST_NEAR",
         "HISTOGRAM_ZOOM_MARKED",
@@ -150,6 +156,11 @@ def _install_recording_lf(monkeypatch):
         "TOGGLE_QUAD_VIEW",
         "TOGGLE_MAXIMIZE_AREA",
         "TOGGLE_NODE_EDITOR",
+        "IMAGE_PREVIEW_DELETE",
+        "IMAGE_PREVIEW_GENERATE",
+        "IMAGE_PREVIEW_REMOVE_POINT",
+        "TOGGLE_LEFT_DOCK",
+        "TOGGLE_RIGHT_DOCK",
     )
     tool_mode = IntEnum("ToolMode", {name: i for i, name in enumerate(tool_mode_names)})
     action_enum = IntEnum("Action", {name: i for i, name in enumerate(action_names)})
@@ -190,6 +201,7 @@ def _install_recording_lf(monkeypatch):
         add_hook=lambda *args, **kwargs: step_side_effects.append(("hook", args)),
         remove_hook=lambda *args, **kwargs: None,
         on_open_camera_preview=lambda cb: step_side_effects.append(("camera_preview", cb)),
+        on_open_image_preview=lambda cb, **kwargs: step_side_effects.append(("image_preview", cb, kwargs)),
         on_show_new_project_dialog=lambda cb: None,
         on_show_resume_checkpoint_popup=lambda cb: None,
         on_request_exit=lambda cb: None,
@@ -357,7 +369,7 @@ def test_isolation_mid_step_failure_still_registers_later_panels(panels_module, 
     assert any("Traceback" in msg for msg in state.log_errors), state.log_errors
 
 
-def test_all_good_registers_in_order_with_rendering_first(panels_module):
+def test_all_good_registers_in_order_with_rendering_first(panels_module, monkeypatch):
     """Happy path: all real steps succeed, RenderingPanel is first register_class."""
     module, state = panels_module
 
@@ -394,6 +406,17 @@ def test_all_good_registers_in_order_with_rendering_first(panels_module):
 
     # Image preview callback hookup is part of image_preview_panel step.
     assert any(effect[0] == "camera_preview" for effect in state.side_effects)
+    callbacks = [effect for effect in state.side_effects if effect[0] == "image_preview"]
+    assert len(callbacks) == 1
+    _, callback, options = callbacks[0]
+    assert options == {"include_sequence": True}
+    opened = []
+    preview = ModuleType("lfs_plugins.image_preview_panel")
+    preview.open_extracted_frame_preview = lambda *args: opened.append(args)
+    monkeypatch.setitem(sys.modules, preview.__name__, preview)
+    paths, sequence = ["frames/frame_00001.png"], {"run": "extraction-a"}
+    callback(paths, "sam-video.lfw", sequence)
+    assert opened == [(paths, "sam-video.lfw", sequence)]
 
 
 def test_project_manager_auto_open_does_not_wait_for_startup_overlay(panels_module):
@@ -431,6 +454,31 @@ def test_lazy_panel_metadata_matches_real_classes(panels_module):
         assert [getattr(lazy, field, None) for field in checked] == [
             getattr(real, field, None) for field in checked
         ], spec_name
+
+
+def test_lazy_panel_delegates_visibility_changes_to_the_retained_implementation(panels_module, monkeypatch):
+    module, state = panels_module
+    events = []
+    monkeypatch.setattr(state.lf.ui.Panel, "on_visibility_changed", lambda _self, visible: events.append("base"), raising=False)
+    implementation = ModuleType("lfs_plugins.preferences_panel")
+    class PreferencesPanel:
+        def on_visibility_changed(self, visible):
+            events.append(visible)
+    implementation.PreferencesPanel = PreferencesPanel
+    monkeypatch.setitem(sys.modules, implementation.__name__, implementation)
+    module._register_lazy_panel(state.lf, "preferences")
+    proxy = state.registered_classes[-1]()
+    assert proxy._implementation is None
+    proxy.on_visibility_changed(False)
+    proxy.on_visibility_changed(True)
+    assert events == [False, True]
+
+
+def test_preferences_refreshes_external_keymap_changes(panels_module):
+    module, _state = panels_module
+    spec = module.PANEL_SPECS["preferences"]
+    assert spec.update_policy == "interval"
+    assert 0 < spec.update_interval_ms <= 100
 
 
 def test_lichtfeld_import_failure_returns_false_and_skips_steps(monkeypatch):

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "python/python_runtime.hpp"
 #include "visualizer/input/input_bindings.hpp"
@@ -103,6 +104,14 @@ namespace lfs::python {
 
         // Expose Action enum
         nb::enum_<Action>(keymap, "Action")
+            .value("EDITOR_TOGGLE_KIND", Action::EDITOR_TOGGLE_KIND)
+            .value("EDITOR_RUN", Action::EDITOR_RUN)
+            .value("EDITOR_STOP", Action::EDITOR_STOP)
+            .value("IMAGE_PREVIEW_DELETE", Action::IMAGE_PREVIEW_DELETE)
+            .value("IMAGE_PREVIEW_GENERATE", Action::IMAGE_PREVIEW_GENERATE)
+            .value("IMAGE_PREVIEW_REMOVE_POINT", Action::IMAGE_PREVIEW_REMOVE_POINT)
+            .value("TOGGLE_LEFT_DOCK", Action::TOGGLE_LEFT_DOCK)
+            .value("TOGGLE_RIGHT_DOCK", Action::TOGGLE_RIGHT_DOCK)
             .value("NONE", Action::NONE)
             .value("CAMERA_ORBIT", Action::CAMERA_ORBIT)
             .value("CAMERA_PAN", Action::CAMERA_PAN)
@@ -116,6 +125,7 @@ namespace lfs::python {
             .value("CAMERA_MOVE_DOWN", Action::CAMERA_MOVE_DOWN)
             .value("CAMERA_RESET_HOME", Action::CAMERA_RESET_HOME)
             .value("CAMERA_SET_HOME", Action::CAMERA_SET_HOME)
+            .value("CAMERA_RESTORE_HOME", Action::CAMERA_RESTORE_HOME)
             .value("CAMERA_FOCUS_SELECTION", Action::CAMERA_FOCUS_SELECTION)
             .value("CAMERA_SET_PIVOT", Action::CAMERA_SET_PIVOT)
             .value("CAMERA_NEXT_VIEW", Action::CAMERA_NEXT_VIEW)
@@ -175,6 +185,7 @@ namespace lfs::python {
             .value("TOOL_SCALE", Action::TOOL_SCALE)
             .value("TOOL_MIRROR", Action::TOOL_MIRROR)
             .value("TOOL_ALIGN", Action::TOOL_ALIGN)
+            .value("TOOL_SCALE_DISTANCE", Action::TOOL_SCALE_DISTANCE)
             .value("PIE_MENU", Action::PIE_MENU)
             .value("DEPTH_ADJUST_NEAR", Action::DEPTH_ADJUST_NEAR)
             .value("HISTOGRAM_ZOOM_MARKED", Action::HISTOGRAM_ZOOM_MARKED)
@@ -203,17 +214,33 @@ namespace lfs::python {
             .value("TOGGLE_QUAD_VIEW", Action::TOGGLE_QUAD_VIEW)
             .value("TOGGLE_MAXIMIZE_AREA", Action::TOGGLE_MAXIMIZE_AREA)
             .value("TOGGLE_NODE_EDITOR", Action::TOGGLE_NODE_EDITOR)
-            .value("DEPTH_WINDOW_DRAG", Action::DEPTH_WINDOW_DRAG);
+            .value("DEPTH_WINDOW_DRAG", Action::DEPTH_WINDOW_DRAG)
+            .value("TOGGLE_PYTHON_CONSOLE", Action::TOGGLE_PYTHON_CONSOLE)
+            .value("NEXT_SIDEBAR_CATEGORY", Action::NEXT_SIDEBAR_CATEGORY)
+            .value("PREVIOUS_SIDEBAR_CATEGORY", Action::PREVIOUS_SIDEBAR_CATEGORY)
+            .value("REMOVE_LAST_POINT", Action::REMOVE_LAST_POINT)
+            .value("APPLY_ALIGNMENT", Action::APPLY_ALIGNMENT)
+            .value("INSERT_CROP_POLYGON_VERTEX", Action::INSERT_CROP_POLYGON_VERTEX)
+            .value("REMOVE_CROP_POLYGON_VERTEX", Action::REMOVE_CROP_POLYGON_VERTEX)
+            .value("EXIT_WALK", Action::EXIT_WALK)
+            .value("VR_SNAP_TURN_LEFT", Action::VR_SNAP_TURN_LEFT)
+            .value("VR_SNAP_TURN_RIGHT", Action::VR_SNAP_TURN_RIGHT)
+            .value("VR_RECENTER", Action::VR_RECENTER)
+            .value("EXIT_VR", Action::EXIT_VR);
 
         // Expose ToolMode enum
         nb::enum_<ToolMode>(keymap, "ToolMode")
+            .value("EDITOR", ToolMode::EDITOR)
+            .value("IMAGE_PREVIEW", ToolMode::IMAGE_PREVIEW)
             .value("GLOBAL", ToolMode::GLOBAL)
             .value("SELECTION", ToolMode::SELECTION)
             .value("TRANSLATE", ToolMode::TRANSLATE)
             .value("ROTATE", ToolMode::ROTATE)
             .value("SCALE", ToolMode::SCALE)
             .value("ALIGN", ToolMode::ALIGN)
-            .value("CROP_BOX", ToolMode::CROP_BOX);
+            .value("CROP_BOX", ToolMode::CROP_BOX)
+            .value("WALK", ToolMode::WALK)
+            .value("VR", ToolMode::VR);
 
         // Expose Modifier enum
         nb::enum_<Modifier>(keymap, "Modifier")
@@ -255,6 +282,16 @@ namespace lfs::python {
             },
             nb::arg("mode"), nb::arg("key"), nb::arg("modifiers") = 0,
             "Get action bound to a key in given mode");
+
+        keymap.def(
+            "get_action_for_mouse_button",
+            [](ToolMode mode, MouseButton button, int modifiers, bool is_double_click) {
+                if (!get_keymap_bindings())
+                    return Action::NONE;
+                return get_keymap_bindings()->getActionForMouseButton(mode, button, modifiers, is_double_click);
+            },
+            nb::arg("mode"), nb::arg("button"), nb::arg("modifiers") = 0, nb::arg("is_double_click") = false,
+            "Get action bound to a mouse button in given mode");
 
         keymap.def(
             "get_action_for_scroll",
@@ -515,6 +552,15 @@ namespace lfs::python {
             "Check if waiting for potential double-click");
 
         keymap.def(
+            "take_altgr_capture_rejection",
+            []() {
+                if (!get_keymap_bindings())
+                    return false;
+                return get_keymap_bindings()->takeAltGrCaptureRejection();
+            },
+            "Return and clear an unsupported AltGr capture notice");
+
+        keymap.def(
             "get_captured_trigger",
             []() -> nb::object {
                 if (!get_keymap_bindings())
@@ -554,8 +600,8 @@ namespace lfs::python {
                     return;
                 if (const auto config_dir = InputBindings::getConfigDir()) {
                     const auto saved_path = *config_dir / "Default.json";
-                    if (std::filesystem::exists(saved_path)) {
-                        std::filesystem::remove(saved_path);
+                    if (lfs::core::native_fs::exists(saved_path)) {
+                        lfs::core::native_fs::remove(saved_path);
                     }
                 }
                 get_keymap_bindings()->loadProfile("Default");

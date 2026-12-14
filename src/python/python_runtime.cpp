@@ -7,6 +7,7 @@
 #include "core/modal_event.hpp"
 #include "core/operator_callbacks.hpp"
 #include "gil.hpp"
+#include "visualizer/visualizer.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -350,6 +351,28 @@ namespace lfs::python {
     void set_visualizer(vis::Visualizer* viewer) { g_visualizer.store(viewer); }
     vis::Visualizer* get_visualizer() { return g_visualizer.load(); }
 
+    void markProjectSessionChapterCommitted(
+        const std::string_view chapter) {
+        auto* const viewer = get_visualizer();
+        if (!viewer)
+            return;
+        if (viewer->isOnViewerThread()) {
+            viewer->projectMarkSessionChapterCommitted(chapter);
+            return;
+        }
+        // Panel callbacks can be deferred until after session restore returns.
+        if (viewer->projectSessionRestoreInProgress())
+            return;
+        if (!viewer->acceptsPostedWork())
+            return;
+        const std::string chapter_copy(chapter);
+        viewer->postWork({.run = [viewer, chapter_copy] {
+            if (get_visualizer() == viewer &&
+                !viewer->projectSessionRestoreInProgress())
+                viewer->projectMarkSessionChapterCommitted(chapter_copy);
+        }});
+    }
+
     void set_parameter_manager(vis::ParameterManager* pm) { g_parameter_manager.store(pm); }
     vis::ParameterManager* get_parameter_manager() { return g_parameter_manager.load(); }
 
@@ -413,6 +436,9 @@ namespace lfs::python {
         std::function<float()> g_splat_simplify_progress;
         std::function<std::string()> g_splat_simplify_stage;
         std::function<std::string()> g_splat_simplify_error;
+        std::mutex g_camera_selection_operation_mutex;
+        std::string g_camera_selection_operation;
+        uint64_t g_camera_selection_group_id = 0;
     } // namespace
 
     void set_splat_simplify_callbacks(SplatSimplifyStartFn start,
@@ -443,6 +469,26 @@ namespace lfs::python {
     float invoke_splat_simplify_progress() { return g_splat_simplify_progress ? g_splat_simplify_progress() : 0.0f; }
     std::string invoke_splat_simplify_stage() { return g_splat_simplify_stage ? g_splat_simplify_stage() : std::string{}; }
     std::string invoke_splat_simplify_error() { return g_splat_simplify_error ? g_splat_simplify_error() : std::string{}; }
+
+    void set_camera_selection_operation(std::string operation) {
+        const std::lock_guard lock(g_camera_selection_operation_mutex);
+        g_camera_selection_operation = std::move(operation);
+    }
+
+    std::string get_camera_selection_operation() {
+        const std::lock_guard lock(g_camera_selection_operation_mutex);
+        return g_camera_selection_operation;
+    }
+
+    void set_camera_selection_group_id(const uint64_t group_id) {
+        const std::lock_guard lock(g_camera_selection_operation_mutex);
+        g_camera_selection_group_id = group_id;
+    }
+
+    uint64_t get_camera_selection_group_id() {
+        const std::lock_guard lock(g_camera_selection_operation_mutex);
+        return g_camera_selection_group_id;
+    }
 
     namespace {
         GetSelectedCameraUidCallback g_get_selected_camera_cb = nullptr;
@@ -1578,6 +1624,46 @@ namespace lfs::python {
         if (g_invoke_viewport_overlay_cb) {
             g_invoke_viewport_overlay_cb(view_matrix, proj_matrix, vp_pos, vp_size,
                                          cam_pos, cam_fwd, overlay_renderer, draw_list);
+        }
+    }
+
+    static std::function<void(float)> g_scene_time_callback;
+    static std::mutex g_scene_time_mutex;
+
+    void set_scene_time_callback(std::function<void(float)> callback) {
+        // Callback destruction can acquire the GIL; never do it under this lock.
+        {
+            std::lock_guard lock(g_scene_time_mutex);
+            g_scene_time_callback.swap(callback);
+        }
+    }
+
+    void clear_scene_time_callback() {
+        std::function<void(float)> previous;
+        {
+            std::lock_guard lock(g_scene_time_mutex);
+            previous.swap(g_scene_time_callback);
+        }
+    }
+
+    bool has_scene_time_callback() {
+        std::lock_guard lock(g_scene_time_mutex);
+        return g_scene_time_callback != nullptr;
+    }
+
+    void tick_scene_time_callback(float clip_time) {
+        std::function<void(float)> cb;
+        {
+            std::lock_guard lock(g_scene_time_mutex);
+            cb = g_scene_time_callback;
+        }
+        if (cb) {
+            const GilAcquire gil;
+            try {
+                cb(clip_time);
+            } catch (const std::exception& e) {
+                LOG_ERROR("Scene-time callback error: {}", e.what());
+            }
         }
     }
 

@@ -2,11 +2,14 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#define GLM_ENABLE_EXPERIMENTAL
+
 #include "training_setup.hpp"
 #include "core/error.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/provenance.hpp"
@@ -24,25 +27,39 @@
 #include "io/splat_tile_source.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/sh_value_storage.hpp"
+#include "noise_infill.hpp"
 #include "normal_auto_generate.hpp"
+#include "rendering/mesh2splat.hpp"
 #include "strategies/strategy_utils.hpp"
 #include "trainer.hpp"
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtx/euler_angles.hpp>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <unordered_set>
 #include <variant>
 
 #include "io/dataset_scene_import_internal.hpp"
 namespace lfs::training {
     namespace {
+        // The model local training continues from. A transient training model
+        // is only a preview (e.g. a model trained elsewhere) that is never
+        // saved, so training starts from the dataset instead.
+        lfs::core::SplatData* localTrainingModel(lfs::core::Scene& scene) {
+            const auto* node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
+            return node && node->transient ? nullptr : scene.getTrainingModel();
+        }
+
         void randomChoosePointCloud(lfs::core::PointCloud& point_cloud,
                                     const int target_count,
                                     const int seed = 0) {
@@ -121,6 +138,46 @@ namespace lfs::training {
                      *scene_scale);
         }
 
+        // Mesh2Splat emits one splat per texel of a square raster over the mesh bounds, so the
+        // count grows with the square of the resolution. Refitting the resolution keeps the
+        // whole surface covered within the budget, where dropping random splats leaves holes.
+        lfs::Result<std::unique_ptr<lfs::core::SplatData>> splatsFromInitMesh(
+            const lfs::core::MeshData& mesh,
+            const std::filesystem::path& init_file,
+            const int resolution,
+            const int64_t budget) {
+            lfs::core::Mesh2SplatOptions options;
+            options.resolution_target = resolution;
+            auto converted = lfs::rendering::mesh_to_splat(mesh, options);
+            while (converted && budget > 0 && static_cast<int64_t>((*converted)->size()) > budget &&
+                   options.resolution_target > lfs::core::Mesh2SplatOptions::kMinResolution) {
+                const double shrink = std::sqrt(static_cast<double>(budget) / static_cast<double>((*converted)->size()));
+                const int fitted_resolution = std::clamp(static_cast<int>(options.resolution_target * shrink),
+                                                         lfs::core::Mesh2SplatOptions::kMinResolution,
+                                                         options.resolution_target - 1);
+                LOG_INFO("Mesh init: {} splats at resolution {} exceed the budget of {}, converting at resolution {}",
+                         (*converted)->size(), options.resolution_target, budget, fitted_resolution);
+                options.resolution_target = fitted_resolution;
+                converted.value().reset();
+                converted = lfs::rendering::mesh_to_splat(mesh, options);
+            }
+            if (!converted) {
+                return initFileError(std::format("Failed to convert mesh '{}' to splats: {}",
+                                                 lfs::core::path_to_utf8(init_file), converted.error()));
+            }
+            LOG_INFO("Mesh init: {} splats from {} triangles in {} (resolution {})",
+                     (*converted)->size(), mesh.face_count(), lfs::core::path_to_utf8(init_file.filename()),
+                     options.resolution_target);
+            return std::move(*converted);
+        }
+
+        void warnIfMeshResolutionIgnored(const lfs::core::param::OptimizationParameters& opt) {
+            if (opt.init_mesh_resolution != lfs::core::Mesh2SplatOptions{}.resolution_target) {
+                LOG_WARN("init_mesh_resolution {} is ignored: it only applies when the init file is a mesh",
+                         opt.init_mesh_resolution);
+            }
+        }
+
         bool evalMaskNeedsInitialPoints(const lfs::core::param::TrainingParameters& params) {
             return params.optimization.enable_eval &&
                    lfs::core::param::is_eval_mask_points(params.optimization.eval_mask);
@@ -136,6 +193,8 @@ namespace lfs::training {
             install.has_preserved_cropbox = context.has_preserved_cropbox;
             install.preserved_cropbox_data = context.preserved_cropbox_data;
             install.preserved_cropbox_transform = context.preserved_cropbox_transform;
+            install.preserved_crop_polygon = context.preserved_crop_polygon;
+            install.preserved_crop_polygon_transform = context.preserved_crop_polygon_transform;
             return install;
         }
 
@@ -143,38 +202,56 @@ namespace lfs::training {
             const lfs::core::param::TrainingParameters& params,
             lfs::core::Scene& scene,
             const std::filesystem::path& init_file,
-            const TrainingModelGraphCapture* graph_capture) {
-            auto loader = lfs::io::Loader::create();
-            auto init_result = loader->load(init_file);
-            if (!init_result) {
-                return std::unexpected(std::string(initFileError(std::format(
-                                                                     "Failed to load '{}': {}",
-                                                                     lfs::core::path_to_utf8(init_file),
-                                                                     init_result.error().format()))
-                                                       .user_message()));
+            const TrainingModelGraphCapture* graph_capture,
+            const int64_t added_splat_count) {
+            std::unique_ptr<lfs::core::SplatData> model;
+            auto mesh = takePendingInitMesh(init_file);
+            if (!mesh) {
+                auto loader = lfs::io::Loader::create();
+                auto init_result = loader->load(init_file);
+                if (!init_result) {
+                    return std::unexpected(std::string(initFileError(std::format(
+                                                                         "Failed to load '{}': {}",
+                                                                         lfs::core::path_to_utf8(init_file),
+                                                                         init_result.error().format()))
+                                                           .user_message()));
+                }
+                if (auto* mesh_ptr = std::get_if<std::shared_ptr<lfs::core::MeshData>>(&init_result->data);
+                    mesh_ptr && *mesh_ptr) {
+                    mesh = std::move(*mesh_ptr);
+                } else {
+                    auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&init_result->data);
+                    if (!splat_ptr || !*splat_ptr) {
+                        return std::unexpected(std::string(initFileError(std::format(
+                                                                             "'{}': invalid SplatData",
+                                                                             lfs::core::path_to_utf8(init_file)))
+                                                               .user_message()));
+                    }
+                    if (init_result->tile_source) {
+                        // Too large to load at full detail: the loader returned only the coarsest
+                        // cut it would start streaming from. Training starts from that cut.
+                        const auto everything = [](std::uint32_t) { return true; };
+                        const auto full = lfs::io::select_splat_tiles(
+                            *init_result->tile_source, {.sse_per_error = 1.0f, .max_sse = 0.0f}, everything);
+                        LOG_WARN("Streamed model '{}' is too large to load at full detail; training starts from its "
+                                 "coarsest level ({} of {} splats)",
+                                 lfs::core::path_to_utf8(init_file.filename()), (*splat_ptr)->size(),
+                                 full.render_splats);
+                    }
+                    warnIfMeshResolutionIgnored(params.optimization);
+                    model = std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr));
+                }
+            }
+            if (mesh) {
+                const int max_cap = params.optimization.max_cap;
+                auto converted = splatsFromInitMesh(*mesh, init_file, params.optimization.init_mesh_resolution,
+                                                    max_cap > 0 ? max_cap - added_splat_count : 0);
+                if (!converted) {
+                    return std::unexpected(std::string(converted.error().user_message()));
+                }
+                model = std::move(*converted);
             }
 
-            auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&init_result->data);
-            if (!splat_ptr || !*splat_ptr) {
-                return std::unexpected(std::string(initFileError(std::format(
-                                                                     "'{}': invalid SplatData",
-                                                                     lfs::core::path_to_utf8(init_file)))
-                                                       .user_message()));
-            }
-
-            if (init_result->tile_source) {
-                // Too large to load at full detail: the loader returned only the coarsest
-                // cut it would start streaming from. Training starts from that cut.
-                const auto everything = [](std::uint32_t) { return true; };
-                const auto full = lfs::io::select_splat_tiles(
-                    *init_result->tile_source, {.sse_per_error = 1.0f, .max_sse = 0.0f}, everything);
-                LOG_WARN("Streamed model '{}' is too large to load at full detail; training starts from its "
-                         "coarsest level ({} of {} splats)",
-                         lfs::core::path_to_utf8(init_file.filename()), (*splat_ptr)->size(),
-                         full.render_splats);
-            }
-
-            auto model = std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr));
             centerInitializationMeans(model->means(), graph_capture
                                                           ? graph_capture->training_data_origin
                                                           : scene.getTrainingDataOrigin());
@@ -219,10 +296,84 @@ namespace lfs::training {
             return std::move(model);
         }
 
-        std::expected<void, std::string> appendAddedSplats(
+        // Replaces `model` by `parts` merged in their order. It keeps the model's scene scale so the means LR stays tied to
+        // the dataset scale.
+        [[nodiscard]] bool replaceWithMerged(
+            lfs::core::SplatData& model,
+            const std::vector<std::pair<const lfs::core::SplatData*, glm::mat4>>& parts,
+            std::vector<lfs::core::SplatData::FrozenRange> frozen_ranges,
+            const int sh_degree) {
+            auto merged = lfs::core::Scene::mergeSplatsWithTransforms(parts);
+            if (!merged) {
+                return false;
+            }
+            lfs::core::SplatData merged_with_base_scale(
+                merged->get_max_sh_degree(),
+                std::move(merged->means_raw()),
+                std::move(merged->sh0_raw()),
+                std::move(merged->shN_raw()),
+                std::move(merged->scaling_raw()),
+                std::move(merged->rotation_raw()),
+                std::move(merged->opacity_raw()),
+                model.get_scene_scale(),
+                lfs::core::SplatData::ShNLayout::Swizzled);
+            merged_with_base_scale.set_active_sh_degree(merged->get_active_sh_degree());
+            applyTrainingSHDegree(merged_with_base_scale, sh_degree);
+            merged_with_base_scale.set_frozen_ranges(std::move(frozen_ranges));
+            model = std::move(merged_with_base_scale);
+            return true;
+        }
+
+        // Noise guided splatting: the noise infill of the mesh's interior leads the model, frozen. Frozen rows are never
+        // removed and compaction keeps the order, so the noise stays rows [0, count).
+        lfs::Result<void> prependNoiseInfill(
             const lfs::core::param::TrainingParameters& params,
             lfs::core::SplatData& model,
             const glm::vec3& dataset_origin) {
+            const auto& opt = params.optimization;
+            // A scored model needs no noise of its own: with --eval-green-infill the evaluator builds its own.
+            if (opt.noise_infill_mesh.empty() || params.evaluate_only || noise_infill_rows(model) > 0) {
+                return {};
+            }
+            auto noise = load_noise_infill(lfs::core::utf8_to_path(opt.noise_infill_mesh),
+                                           {dataset_origin.x, dataset_origin.y, dataset_origin.z});
+            if (!noise) {
+                return lfs::Result<void>::failure(std::move(noise.error()));
+            }
+            if (noise_infill_start_iteration(opt) > 0) {
+                noise->opacity_raw().fill_(kHiddenOpacity);
+            }
+            const size_t count = static_cast<size_t>(noise->size());
+            std::vector<lfs::core::SplatData::FrozenRange> frozen_ranges{{0, count}};
+            for (const auto& range : model.frozen_ranges()) {
+                frozen_ranges.push_back({range.start + count, range.count});
+            }
+            if (!replaceWithMerged(model, {{&*noise, glm::mat4{1.0f}}, {&model, glm::mat4{1.0f}}},
+                                   std::move(frozen_ranges), opt.sh_degree)) {
+                return lfs::Result<void>::failure(initFileError("Failed to merge the noise infill into the training model"));
+            }
+            return {};
+        }
+
+        lfs::Result<std::vector<std::unique_ptr<lfs::core::SplatData>>> loadAddedSplats(
+            const lfs::core::param::TrainingParameters& params) {
+            std::vector<std::unique_ptr<lfs::core::SplatData>> added;
+            if (params.add_splats_applied)
+                return added;
+            for (const auto& path : params.add_splat_paths) {
+                auto splat = loadAddedSplat(path, params.optimization.sh_degree);
+                if (!splat)
+                    return initFileError(std::move(splat.error()));
+                added.push_back(std::move(*splat));
+            }
+            return added;
+        }
+
+        std::expected<void, std::string> appendAddedSplats(
+            const lfs::core::param::TrainingParameters& params,
+            lfs::core::SplatData& model,
+            const glm::vec3& dataset_origin,
+            std::vector<std::unique_ptr<lfs::core::SplatData>> preloaded = {}) {
             if (params.add_splat_paths.empty() || params.add_splats_applied) {
                 return {};
             }
@@ -241,21 +392,26 @@ namespace lfs::training {
             splats.emplace_back(&model, glm::mat4{1.0f});
 
             for (size_t i = 0; i < params.add_splat_paths.size(); ++i) {
-                const auto& path = params.add_splat_paths[i];
-                auto added = loadAddedSplat(path, params.optimization.sh_degree);
-                if (!added) {
-                    return std::unexpected(added.error());
+                std::unique_ptr<lfs::core::SplatData> added;
+                if (i < preloaded.size()) {
+                    added = std::move(preloaded[i]);
+                } else {
+                    auto loaded = loadAddedSplat(params.add_splat_paths[i], params.optimization.sh_degree);
+                    if (!loaded) {
+                        return std::unexpected(loaded.error());
+                    }
+                    added = std::move(*loaded);
                 }
-                centerInitializationMeans((*added)->means(), dataset_origin);
+                centerInitializationMeans(added->means(), dataset_origin);
 
-                const size_t count = static_cast<size_t>((*added)->size());
+                const size_t count = static_cast<size_t>(added->size());
                 if (i < params.add_splat_freeze.size() && params.add_splat_freeze[i] && count > 0) {
                     frozen_ranges.push_back({base_count + added_count, count});
                     frozen_count += count;
                 }
                 added_count += count;
-                splats.emplace_back(added->get(), glm::mat4{1.0f});
-                owned_added_splats.push_back(std::move(*added));
+                splats.emplace_back(added.get(), glm::mat4{1.0f});
+                owned_added_splats.push_back(std::move(added));
             }
 
             const size_t merged_count = base_count + added_count;
@@ -267,27 +423,9 @@ namespace lfs::training {
                     added_count, merged_count, max_cap));
             }
 
-            auto merged = lfs::core::Scene::mergeSplatsWithTransforms(splats);
-            if (!merged) {
+            if (!replaceWithMerged(model, splats, std::move(frozen_ranges), params.optimization.sh_degree)) {
                 return std::unexpected("Failed to merge added splats into training model");
             }
-
-            // Keep the base model scene scale so means LR remains tied to the dataset scale.
-            const float scene_scale = model.get_scene_scale();
-            lfs::core::SplatData merged_with_base_scale(
-                merged->get_max_sh_degree(),
-                std::move(merged->means_raw()),
-                std::move(merged->sh0_raw()),
-                std::move(merged->shN_raw()),
-                std::move(merged->scaling_raw()),
-                std::move(merged->rotation_raw()),
-                std::move(merged->opacity_raw()),
-                scene_scale,
-                lfs::core::SplatData::ShNLayout::Swizzled);
-            merged_with_base_scale.set_active_sh_degree(merged->get_active_sh_degree());
-            applyTrainingSHDegree(merged_with_base_scale, params.optimization.sh_degree);
-            merged_with_base_scale.set_frozen_ranges(std::move(frozen_ranges));
-            model = std::move(merged_with_base_scale);
 
             LOG_INFO("Added {} splat file{} to training model: {} + {} -> {} Gaussians",
                      params.add_splat_paths.size(),
@@ -319,21 +457,29 @@ namespace lfs::training {
 
     TrainingModelGraphCapture captureTrainingModelGraph(lfs::core::Scene& scene) {
         TrainingModelGraphCapture context;
-        context.training_model = scene.getTrainingModel();
+        context.training_model = localTrainingModel(scene);
         context.scene_center = scene.getSceneCenter();
         context.training_data_origin = scene.getTrainingDataOrigin();
-        for (const auto* node : scene.getNodes()) {
-            if (!node || node->type != lfs::core::NodeType::POINTCLOUD || !node->point_cloud) {
-                continue;
-            }
+        if (const auto* node = scene.getDatasetPointCloudNode()) {
             context.point_cloud_node_id = node->id;
             context.parent_id = node->parent_id;
             context.node_transform = node->transform();
             context.point_cloud = *node->point_cloud;
-            break;
         }
         if (context.point_cloud_node_id == lfs::core::NULL_NODE) {
             return context;
+        }
+
+        const auto local_to_point_cloud = [&](const lfs::core::SceneNode& volume) {
+            return volume.parent_id == context.point_cloud_node_id
+                       ? volume.transform()
+                       : glm::inverse(scene.getWorldTransform(context.point_cloud_node_id)) *
+                             scene.getWorldTransform(volume.id);
+        };
+        if (const auto* polygon_node = scene.getNodeById(scene.getCropPolygonForSplat(context.point_cloud_node_id));
+            polygon_node && polygon_node->crop_polygon) {
+            context.preserved_crop_polygon = *polygon_node->crop_polygon;
+            context.preserved_crop_polygon_transform = local_to_point_cloud(*polygon_node);
         }
 
         const lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(context.point_cloud_node_id);
@@ -345,11 +491,7 @@ namespace lfs::training {
             return context;
         }
         context.preserved_cropbox_data = *cropbox_node->cropbox;
-        context.preserved_cropbox_transform =
-            cropbox_node->parent_id == context.point_cloud_node_id
-                ? cropbox_node->transform()
-                : glm::inverse(scene.getWorldTransform(context.point_cloud_node_id)) *
-                      scene.getWorldTransform(cropbox_id);
+        context.preserved_cropbox_transform = local_to_point_cloud(*cropbox_node);
         context.has_preserved_cropbox = true;
         return context;
     }
@@ -374,6 +516,9 @@ namespace lfs::training {
             if (auto result = appendAddedSplats(params, model, dataset_origin); !result) {
                 return result;
             }
+            if (auto result = prependNoiseInfill(params, model, dataset_origin); !result) {
+                return std::unexpected(std::string(result.error().user_message()));
+            }
             if (auto result = migrateTrainingModelToAllocator(params, model, tensor_allocator); !result) {
                 return result;
             }
@@ -381,14 +526,21 @@ namespace lfs::training {
         };
 
         const bool has_training_model =
-            graph_capture ? graph_capture->training_model != nullptr : scene.getTrainingModel() != nullptr;
+            graph_capture ? graph_capture->training_model != nullptr : localTrainingModel(scene) != nullptr;
         if (!has_training_model) {
             if (const auto init_file = gaussianSplatInitPath(params)) {
-                auto loaded = loadGaussianInitModel(params, scene, *init_file, graph_capture);
+                auto added = loadAddedSplats(params);
+                if (!added) {
+                    return std::unexpected(std::string(added.error().user_message()));
+                }
+                int64_t added_count = 0;
+                for (const auto& splat : *added)
+                    added_count += static_cast<int64_t>(splat->size());
+                auto loaded = loadGaussianInitModel(params, scene, *init_file, graph_capture, added_count);
                 if (!loaded) {
                     return std::unexpected(std::move(loaded.error()));
                 }
-                if (auto result = appendAddedSplats(params, *loaded->model, dataset_origin); !result) {
+                if (auto result = appendAddedSplats(params, *loaded->model, dataset_origin, std::move(*added)); !result) {
                     return std::unexpected(std::move(result.error()));
                 }
                 const int max_cap = params.optimization.max_cap;
@@ -396,6 +548,9 @@ namespace lfs::training {
                     LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
                              max_cap, loaded->model->size(), max_cap);
                     lfs::core::random_choose(*loaded->model, max_cap);
+                }
+                if (auto result = prependNoiseInfill(params, *loaded->model, dataset_origin); !result) {
+                    return std::unexpected(std::string(result.error().user_message()));
                 }
                 if (auto result = migrateTrainingModelToAllocator(
                         params, *loaded->model, tensor_allocator);
@@ -407,17 +562,20 @@ namespace lfs::training {
             }
         }
 
-        if (auto* model = graph_capture ? graph_capture->training_model : scene.getTrainingModel()) {
+        if (auto* model = graph_capture ? graph_capture->training_model : localTrainingModel(scene)) {
             applyTrainingSHDegree(*model, params.optimization.sh_degree);
             if (auto result = appendAddedSplats(params, *model, dataset_origin); !result) {
                 return std::unexpected(std::move(result.error()));
             }
 
-            const int max_cap = params.optimization.max_cap;
+            const int max_cap = with_noise_outside_cap(params.optimization, model).max_cap;
             if (max_cap > 0 && model->size() > max_cap) {
                 LOG_WARN("Max cap ({}) is less than initial splat count ({}), randomly selecting {} splats",
                          max_cap, model->size(), max_cap);
                 lfs::core::random_choose(*model, max_cap);
+            }
+            if (auto result = prependNoiseInfill(params, *model, dataset_origin); !result) {
+                return std::unexpected(std::string(result.error().user_message()));
             }
 
             if (auto result = migrateTrainingModelToAllocator(params, *model, tensor_allocator); !result) {
@@ -433,6 +591,7 @@ namespace lfs::training {
         const TrainingModelGraphCapture owned_capture =
             graph_capture ? TrainingModelGraphCapture{} : captureTrainingModelGraph(scene);
         const TrainingModelGraphCapture& context = graph_capture ? *graph_capture : owned_capture;
+        warnIfMeshResolutionIgnored(params.optimization);
         const lfs::core::PointCloud* point_cloud =
             context.point_cloud ? &*context.point_cloud : nullptr;
         lfs::core::PointCloud point_cloud_to_use;
@@ -447,8 +606,9 @@ namespace lfs::training {
                 point_cloud_to_use.colors = point_cloud_to_use.colors.cpu();
             }
         } else {
-            LOG_INFO("No point cloud provided, using random initialization");
-            point_cloud_to_use = *createRandomPointCloud();
+            LOG_WARN("No sparse points available; using random initialization with {} points and extent {}",
+                     params.optimization.init_num_pts, params.optimization.init_extent);
+            point_cloud_to_use = *createRandomPointCloud(params);
         }
 
         if (!params.optimization.random && max_cap > 0 &&
@@ -535,6 +695,62 @@ namespace lfs::training {
                 scene.setNodeTransform(model_cropbox_id, install.preserved_cropbox_transform);
             }
         }
+        if (install.preserved_crop_polygon) {
+            static_cast<void>(scene.addCropPolygon("Model_crop_polygon", model_id, *install.preserved_crop_polygon,
+                                                   install.preserved_crop_polygon_transform));
+        }
+        return {};
+    }
+
+    lfs::Status applyTrainingCropBox(
+        const lfs::core::param::TrainingParameters& params,
+        lfs::core::Scene& scene) {
+        if (!params.cropbox) {
+            return {};
+        }
+        const auto* model = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
+        if (!model) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::FailedPrecondition,
+                .domain = lfs::ErrorDomain::Training,
+                .user_message = "--cropbox needs the training model in the scene",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(model->id);
+        if (cropbox_id == lfs::core::NULL_NODE) {
+            cropbox_id = scene.addCropBox("Model_cropbox", model->id);
+        }
+        if (cropbox_id == lfs::core::NULL_NODE) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Internal,
+                .domain = lfs::ErrorDomain::Training,
+                .user_message = "Failed to add the --cropbox region of interest to the training model",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        const auto& box = *params.cropbox;
+        lfs::core::CropBoxData data = scene.getCropBoxData(cropbox_id) ? *scene.getCropBoxData(cropbox_id)
+                                                                       : lfs::core::CropBoxData{};
+        data.min = {box[0], box[1], box[2]};
+        data.max = {box[3], box[4], box[5]};
+        data.inverse = false;
+        data.enabled = true;
+        LOG_INFO("Region of interest: crop box ({}, {}, {}) to ({}, {}, {})", box[0], box[1], box[2], box[3], box[4],
+                 box[5]);
+        glm::mat4 transform{1.0f};
+        if (params.cropbox_rotation) {
+            // Rx * Ry * Rz about the dataset's axes, the frame of the corners, turning the box about its centre.
+            const auto& degrees = *params.cropbox_rotation;
+            transform = glm::translate(glm::mat4{1.0f}, (data.min + data.max) * 0.5f) *
+                        glm::eulerAngleXYZ(glm::radians(degrees[0]), glm::radians(degrees[1]), glm::radians(degrees[2]));
+            data.max = (data.max - data.min) * 0.5f;
+            data.min = -data.max;
+            LOG_INFO("Region of interest: crop box turned by ({}, {}, {}) degrees about its centre", degrees[0],
+                     degrees[1], degrees[2]);
+        }
+        scene.setCropBoxData(cropbox_id, data);
+        scene.setNodeTransform(cropbox_id, transform);
         return {};
     }
 
@@ -549,7 +765,13 @@ namespace lfs::training {
         if (!*prepared) {
             return {};
         }
-        return installTrainingModel(scene, std::move(**prepared));
+        if (auto installed = installTrainingModel(scene, std::move(**prepared)); !installed) {
+            return installed;
+        }
+        if (auto applied = applyTrainingCropBox(params, scene); !applied) {
+            return std::unexpected(std::string(applied.error().user_message()));
+        }
+        return {};
     }
 
     std::expected<ProjectCheckpointTrainer, std::string>
@@ -571,7 +793,7 @@ namespace lfs::training {
             return std::unexpected(
                 "Project checkpoint has no dataset path");
         }
-        if (!std::filesystem::exists(
+        if (!lfs::core::native_fs::exists(
                 params.dataset.data_path)) {
             return std::unexpected(std::format(
                 "Dataset path does not exist: {}",
@@ -647,6 +869,19 @@ namespace lfs::training {
                 restored ? restored->error()
                          : "CKPT visitor did not run"));
         }
+        // A metadata save can change PRMS after the last CKPT was captured.
+        // Explicit command-line overrides still take precedence on resume.
+        auto resumed_params = trainer->getParams();
+        // Retain the effective folder used to hydrate cameras and load sidecar masks.
+        resumed_params.dataset.images = params.dataset.images;
+        if (!params.overrides.has_optimization_key("keep_all_checkpoints")) {
+            auto retention = document.parameters().checkpoint_retention(
+                resumed_params.optimization.strategy, resumed_params.optimization.keep_all_checkpoints);
+            if (!retention)
+                return std::unexpected(lfs::format_for_developer(retention.error()));
+            resumed_params.optimization.keep_all_checkpoints = *retention;
+        }
+        trainer->setParams(resumed_params);
         const int restored_iteration = **restored;
         if (restored_iteration != expected_iteration ||
             trainer->get_current_iteration() !=
@@ -729,8 +964,17 @@ namespace lfs::training {
                 return lfs::io::save_spz(splat, {.output_path = output, .version = 4, .provenance = provenance});
             case OutputFormat::GLB:
                 return lfs::io::save_spz(splat, {.output_path = output, .provenance = provenance, .glb = true});
-            case OutputFormat::HTML:
-                return lfs::io::export_html(splat, {.output_path = output, .kmeans_iterations = 10, .provenance = provenance});
+            case OutputFormat::HTML: {
+                std::optional<glm::vec3> bg_color;
+                if (params.optimization.bg_mode == lfs::core::param::BackgroundMode::SolidColor) {
+                    const auto& train_bg = params.optimization.bg_color;
+                    bg_color = glm::vec3(train_bg[0], train_bg[1], train_bg[2]);
+                }
+                return lfs::io::export_html(splat, {.output_path = output,
+                                                    .kmeans_iterations = 10,
+                                                    .provenance = provenance,
+                                                    .background_color = bg_color});
+            }
             case OutputFormat::USD:
             case OutputFormat::USDA:
             case OutputFormat::USDC:
@@ -776,8 +1020,27 @@ namespace lfs::training {
             if (!kept)
                 return lfs::Status::failure(std::move(kept).error());
             without_frozen = std::move(*kept);
+        } else {
+            without_frozen = without_noise_infill(trained);
         }
-        const auto& model = without_frozen ? *without_frozen : trained;
+        const auto& unfrozen = without_frozen ? *without_frozen : trained;
+        // A stopped run keeps every splat so it can resume; its exports still hold only the crop box.
+        std::optional<lfs::core::SplatData> cropped;
+        if (const auto cropbox = trainer.export_cropbox()) {
+            cropped = crop_copy_to_training_cropbox(unfrozen, *cropbox);
+            if (cropped && cropped->size() == 0) {
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::FailedPrecondition,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = "Final export failed: no splat lies inside the crop box or polygon.",
+                    .detail = "--crop leaves no rows to export",
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            }
+            if (cropped)
+                LOG_INFO("Exporting the splats inside the crop box: {} of {}", cropped->size(), unfrozen.visible_count());
+        }
+        const auto& model = cropped ? *cropped : unfrozen;
         const std::filesystem::path out_dir = params.dataset.output_path;
         const std::string stem = params.dataset.output_name.empty()
                                      ? std::format("splat_{}", trainer.get_current_iteration())

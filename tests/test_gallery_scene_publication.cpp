@@ -13,6 +13,8 @@
 #include "licht_test_support.hpp"
 #include "project/session_state.hpp"
 #include "rendering/rendering_types.hpp"
+#include "training/noise_infill.hpp"
+#include "user_shader_sources.hpp"
 
 #include <gtest/gtest.h>
 
@@ -208,6 +210,74 @@ namespace {
     }
 
 } // namespace
+
+TEST(GalleryScenePublicationTest, PublicationStripsOnlyCustomClipFromCopiedTimeline) {
+    TemporaryDirectory temporary;
+    auto request = base_request(temporary.path / "shader.scene", ExportFormat::GALLERY_SCENE);
+    request.nodes.push_back({.snapshot = cpu_snapshot(), .name = "Generated"});
+    request.published_timeline = {{"version", 1}, {"keyframes", nlohmann::json::array()}, {"extension", "retained"}, {"reveal_clip", {{"effect", 12}, {"shader_id", fixed_uuid(19101).to_string()}, {"start", 0}, {"end", 1}, {"softness", 0.1}}}};
+    const auto original = request.published_timeline;
+    writeGalleryScenePublication(request, {}, {});
+    EXPECT_TRUE(request.shaders_omitted);
+    EXPECT_TRUE(original.contains("reveal_clip"));
+    auto reader = require_result(lfs::io::project::ProjectReader::open(request.path / "project.licht"));
+    EXPECT_FALSE(reader.find(lfs::io::project::FOURCC_SHDR, reader.superblock().project_uuid));
+    EXPECT_FALSE(reader.commit().required_reader_capabilities.contains(lfs::io::project::USER_SHADERS_V1));
+    const auto* row = reader.find(lfs::io::project::FOURCC_SEQR, reader.superblock().project_uuid);
+    ASSERT_NE(row, nullptr);
+    const auto chapter = require_result(lfs::io::project::SequencerSessionChapter::from_bytes(require_result(reader.read_chunk(*row))));
+    EXPECT_FALSE(chapter.dom().get_json("timeline.reveal_clip"));
+    EXPECT_EQ(chapter.dom().get<std::string>("timeline.extension"), "retained");
+    EXPECT_TRUE(chapter.dom().get_json("timeline.keyframes")->empty());
+    const auto source_path = request.path / "project.licht";
+    auto source = require_result(ProjectDocument::open(source_path));
+    ASSERT_TRUE(source.edit_shaders().dom().set_json("assets", nlohmann::json::array({{{"uuid", fixed_uuid(19101).to_string()}, {"name", "Generated"}, {"language", "slang"}, {"source", lfs::test::kIdentity}, {"parameters", nlohmann::json::object()}}})));
+    ASSERT_TRUE(source.edit_sequencer().dom().set_json("timeline", original));
+    ASSERT_TRUE(source.save(source_path));
+    const auto source_bytes = read_file_bytes(source_path);
+    GalleryScenePublishRequest saved;
+    std::string commit;
+    lfs::vis::gui::prepareGalleryProjectPublication({source_path, temporary.path / "saved.scene", ExportFormat::GALLERY_SCENE, ""}, saved, commit);
+    EXPECT_TRUE(saved.shaders_omitted);
+    writeGalleryScenePublication(saved, {}, {});
+    EXPECT_EQ(read_file_bytes(source_path), source_bytes);
+    auto published = require_result(ProjectDocument::open(saved.path / "project.licht"));
+    EXPECT_TRUE(published.shaders().dom().get_json("assets")->empty());
+    EXPECT_FALSE(published.sequencer().dom().get_json("timeline.reveal_clip"));
+    EXPECT_FALSE(published.source_reader()->commit().required_writer_capabilities.contains(lfs::io::project::USER_SHADERS_V1));
+}
+
+// Catches a published scene carrying the noise infill of a model in training or of a saved project.
+TEST(GalleryScenePublicationTest, PublicationLeavesOutTheNoiseInfill) {
+    TemporaryDirectory temporary;
+    const auto noisy = [] {
+        auto model = make_splat(8);
+        model->opacity_raw().slice(0, 0, 3).fill_(lfs::training::kShownNoiseOpacity);
+        model->set_frozen_ranges({{0, 3}});
+        return model;
+    };
+    const auto kept_rows = static_cast<std::uint64_t>(noisy()->size()) - 3;
+
+    Scene scene;
+    Scene::RestoreNodeDesc desc;
+    desc.uuid = fixed_uuid(19201);
+    desc.type = NodeType::SPLAT;
+    desc.name = "splat";
+    desc.payload_hydration = PayloadHydrationState::Loaded;
+    desc.model = noisy();
+    ASSERT_NE(scene.restoreNodeWithUuid(std::move(desc)), lfs::core::NULL_NODE);
+    auto snapshots = scene.snapshotVisibleSplats();
+    ASSERT_EQ(snapshots.size(), 1u);
+    auto live = base_request(temporary.path / "live.scene", ExportFormat::GALLERY_SCENE);
+    live.nodes.push_back({.snapshot = std::move(snapshots.front()), .name = "Live"});
+    writeGalleryScenePublication(live, {}, {});
+    EXPECT_EQ(read_published_node(live.path).publication_count, kept_rows);
+
+    auto saved = base_request(temporary.path / "saved.scene", ExportFormat::GALLERY_SCENE);
+    saved.nodes.push_back({.name = "Saved", .load_payload = [&](lfs::core::TensorCompletion&) { return std::shared_ptr<SplatData>(noisy().release()); }, .metadata_known = false});
+    writeGalleryScenePublication(saved, {}, {});
+    EXPECT_EQ(read_published_node(saved.path).publication_count, kept_rows);
+}
 
 TEST(GalleryScenePublicationTest, PublishedCameraRecordsWorldExtentFromSettingsScale) {
     Viewport viewport(1920, 1080);

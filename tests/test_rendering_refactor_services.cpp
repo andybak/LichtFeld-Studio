@@ -3,8 +3,9 @@
 
 #include "core/camera.hpp"
 #include "core/editor_context.hpp"
+#include "core/error.hpp"
+#include "core/error_bus.hpp"
 #include "core/event_bridge/event_bridge.hpp"
-#include "core/event_bus.hpp"
 #include "core/events.hpp"
 #include "core/image_io.hpp"
 #include "core/image_loader.hpp"
@@ -12,29 +13,40 @@
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
 #include "core/services.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
+#include "core/training_manager.hpp"
 #include "cuda_backend_test.hpp"
 #include "gui/volume_guide_visibility.hpp"
 #include "input/key_codes.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/loader.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
 #include "operator/ops/depth_window_ops.hpp"
 #include "operator/ops/selection_ops.hpp"
+#include "project/session_state.hpp"
 #include "rendering/coordinate_conventions.hpp"
+#include "rendering/graphics_external_tensor.hpp"
+#include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "rendering/render_constants.hpp"
 #include "rendering/rendering.hpp"
 #include "rendering/vksplat_viewport_renderer.hpp"
+#include "rendering/vulkan_view_render_state.hpp"
 #include "screen/screen_service.hpp"
 #include "selection/selection_service.hpp"
 #include "tools/selection_tool.hpp"
+#include "tools/unified_tool_registry.hpp"
+#include "training/trainer.hpp"
+#include "visualizer/app_store.hpp"
 #include "visualizer/gui_capabilities.hpp"
 #include "visualizer/rendering/gt_comparison_cache_utils.hpp"
 #include "visualizer/rendering/gt_comparison_geometry.hpp"
 #include "visualizer/rendering/render_pass.hpp"
 #include "visualizer/rendering/rendering_manager.hpp"
 #include "visualizer/rendering/rendering_manager_split_view.hpp"
+#include "visualizer/rendering/scene_overlay_params.hpp"
 #include "visualizer/rendering/split_capture_compositor.hpp"
 #include "visualizer/rendering/split_view_service.hpp"
 #include "visualizer/rendering/stale_frame_guard.hpp"
@@ -45,23 +57,166 @@
 #include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer_impl.hpp"
+#include "window/vulkan_context.hpp"
+#include "window/window_manager.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace lfs::vis {
+
+    TEST(CameraMetricsStatusTest, DistinguishesUninitializedSessionFromMetricFailure) {
+        const auto needs_session = AppStore::CameraMetrics::unavailable(17, 7000, false);
+        EXPECT_EQ(needs_session.camera_id, 17);
+        EXPECT_EQ(needs_session.iteration, 7000);
+        EXPECT_EQ(needs_session.status, AppStore::CameraMetricsStatus::NeedsInitializedTrainingSession);
+        EXPECT_FALSE(needs_session.ssim.has_value());
+
+        const auto calculation_failed = AppStore::CameraMetrics::unavailable(17, 7000, true);
+        EXPECT_EQ(calculation_failed.status, AppStore::CameraMetricsStatus::CalculationFailed);
+    }
+
+    TEST(CameraMetricsStatusTest, SuccessfulMetricStateRemainsAvailable) {
+        AppStore::CameraMetrics metrics;
+        metrics.camera_id = 17;
+        metrics.iteration = 7000;
+        metrics.psnr = 28.5f;
+        metrics.ssim = 0.91f;
+        EXPECT_EQ(metrics.status, AppStore::CameraMetricsStatus::Available);
+        EXPECT_FLOAT_EQ(metrics.psnr, 28.5f);
+        ASSERT_TRUE(metrics.ssim.has_value());
+        EXPECT_FLOAT_EQ(*metrics.ssim, 0.91f);
+    }
+
+    TEST(CameraMetricsStatusTest, OverlayConfigTracksUnavailableStatus) {
+        AppStore::GTMetricsOverlayConfig config;
+        EXPECT_EQ(config.metrics_status, AppStore::CameraMetricsStatus::Available);
+        config.metrics_status = AppStore::CameraMetricsStatus::NeedsInitializedTrainingSession;
+        EXPECT_NE(config, AppStore::GTMetricsOverlayConfig{});
+    }
+
+    TEST(EnvironmentCompositingTest, EnvironmentIdentityCopyCannotAllocate) {
+        // Copying pane metadata into the frame and lazy capture must not need
+        // allocation-capable ownership copies of the environment path.
+        EXPECT_TRUE((std::is_nothrow_copy_constructible_v<decltype(VulkanEnvironmentParams::map_path)>));
+        EXPECT_TRUE((std::is_nothrow_copy_assignable_v<decltype(VulkanEnvironmentParams::map_path)>));
+    }
+
+    TEST(EnvironmentCompositingTest, FrameAndCaptureShareEnvironmentIdentityAfterSettingsChange) {
+        auto path = std::make_shared<const std::filesystem::path>("environments/example/long/environment-map.hdr");
+        VulkanSplitViewParams panels;
+        panels.left.environment.map_path = panels.right.environment.map_path = path;
+        VulkanMeshFrame frame;
+        frame.split_view = panels;
+        const auto capture = [params = panels] { return params; };
+        path = std::make_shared<const std::filesystem::path>("environments/replacement.hdr");
+        panels.left.environment.map_path = panels.right.environment.map_path = path;
+        const auto captured = capture();
+        EXPECT_EQ(frame.split_view.left.environment.map_path, captured.left.environment.map_path);
+        EXPECT_EQ(captured.left.environment.map_path, captured.right.environment.map_path);
+        EXPECT_EQ(*captured.left.environment.map_path, "environments/example/long/environment-map.hdr");
+        EXPECT_NE(captured.left.environment.map_path, path);
+    }
+
+    TEST(EnvironmentCompositingTest, ScenePanelsPreserveAlphaForEnvironment) {
+        RenderSettings settings;
+        settings.environment_mode = EnvironmentBackgroundMode::Equirectangular;
+        settings.environment_map_path = "sky.hdr";
+        for (const auto mode : {SplitViewMode::Disabled,
+                                SplitViewMode::PLYComparison}) {
+            settings.split_view_mode = mode;
+            EXPECT_TRUE(environmentBackgroundUsesTransparentViewerCompositing(settings));
+        }
+    }
+
+    TEST(EnvironmentCompositingTest, SolidEmptyAndGroundTruthKeepOpaqueRendering) {
+        RenderSettings settings;
+        for (const auto mode : {SplitViewMode::Disabled,
+                                SplitViewMode::PLYComparison, SplitViewMode::GTComparison}) {
+            settings.split_view_mode = mode;
+            settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
+            settings.environment_map_path = "sky.hdr";
+            EXPECT_FALSE(environmentBackgroundUsesTransparentViewerCompositing(settings));
+            settings.environment_mode = EnvironmentBackgroundMode::Equirectangular;
+            settings.environment_map_path.clear();
+            EXPECT_FALSE(environmentBackgroundUsesTransparentViewerCompositing(settings));
+        }
+        settings.environment_map_path = "sky.hdr";
+        EXPECT_FALSE(environmentBackgroundUsesTransparentViewerCompositing(settings));
+    }
+
+    TEST(EnvironmentCompositingTest, SplitCaptureCompositesAlphaAndPreservesOpaquePanels) {
+        constexpr int width = 64;
+        constexpr int height = 16;
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("split-environment-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".hdr");
+        {
+            std::ofstream file(path, std::ios::binary);
+            file << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 4\n";
+            const unsigned char pixel[]{128, 64, 32, 129};
+            for (int i = 0; i < 16; ++i) {
+                file.write(reinterpret_cast<const char*>(pixel), sizeof(pixel));
+            }
+        }
+        const glm::vec3 sky{0.90549245f, 0.80251510f, 0.63960122f};
+        for (const bool exact : {false, true}) {
+            for (const bool normalize : {false, true}) {
+                for (const float alpha : {0.0f, 0.5f, 1.0f}) {
+                    std::vector<float> pixels(4 * width * height, 0.25f);
+                    std::fill(pixels.begin() + 3 * width * height, pixels.end(), alpha);
+                    auto image = std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::from_vector(
+                        pixels, {4, height, width}, lfs::core::Device::CPU));
+                    SplitViewCpuDesc params;
+                    params.exact_texel_sampling = exact;
+                    params.content_rect = {0, 0, width, height};
+                    params.left.image = params.right.image = image;
+                    params.left.end_position = params.right.start_position = 0.5f;
+                    for (auto* panel : {&params.left, &params.right}) {
+                        panel->normalize_x_to_panel = normalize;
+                        panel->environment.enabled = true;
+                        panel->environment.map_path = std::make_shared<const std::filesystem::path>(path);
+                        panel->environment.viewport_size = {width, height};
+                        panel->environment.intrinsics = {32, 32, 32, 8};
+                    }
+                    const auto capture = RenderingManager::composeSplitViewCpu(params, {width, height});
+                    ASSERT_TRUE(capture);
+                    const auto* actual = capture->ptr<float>();
+                    for (const int x : {0, width - 1}) {
+                        for (int channel = 0; channel < 3; ++channel) {
+                            EXPECT_NEAR(actual[x * 3 + channel], 0.25f * alpha + sky[channel] * (1.0f - alpha), 1e-5f);
+                        }
+                    }
+                    params.left.environment.enabled = params.right.environment.enabled = false;
+                    const auto opaque = RenderingManager::composeSplitViewCpu(params, {width, height});
+                    ASSERT_TRUE(opaque);
+                    for (const int x : {0, width - 1}) {
+                        for (int channel = 0; channel < 3; ++channel) {
+                            EXPECT_FLOAT_EQ(opaque->ptr<float>()[x * 3 + channel], 0.25f);
+                        }
+                    }
+                }
+            }
+        }
+        std::filesystem::remove(path);
+    }
 
     TEST(StaleFrameGuardTest, DeferralsBelowBoundKeepCachedThenEscalateOnce) {
         StaleFrameGuard guard;
@@ -201,7 +356,8 @@ namespace lfs::vis {
                     {.resize_factor = p.resize_factor,
                      .max_width = p.max_width,
                      .cuda_stream = p.stream,
-                     .output_uint8 = p.output_uint8});
+                     .output_uint8 = p.output_uint8,
+                     .mask_grayscale = p.mask_grayscale});
             });
             initialized = true;
         }
@@ -235,14 +391,12 @@ namespace lfs::vis {
     protected:
         void SetUp() override {
             lfs::event::EventBridge::instance().clear_all();
-            lfs::core::event::bus().clear_all();
             services().clear();
         }
 
         void TearDown() override {
             services().clear();
             lfs::event::EventBridge::instance().clear_all();
-            lfs::core::event::bus().clear_all();
         }
     };
 
@@ -262,22 +416,235 @@ namespace lfs::vis {
         }
     } // namespace
 
+    class GTComparisonAsyncTest : public RenderingManagerEventsTest {
+    protected:
+        void SetUp() override {
+            RenderingManagerEventsTest::SetUp();
+            int devices = 0;
+            if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+                GTEST_SKIP() << "Requires CUDA";
+#ifndef _WIN32
+            if (!std::getenv("DISPLAY"))
+                GTEST_SKIP() << "Requires a Vulkan display";
+#endif
+            window = std::make_unique<WindowManager>("GT comparison test", 128, 128);
+            ASSERT_TRUE(window->init());
+            scene = std::make_unique<SceneManager>();
+            auto model = makeTestSplat(0.0f);
+            const auto allocator = [this](lfs::core::TensorShape shape, size_t capacity,
+                                          lfs::core::DataType dtype, std::string_view name) {
+                auto tensor = makeGraphicsExternalTensor(*window->getGraphicsContext(), std::move(shape),
+                                                         dtype, capacity, std::string(name).c_str());
+                if (!tensor)
+                    throw std::runtime_error(lfs::format_for_developer(tensor.error()));
+                return std::move(*tensor);
+            };
+            const auto migrated = lfs::io::migrateSplatTensorsToAllocator(*model, allocator);
+            ASSERT_TRUE(migrated) << migrated.error().format();
+            scene->getScene().addSplat("Model", std::move(model));
+            addDatasetCameraWithImage(*scene);
+            scene->changeContentType(SceneManager::ContentType::SplatFiles);
+            services().set(scene.get());
+            manager = std::make_unique<RenderingManager>(manager_views);
+            manager->retainVisibleViews({manager_views.activeView()});
+            settings = manager->getSettings();
+            settings.split_view_mode = SplitViewMode::GTComparison;
+            settings.gt_comparison_mode = GTComparisonMode::Normal;
+            settings.show_camera_frustums = false;
+            manager->updateSettings(settings);
+            viewport.frameBufferSize = {128, 128};
+        }
+
+        void TearDown() override {
+            manager.reset();
+            scene.reset();
+            window.reset();
+            RenderingManagerEventsTest::TearDown();
+        }
+
+        void render() {
+            (void)manager->frameDemandLedger().plan(FrameClock::now());
+            last = manager->renderFrame({.view = manager_views.activeView(),
+                                         .viewport = viewport,
+                                         .settings = settings,
+                                         .scene_manager = scene.get(),
+                                         .graphics_context = window->getGraphicsContext()});
+        }
+
+        void settle() {
+            const auto deadline = FrameClock::now() + std::chrono::seconds(5);
+            while ((manager->pollDirtyState() || !last.matches_viewport_extent) &&
+                   FrameClock::now() < deadline) {
+                render();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            EXPECT_FALSE(manager->pollDirtyState()) << "GT readback must return to idle";
+            EXPECT_TRUE(last.matches_viewport_extent);
+        }
+
+        void refreshReference() {
+            // Manual redraws are the workaround, and provide an independent
+            // settled reference for the image expected without further input.
+            for (int i = 0; i < 3; ++i) {
+                manager->markDirty(DirtyFlag::SPLIT_VIEW, FrameReason::SettingsChange);
+                render();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            settle();
+        }
+
+        screen::ScreenService manager_views;
+        std::unique_ptr<WindowManager> window;
+        std::unique_ptr<SceneManager> scene;
+        std::unique_ptr<RenderingManager> manager;
+        Viewport viewport{128, 128};
+        RenderSettings settings;
+        ViewportFrameResult last;
+    };
+
+    TEST_F(GTComparisonAsyncTest, UninitializedTrainingSessionPublishesUnavailableCameraMetrics) {
+        struct TrainerServiceGuard {
+            TrainerManager manager;
+            TrainerServiceGuard() { services().set(&manager); }
+            ~TrainerServiceGuard() {
+                app_store().camera_metrics.set(std::nullopt);
+                services().set(static_cast<TrainerManager*>(nullptr));
+                EXPECT_TRUE(manager.clearTrainer());
+            }
+        } trainer_service;
+
+        trainer_service.manager.setTrainer(std::make_unique<lfs::training::Trainer>(scene->getScene()));
+        ASSERT_NE(trainer_service.manager.getTrainer(), nullptr);
+        EXPECT_FALSE(trainer_service.manager.getTrainer()->isInitialized());
+
+        constexpr int camera_id = 17;
+        manager->setCurrentCameraId(camera_id);
+        settings.camera_metrics_mode = RenderSettings::CameraMetricsMode::PSNRSSIM;
+        manager->updateSettings(settings);
+
+        render();
+
+        ASSERT_TRUE(last.rendered || last.image);
+        const auto published = app_store().camera_metrics.get();
+        ASSERT_TRUE(published.has_value());
+        EXPECT_EQ(published->camera_id, camera_id);
+        EXPECT_EQ(published->iteration, trainer_service.manager.getCurrentIteration());
+        EXPECT_EQ(published->status, AppStore::CameraMetricsStatus::NeedsInitializedTrainingSession);
+        EXPECT_EQ(published->psnr, 0.0f);
+        EXPECT_FALSE(published->ssim.has_value());
+    }
+
+    TEST_F(GTComparisonAsyncTest, DepthModeCompletesWithoutFurtherInput) {
+        refreshReference();
+        ASSERT_TRUE(last.split_right_image);
+        const auto normal = last.split_right_image->cpu().clone();
+        settings.gt_comparison_mode = GTComparisonMode::Depth;
+        manager->updateSettings(settings);
+        render();
+        EXPECT_TRUE(manager->pollDirtyState()) << "Pending depth readback needs a follow-up frame";
+        settle();
+        ASSERT_TRUE(last.split_right_image);
+        const auto automatic = last.split_right_image->cpu().clone();
+        refreshReference();
+        ASSERT_TRUE(last.split_right_image);
+        const auto expected = last.split_right_image->cpu();
+        ASSERT_EQ(automatic.bytes(), expected.bytes());
+        EXPECT_EQ(std::memcmp(automatic.data_ptr(), expected.data_ptr(), expected.bytes()), 0)
+            << "Idle depth image differs from the same mode after manual redraw";
+        EXPECT_NE(std::memcmp(normal.data_ptr(), expected.data_ptr(), expected.bytes()), 0);
+    }
+
+    TEST_F(GTComparisonAsyncTest, NormalResizeCompletesWithoutFurtherInput) {
+        refreshReference();
+        viewport.frameBufferSize = {192, 192};
+        viewport.windowSize = {192, 192};
+        manager->markDirty(DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
+        render();
+        settle();
+        ASSERT_TRUE(last.split_right_image);
+        const auto automatic = last.split_right_image->cpu().clone();
+        refreshReference();
+        ASSERT_TRUE(last.split_right_image);
+        const auto expected = last.split_right_image->cpu();
+        ASSERT_EQ(automatic.bytes(), expected.bytes());
+        EXPECT_EQ(std::memcmp(automatic.data_ptr(), expected.data_ptr(), expected.bytes()), 0);
+    }
+
+    // Fails if a capture while the resize settles returns the cached frame,
+    // which lf.capture_viewport() reports as no image.
+    TEST_F(GTComparisonAsyncTest, CaptureRightAfterResizeRendersAFrame) {
+        for (const auto mode : {GTComparisonMode::RGB, GTComparisonMode::Normal}) {
+            settings.gt_comparison_mode = mode;
+            manager->updateSettings(settings);
+            refreshReference();
+            const int extent = viewport.frameBufferSize.x == 128 ? 192 : 128;
+            viewport.frameBufferSize = {extent, extent};
+            viewport.windowSize = {extent, extent};
+            render(); // This interactive frame starts the resize settle window.
+            const auto capture = manager->renderFrame({.view = manager_views.activeView(),
+                                                       .viewport = viewport,
+                                                       .settings = settings,
+                                                       .scene_manager = scene.get(),
+                                                       .graphics_context = window->getGraphicsContext(),
+                                                       .deterministic_export = true});
+            EXPECT_TRUE(capture.rendered) << "mode " << static_cast<int>(mode);
+            EXPECT_TRUE(manager->captureViewportImage()) << "mode " << static_cast<int>(mode);
+        }
+    }
+
+    TEST_F(GTComparisonAsyncTest, RgbAndOverlayRefreshKeepSettledPixelsAndIdle) {
+        for (const auto mode : {GTComparisonMode::RGB, GTComparisonMode::Normal, GTComparisonMode::Depth}) {
+            settings.gt_comparison_mode = mode;
+            manager->updateSettings(settings);
+            refreshReference();
+            const auto generation = last.image_generation;
+            const auto right = last.split_right_image;
+            const auto right_generation = last.split_right_image_generation;
+            manager->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay);
+            render();
+            EXPECT_FALSE(manager->pollDirtyState());
+            EXPECT_EQ(last.image_generation, generation);
+            const auto after = last.split_right_image;
+            EXPECT_EQ(after, right);
+            EXPECT_EQ(last.split_right_image_generation, right_generation);
+        }
+    }
+
     class SceneManagerRenderStateTest : public ::testing::Test {
     protected:
         void SetUp() override {
             lfs::event::EventBridge::instance().clear_all();
-            lfs::core::event::bus().clear_all();
             services().clear();
             op::undoHistory().clear();
+            UnifiedToolRegistry::instance().clearActiveTool();
         }
 
         void TearDown() override {
+            // The crop commands activate the crop box tool in the process-wide registry; a
+            // later input test would otherwise route its drags to the crop box.
+            UnifiedToolRegistry::instance().clearActiveTool();
             op::undoHistory().clear();
             services().clear();
             lfs::event::EventBridge::instance().clear_all();
-            lfs::core::event::bus().clear_all();
         }
     };
+
+    TEST_F(RenderingManagerEventsTest, GTContentBoundsFollowDisplayedLetterboxAtReducedScale) {
+        screen::ScreenService views;
+        RenderingManager manager{views};
+        const auto view = views.activeView();
+        auto settings = manager.settingsForView(view);
+        settings.split_view_mode = SplitViewMode::GTComparison;
+        manager.updateSettings(settings);
+        auto& state = manager.viewState(view);
+        state.gt_composite_extent = {320, 180};
+        state.gt_composite_rect = {20, 0, 279, 180};
+        const auto bounds = manager.getContentBounds(view, {1281, 721});
+        EXPECT_EQ(bounds.x, 80);
+        EXPECT_EQ(bounds.x + bounds.width, 1197);
+        EXPECT_EQ(bounds.y, 0);
+        EXPECT_EQ(bounds.height, 721);
+    }
 
     TEST(SplitViewServiceTest, ToggleGtComparisonRestoresPreviousProjectionMode) {
         SplitViewService service;
@@ -2067,6 +2434,169 @@ namespace lfs::vis {
         EXPECT_NEAR(ortho_settings.ortho_scale, expected_scale, 1e-4f);
     }
 
+    TEST_F(RenderingManagerEventsTest, OrthographicSelectionLeavesPanorama) {
+        using Backend = lfs::rendering::GaussianRasterBackend;
+        for (const auto backend : {Backend::ThreeDgs, Backend::ThreeDgut}) {
+            for (const float height : {0.0f, 900.0f}) {
+                screen::ScreenService manager_views;
+                RenderingManager manager{manager_views};
+                auto settings = manager.getSettings();
+                settings.raster_backend = backend;
+                settings.gut = lfs::rendering::isGutBackend(backend);
+                manager.updateSettings(settings);
+                auto event = lfs::core::events::ui::RenderSettingsChanged{};
+                event.equirectangular = true;
+                event.emit();
+
+                const auto generation = app_store().render_settings_generation.get();
+                manager.setOrthographic(true, height, 7.5f);
+                const auto selected = manager.getSettings();
+                EXPECT_GT(app_store().render_settings_generation.get(), generation);
+                EXPECT_TRUE(selected.orthographic);
+                EXPECT_FALSE(selected.equirectangular);
+                EXPECT_EQ(selected.raster_backend, backend);
+                EXPECT_EQ(selected.gut, lfs::rendering::isGutBackend(backend));
+                EXPECT_FLOAT_EQ(selected.focal_length_mm, settings.focal_length_mm);
+            }
+        }
+    }
+
+    TEST_F(RenderingManagerEventsTest, PanoramaEventLeavesOrthographic) {
+        screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        manager.setOrthographic(true, 900.0f, 7.5f);
+        const float scale = manager.getSettings().ortho_scale;
+        const auto generation = app_store().render_settings_generation.get();
+        auto event = lfs::core::events::ui::RenderSettingsChanged{};
+        event.equirectangular = true;
+        event.emit();
+        EXPECT_GT(app_store().render_settings_generation.get(), generation);
+        EXPECT_TRUE(manager.getSettings().equirectangular);
+        EXPECT_FALSE(manager.getSettings().orthographic);
+        EXPECT_FLOAT_EQ(manager.getSettings().ortho_scale, scale);
+    }
+
+    TEST_F(RenderingManagerEventsTest, UserProjectionChangesSelectRequestedProjection) {
+        screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        manager.setOrthographic(true, 900.0f, 7.5f);
+        auto settings = manager.getSettings();
+        settings.equirectangular = true;
+        ASSERT_TRUE(manager.updateSettingsFromUser(settings));
+        EXPECT_TRUE(manager.getSettings().equirectangular);
+        EXPECT_FALSE(manager.getSettings().orthographic);
+
+        settings = manager.getSettings();
+        settings.orthographic = true;
+        settings.ortho_scale = 73.0f;
+        ASSERT_TRUE(manager.updateSettingsFromUser(settings));
+        EXPECT_TRUE(manager.getSettings().orthographic);
+        EXPECT_FALSE(manager.getSettings().equirectangular);
+        EXPECT_FLOAT_EQ(manager.getSettings().ortho_scale, 73.0f);
+        EXPECT_EQ(manager.getSettings().raster_backend, lfs::rendering::GaussianRasterBackend::ThreeDgs);
+    }
+
+    TEST_F(RenderingManagerEventsTest, DisablingOrthographicPreservesPanorama) {
+        screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto event = lfs::core::events::ui::RenderSettingsChanged{};
+        event.equirectangular = true;
+        event.emit();
+        const auto before = manager.getSettings();
+        manager.setOrthographic(false, 900.0f, 7.5f);
+        const auto after = manager.getSettings();
+        EXPECT_TRUE(after.equirectangular);
+        EXPECT_FALSE(after.orthographic);
+        EXPECT_FLOAT_EQ(after.ortho_scale, before.ortho_scale);
+        EXPECT_EQ(after.raster_backend, before.raster_backend);
+    }
+
+    TEST_F(RenderingManagerEventsTest, RestoredConflictingProjectionUsesPanorama) {
+        for (const auto backend : {lfs::rendering::GaussianRasterBackend::ThreeDgs,
+                                   lfs::rendering::GaussianRasterBackend::ThreeDgut}) {
+            for (const bool already_orthographic : {false, true}) {
+                screen::ScreenService manager_views;
+                RenderingManager manager{manager_views};
+                manager.setOrthographic(already_orthographic, 900.0f, 7.5f);
+                auto saved = manager.getSettings();
+                saved.orthographic = true;
+                saved.equirectangular = true;
+                saved.ortho_scale = 73.0f;
+                saved.focal_length_mm = 35.0f;
+                saved.raster_backend = backend;
+                const auto json = project::renderSettingsToProjectJson(saved);
+                const auto original_json = json.dump();
+                auto restored = project::renderSettingsFromProjectJson(json, manager.getSettings());
+                ASSERT_TRUE(restored);
+                // Match the settings restoration used by the VIEW chapter.
+                manager.updateSettings(*restored);
+                const auto effective = manager.getSettings();
+                EXPECT_TRUE(effective.equirectangular);
+                EXPECT_FALSE(effective.orthographic);
+                EXPECT_FLOAT_EQ(effective.ortho_scale, saved.ortho_scale);
+                EXPECT_FLOAT_EQ(effective.focal_length_mm, saved.focal_length_mm);
+                EXPECT_EQ(effective.raster_backend, lfs::rendering::GaussianRasterBackend::ThreeDgut);
+                EXPECT_EQ(json.dump(), original_json);
+                EXPECT_TRUE(json.at("orthographic").get<bool>());
+                EXPECT_TRUE(json.at("equirectangular").get<bool>());
+
+                // Subsequent split restoration applies the effective settings again.
+                manager.updateSettings(effective);
+                EXPECT_FALSE(manager.getSettings().orthographic);
+                EXPECT_TRUE(manager.getSettings().equirectangular);
+            }
+        }
+    }
+
+    TEST_F(RenderingManagerEventsTest, RestoredValidProjectionsPreserveSavedSettings) {
+        for (const auto backend : {lfs::rendering::GaussianRasterBackend::ThreeDgs,
+                                   lfs::rendering::GaussianRasterBackend::ThreeDgut}) {
+            for (const int projection : {0, 1, 2}) {
+                screen::ScreenService manager_views;
+                RenderingManager manager{manager_views};
+                auto saved = manager.getSettings();
+                saved.orthographic = projection == 1;
+                saved.equirectangular = projection == 2;
+                saved.ortho_scale = 73.0f;
+                saved.focal_length_mm = 35.0f;
+                saved.raster_backend = backend;
+                const auto restored = project::renderSettingsFromProjectJson(
+                    project::renderSettingsToProjectJson(saved));
+                ASSERT_TRUE(restored);
+                manager.updateSettings(*restored);
+                const auto effective = manager.getSettings();
+                EXPECT_EQ(effective.orthographic, saved.orthographic);
+                EXPECT_EQ(effective.equirectangular, saved.equirectangular);
+                EXPECT_FLOAT_EQ(effective.ortho_scale, saved.ortho_scale);
+                EXPECT_FLOAT_EQ(effective.focal_length_mm, saved.focal_length_mm);
+                EXPECT_EQ(effective.raster_backend, restored->raster_backend);
+            }
+        }
+    }
+
+    TEST_F(RenderingManagerEventsTest, UserSettingsPreserveUnchangedProjection) {
+        for (const int projection : {0, 1, 2}) {
+            screen::ScreenService manager_views;
+            RenderingManager manager{manager_views};
+            auto settings = manager.getSettings();
+            settings.orthographic = projection == 1;
+            settings.equirectangular = projection == 2;
+            settings.ortho_scale = 73.0f;
+            manager.updateSettings(settings);
+            const auto before = manager.getSettings();
+
+            settings = before;
+            settings.show_grid = !settings.show_grid;
+            ASSERT_TRUE(manager.updateSettingsFromUser(settings));
+            const auto after = manager.getSettings();
+            EXPECT_EQ(after.orthographic, before.orthographic);
+            EXPECT_EQ(after.equirectangular, before.equirectangular);
+            EXPECT_FLOAT_EQ(after.ortho_scale, before.ortho_scale);
+            EXPECT_FLOAT_EQ(after.focal_length_mm, before.focal_length_mm);
+            EXPECT_EQ(after.raster_backend, before.raster_backend);
+        }
+    }
+
     TEST_F(RenderingManagerEventsTest, OrthographicLeaveKeepsFocalLength) {
         lfs::vis::screen::ScreenService manager_views;
         RenderingManager manager{manager_views};
@@ -2655,6 +3185,115 @@ namespace lfs::vis {
         EXPECT_EQ(scene.peekCombinedModel(), consolidated);
     }
 
+    TEST_F(SceneManagerRenderStateTest, AggregateSnapshotSurvivesRebuildAndMetadataQueries) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        scene.addSplat("left", makeTestSplat(0.0f));
+        scene.addSplat("right", makeTestSplat(1.0f));
+        const auto original = manager.buildRenderState();
+        ASSERT_NE(original.owned_combined_model, nullptr);
+        ASSERT_EQ(original.owned_combined_model.get(), original.combined_model);
+        ASSERT_NE(original.transform_indices, nullptr);
+        scene.addSplat("third", makeTestSplat(2.0f));
+        const auto* replacement = scene.getCurrentCombinedModel();
+        ASSERT_NE(replacement, nullptr);
+        EXPECT_NE(replacement, original.combined_model);
+        EXPECT_EQ(replacement->size(), 3u);
+        const auto metadata = manager.buildRenderState({.metadata_only = true});
+        EXPECT_EQ(metadata.owned_combined_model, nullptr);
+        const auto current = manager.buildRenderState();
+        EXPECT_EQ(current.combined_model, replacement);
+        EXPECT_EQ(current.owned_combined_model.get(), replacement);
+        EXPECT_EQ(original.combined_model->size(), 2u);
+        EXPECT_EQ(original.transform_indices->numel(), 2u);
+        EXPECT_EQ(original.model_transforms.size(), 2u);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, AggregateSnapshotSurvivesCacheDiscardUntilReleased) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        scene.addSplat("left", makeTestSplat(0.0f));
+        scene.addSplat("right", makeTestSplat(1.0f));
+        auto retained = manager.buildRenderState();
+        ASSERT_NE(retained.owned_combined_model, nullptr);
+        std::weak_ptr<const core::SplatData> aggregate = retained.owned_combined_model;
+        scene.discardUnconsolidatedModelCache();
+        EXPECT_EQ(scene.peekCombinedModel(), nullptr);
+        EXPECT_EQ(manager.buildRenderState({.metadata_only = true}).combined_model, nullptr);
+        ASSERT_FALSE(aggregate.expired());
+        EXPECT_EQ(retained.combined_model->size(), 2u);
+        retained = {};
+        EXPECT_TRUE(aggregate.expired());
+    }
+
+    TEST_F(SceneManagerRenderStateTest, SceneClearReleasesCachedAggregateWithoutAnotherRender) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        scene.addSplat("left", makeTestSplat(0.0f));
+        scene.addSplat("right", makeTestSplat(1.0f));
+        std::weak_ptr<const core::SplatData> aggregate;
+        {
+            const auto state = manager.buildRenderState();
+            ASSERT_NE(state.owned_combined_model, nullptr);
+            aggregate = state.owned_combined_model;
+        }
+        ASSERT_FALSE(aggregate.expired());
+        ASSERT_TRUE(manager.clear());
+        EXPECT_TRUE(aggregate.expired());
+        EXPECT_EQ(manager.buildRenderState().combined_model, nullptr);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, ReturnedAggregateSnapshotSurvivesSceneClear) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        scene.addSplat("left", makeTestSplat(0.0f));
+        scene.addSplat("right", makeTestSplat(1.0f));
+        auto retained = manager.buildRenderState();
+        ASSERT_NE(retained.owned_combined_model, nullptr);
+        std::weak_ptr<const core::SplatData> aggregate = retained.owned_combined_model;
+        ASSERT_TRUE(manager.clear());
+        ASSERT_FALSE(aggregate.expired());
+        EXPECT_EQ(retained.combined_model->size(), 2u);
+        retained = {};
+        EXPECT_TRUE(aggregate.expired());
+    }
+
+    TEST_F(SceneManagerRenderStateTest, SingleNodeAndMetadataSnapshotsDoNotOwnAnAggregate) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        const auto id = scene.addSplat("single", makeTestSplat(0.0f));
+        const auto single = manager.buildRenderState();
+        EXPECT_EQ(single.combined_model, scene.getNodeById(id)->model.get());
+        EXPECT_EQ(single.owned_combined_model, nullptr);
+        EXPECT_EQ(scene.sharePreparedCombinedModel(), nullptr);
+        const auto metadata = manager.buildRenderState({.metadata_only = true});
+        EXPECT_EQ(metadata.combined_model, nullptr);
+        EXPECT_EQ(metadata.owned_combined_model, nullptr);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, DiscardingTheAggregateFreesItOnceSnapshotsAreGone) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        scene.addSplat("left", makeTestSplat(0.0f));
+        scene.addSplat("right", makeTestSplat(1.0f));
+        std::weak_ptr<const core::SplatData> aggregate;
+        {
+            const auto state = manager.buildRenderState();
+            ASSERT_NE(state.owned_combined_model, nullptr);
+            aggregate = state.owned_combined_model;
+        }
+        // Imports discard the aggregate to free its memory before allocating the next one;
+        // the manager's own snapshot cache must not keep it alive.
+        scene.discardUnconsolidatedModelCache();
+        EXPECT_TRUE(aggregate.expired());
+    }
+
     TEST_F(SceneManagerRenderStateTest, PlyComparisonMetadataCacheIsDistinctFromFullCombinedState) {
         SceneManager manager;
         manager.changeContentType(SceneManager::ContentType::SplatFiles);
@@ -2740,6 +3379,85 @@ namespace lfs::vis {
         ASSERT_EQ(state.cropboxes.size(), 1u);
         EXPECT_EQ(state.cropboxes.front().parent_node_index, 0);
         EXPECT_FALSE(scene.hasPreparedCombinedModel());
+    }
+
+    TEST_F(SceneManagerRenderStateTest, RawPointSourceDeleteUndoKeepsRenderingHint) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        const auto id = scene.addSplat("Raw points", makeTwoPointTestSplat(0.0f, 1.0f));
+        scene.getNodeById(id)->point_cloud_source = true;
+        const auto uuid = scene.getNodeById(id)->uuid;
+        manager.selectNode(id);
+        scene.setSelection({0, 1});
+        const auto deleted = manager.deleteSelectedGaussiansWithHistory();
+        ASSERT_TRUE(deleted) << deleted.error();
+        EXPECT_EQ(scene.getNodeByUuid(uuid), nullptr);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        const auto* restored = scene.getNodeByUuid(uuid);
+        ASSERT_NE(restored, nullptr);
+        EXPECT_TRUE(restored->point_cloud_source);
+        ASSERT_NE(restored->model, nullptr);
+        EXPECT_EQ(restored->model->size(), 2u);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, DatasetPointCloudLookupIgnoresUnrelatedCloudOrder) {
+        core::Scene scene;
+        const auto unrelated = scene.addPointCloud("Imported", makeTestPointCloud());
+        EXPECT_EQ(scene.getDatasetPointCloudNode(), nullptr);
+        const auto dataset = scene.addDataset("Dataset");
+        const auto seed = makeTestPointCloud();
+        const auto seed_id = scene.addPointCloud("Seed", seed, dataset);
+        ASSERT_NE(scene.getDatasetPointCloudNode(), nullptr);
+        EXPECT_EQ(scene.getDatasetPointCloudNode()->id, seed_id);
+        scene.setInitialPointCloud(seed);
+        ASSERT_TRUE(scene.moveNode(dataset, core::NULL_NODE, 0));
+        ASSERT_TRUE(scene.moveNode(unrelated, core::NULL_NODE, 0));
+        EXPECT_EQ(scene.getDatasetPointCloudNode()->id, seed_id);
+        // Retained seed identity still works if its display parent changes.
+        ASSERT_TRUE(scene.reparent(seed_id, core::NULL_NODE));
+        EXPECT_EQ(scene.getDatasetPointCloudNode()->id, seed_id);
+        scene.removeNodeById(seed_id);
+        EXPECT_EQ(scene.getDatasetPointCloudNode(), nullptr);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, PlyComparisonUsesSceneTreeOrder) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        auto mesh = std::make_shared<lfs::core::MeshData>();
+        mesh->vertices = lfs::core::Tensor::from_vector(
+            std::vector<float>{0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f}, {3, 3}, lfs::core::Device::CPU);
+        mesh->indices = lfs::core::Tensor::from_vector(
+            std::vector<int32_t>{0, 1, 2}, {1, 3}, lfs::core::Device::CPU);
+        const auto mesh_id = scene.addMesh("mesh", mesh);
+        scene.setNodeVisibility(scene.addMesh("hidden", mesh), false);
+        const auto splat_id = scene.addSplat("splat", makeTestSplat(0.0f));
+
+        const auto nodes = plyComparisonNodes(scene);
+        ASSERT_EQ(nodes.size(), 2u);
+        EXPECT_EQ(nodes[0].node->id, mesh_id);
+        EXPECT_FALSE(nodes[0].splat_slot.has_value());
+        EXPECT_EQ(nodes[1].node->id, splat_id);
+        EXPECT_TRUE(nodes[1].splat_slot.has_value());
+
+        const auto left = resolvePlyComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
+        ASSERT_NE(left.node, nullptr);
+        EXPECT_EQ(left.node->id, mesh_id);
+        EXPECT_EQ(left.model, nullptr);
+        EXPECT_EQ(left.visible_index, -1);
+
+        ASSERT_TRUE(scene.moveNode(splat_id, core::NULL_NODE, 0));
+        const auto reordered = plyComparisonNodes(scene);
+        ASSERT_EQ(reordered.size(), 2u);
+        EXPECT_EQ(reordered[0].node->id, splat_id);
+        EXPECT_EQ(reordered[1].node->id, mesh_id);
+        ASSERT_TRUE(reordered[0].splat_slot.has_value());
+        EXPECT_EQ(reordered[0].splat_slot, nodes[1].splat_slot);
+        EXPECT_FALSE(reordered[1].splat_slot.has_value());
+        const auto moved = resolvePlyComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
+        EXPECT_EQ(moved.node->id, splat_id);
+        EXPECT_EQ(moved.visible_index, static_cast<int>(*reordered[0].splat_slot));
     }
 
     TEST_F(SceneManagerRenderStateTest, PlyComparisonConsolidatedUsesPreparedCombinedWithoutRebuild) {
@@ -3574,6 +4292,554 @@ namespace lfs::vis {
         EXPECT_FALSE(request.filters.crop_box.has_value());
     }
 
+    namespace {
+        core::CropPolygonData makeCropPolygonData() {
+            core::CropPolygonData data;
+            data.vertices = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 0.5f}, {0.0f, 1.0f}, {-1.0f, 0.5f}};
+            data.half_depth = 0.75f;
+            return data;
+        }
+    } // namespace
+
+    TEST_F(SceneManagerRenderStateTest, CropPolygonSceneApiValidatesAndStaysOutOfBoundsAndDuplicates) {
+        core::Scene scene;
+        const auto splat = scene.addSplat("Model", makeTwoPointTestSplat(0.0f, 2.0f));
+        glm::vec3 lo_before, hi_before;
+        ASSERT_TRUE(scene.getNodeBounds(splat, lo_before, hi_before));
+
+        const auto data = makeCropPolygonData();
+        auto degenerate = data;
+        degenerate.vertices = {{0.0f, 0.0f}, {1.0f, 1.0f}, {2.0f, 2.0f}};
+        EXPECT_EQ(scene.addCropPolygon("Collinear", splat, degenerate), core::NULL_NODE);
+        const auto group = scene.addGroup("Group");
+        EXPECT_EQ(scene.addCropPolygon("Group polygon", group, data), core::NULL_NODE);
+
+        const glm::mat4 far_away = glm::scale(glm::translate(glm::mat4(1.0f), glm::vec3(50.0f, 0.0f, 0.0f)),
+                                              glm::vec3(10.0f));
+        const auto polygon = scene.addCropPolygon("Model_crop_polygon", splat, data, far_away);
+        ASSERT_NE(polygon, core::NULL_NODE);
+        EXPECT_EQ(scene.addCropPolygon("Second", splat, data), polygon);
+        EXPECT_EQ(scene.getCropPolygonForSplat(splat), polygon);
+        EXPECT_EQ(scene.getNodeById(polygon)->local_transform.get(), far_away);
+        ASSERT_NE(scene.getCropPolygonData(polygon), nullptr);
+        EXPECT_EQ(scene.getCropPolygonData(polygon)->vertices, data.vertices);
+        EXPECT_TRUE(scene.getCropPolygonData(polygon)->enabled);
+
+        auto changed = data;
+        changed.half_depth = 2.0f;
+        changed.inverse = true;
+        EXPECT_TRUE(scene.setCropPolygonData(polygon, changed));
+        degenerate = changed;
+        degenerate.half_depth = 0.0f;
+        EXPECT_FALSE(scene.setCropPolygonData(polygon, degenerate));
+        EXPECT_FLOAT_EQ(scene.getCropPolygonData(polygon)->half_depth, 2.0f);
+
+        // The volume never counts towards its parent's bounds.
+        glm::vec3 lo, hi;
+        ASSERT_TRUE(scene.getNodeBounds(splat, lo, hi));
+        EXPECT_EQ(lo, lo_before);
+        EXPECT_EQ(hi, hi_before);
+        const auto renderables = scene.getRenderableCropPolygons();
+        ASSERT_EQ(renderables.size(), 1u);
+        EXPECT_EQ(renderables.front().parent_splat_id, splat);
+
+        // Drawn for one splat in one camera plane: duplicates start without it.
+        const auto copy = scene.duplicateNode("Model");
+        ASSERT_FALSE(copy.empty());
+        EXPECT_EQ(scene.getCropPolygonForSplat(scene.getNodeIdByName(copy)), core::NULL_NODE);
+        EXPECT_TRUE(scene.duplicateNode("Model_crop_polygon").empty());
+        EXPECT_EQ(scene.getCropPolygonForSplat(splat), polygon);
+
+        scene.removeNode("Model_crop_polygon", false);
+        const auto restore = [&](std::unique_ptr<core::CropPolygonData> payload, const core::NodeId parent) {
+            core::Scene::RestoreNodeDesc desc;
+            desc.uuid = core::generate_uuid_v4();
+            desc.type = core::NodeType::CROP_POLYGON;
+            desc.name = "Restored polygon";
+            desc.parent = parent;
+            desc.crop_polygon = std::move(payload);
+            return scene.restoreNodeWithUuid(std::move(desc));
+        };
+        EXPECT_EQ(restore(nullptr, splat), core::NULL_NODE);
+        EXPECT_EQ(restore(std::make_unique<core::CropPolygonData>(degenerate), splat), core::NULL_NODE);
+        EXPECT_EQ(restore(std::make_unique<core::CropPolygonData>(changed), group), core::NULL_NODE);
+        const auto restored = restore(std::make_unique<core::CropPolygonData>(changed), splat);
+        ASSERT_NE(restored, core::NULL_NODE);
+        EXPECT_FLOAT_EQ(scene.getCropPolygonData(restored)->half_depth, 2.0f);
+        EXPECT_TRUE(scene.getCropPolygonData(restored)->inverse);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, CropPolygonReplacesTheOtherVolumesInOneUndoStep) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto parent = scene.addSplat("Model", makeTwoPointTestSplat(0.0f, 2.0f));
+        ASSERT_TRUE(cap::ensureCropBox(manager, nullptr, parent));
+        op::undoHistory().clear();
+
+        auto data = makeCropPolygonData();
+        data.enabled = false;
+        const glm::mat4 transform = glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 0.0f, 2.0f));
+        const auto polygon = cap::createCropPolygon(manager, nullptr, parent, data, transform);
+        ASSERT_TRUE(polygon) << polygon.error().user_message();
+        EXPECT_EQ(scene.getCropBoxForSplat(parent), core::NULL_NODE);
+        EXPECT_EQ(scene.getCropPolygonForSplat(parent), *polygon);
+        EXPECT_TRUE(scene.getCropPolygonData(*polygon)->enabled);
+        EXPECT_EQ(scene.getNodeById(*polygon)->local_transform.get(), transform);
+        EXPECT_EQ(op::undoHistory().undoCount(), 1u);
+
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_NE(scene.getCropBoxForSplat(parent), core::NULL_NODE);
+        EXPECT_EQ(scene.getCropPolygonForSplat(parent), core::NULL_NODE);
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        EXPECT_EQ(scene.getCropBoxForSplat(parent), core::NULL_NODE);
+        const auto redone = scene.getCropPolygonForSplat(parent);
+        ASSERT_NE(redone, core::NULL_NODE);
+        EXPECT_EQ(scene.getCropPolygonData(redone)->vertices, data.vertices);
+
+        for (const bool ellipsoid : {true, false}) {
+            SCOPED_TRACE(ellipsoid ? "ellipsoid" : "box");
+            op::undoHistory().clear();
+            const auto replacement = ellipsoid ? cap::ensureEllipsoid(manager, nullptr, parent)
+                                               : cap::ensureCropBox(manager, nullptr, parent);
+            ASSERT_TRUE(replacement) << replacement.error();
+            EXPECT_EQ(scene.getCropPolygonForSplat(parent), core::NULL_NODE);
+            EXPECT_EQ(op::undoHistory().undoCount(), 1u);
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            EXPECT_NE(scene.getCropPolygonForSplat(parent), core::NULL_NODE);
+            EXPECT_EQ(scene.getEllipsoidForSplat(parent), core::NULL_NODE);
+            EXPECT_EQ(scene.getCropBoxForSplat(parent), core::NULL_NODE);
+        }
+
+        const auto cloud = scene.addPointCloud("Cloud", makeTestPointCloud());
+        EXPECT_TRUE(cap::createCropPolygon(manager, nullptr, cloud, data, glm::mat4(1.0f)));
+        EXPECT_NE(scene.getCropPolygonForSplat(cloud), core::NULL_NODE);
+    }
+
+    // Catches a crop polygon on a point cloud that the point-cloud request leaves out, or keeps when disabled.
+    TEST_F(SceneManagerRenderStateTest, PointCloudRequestCarriesTheSelectedCropPolygon) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto cloud = scene.addPointCloud("Cloud", makeTestPointCloud());
+        auto data = makeCropPolygonData();
+        data.inverse = true;
+        const auto polygon = cap::createCropPolygon(manager, nullptr, cloud, data,
+                                                    glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 2.0f, 3.0f)));
+        ASSERT_TRUE(polygon) << polygon.error().user_message();
+        manager.selectNode(*polygon);
+
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        settings.desaturate_cropping = true;
+        const auto request_for = [&](const SceneRenderState& scene_state) {
+            const FrameContext ctx{
+                .viewport = viewport,
+                .scene_manager = &manager,
+                .scene_state = scene_state,
+                .settings = settings,
+                .render_size = {640, 480},
+            };
+            return buildPointCloudRenderRequest(ctx, {640, 480}, scene_state.model_transforms);
+        };
+        const auto scene_state = manager.buildRenderState();
+        ASSERT_EQ(scene_state.crop_polygons.size(), 1u);
+        const auto request = request_for(scene_state);
+        ASSERT_TRUE(request.filters.crop_polygon.has_value());
+        EXPECT_FALSE(request.filters.crop_box.has_value());
+        EXPECT_FALSE(request.filters.crop_ellipsoid.has_value());
+        EXPECT_EQ(request.filters.crop_polygon->vertices, data.vertices);
+        EXPECT_FLOAT_EQ(request.filters.crop_polygon->half_depth, data.half_depth);
+        EXPECT_EQ(request.filters.crop_polygon->transform, glm::inverse(scene_state.crop_polygons.front().world_transform));
+        EXPECT_TRUE(request.filters.crop_inverse);
+        EXPECT_TRUE(request.filters.crop_desaturate);
+
+        scene.getCropPolygonData(*polygon)->enabled = false;
+        EXPECT_FALSE(request_for(manager.buildRenderState()).filters.crop_polygon.has_value());
+    }
+
+    // Catches a polygon apply that skips point clouds or cannot be undone: the cloud keeps only the points in the
+    // prism, the polygon stops filtering it like an applied crop box, and one undo restores both.
+    TEST_F(SceneManagerRenderStateTest, CropPolygonApplyFiltersAPointCloudInOneUndoStep) {
+        using lfs::core::Device;
+        using lfs::core::Tensor;
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        // In the bottom arm of an L, in its notch, above its slab, in its upper arm.
+        const std::vector<float> means{0.5f, -0.5f, 0.0f, 0.5f, 0.5f, 0.0f, -0.5f, -0.5f, 2.0f, -0.5f, 0.5f, 0.0f};
+        const auto cloud = scene.addPointCloud(
+            "Cloud", std::make_shared<lfs::core::PointCloud>(Tensor::from_vector(means, {size_t{4}, size_t{3}}, Device::CPU),
+                                                             Tensor::zeros({size_t{4}, size_t{3}}, Device::CPU)));
+        core::CropPolygonData data;
+        data.vertices = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 1.0f}, {-1.0f, 1.0f}};
+        data.half_depth = 0.5f;
+        const auto polygon = cap::createCropPolygon(manager, nullptr, cloud, data, glm::mat4(1.0f));
+        ASSERT_TRUE(polygon) << polygon.error().user_message();
+        op::undoHistory().clear();
+
+        lfs::core::events::cmd::CropPLYPolygon{
+            .world_transform = scene_coords::nodeDataWorldTransform(scene, *polygon),
+            .vertices = data.vertices,
+            .half_depth = data.half_depth,
+            .inverse = false,
+            .target_node_id = cloud}
+            .emit();
+        const auto points = [&] { return scene.getNodeById(cloud)->point_cloud->means.cpu().to_vector(); };
+        EXPECT_EQ(points(), (std::vector<float>{0.5f, -0.5f, 0.0f, -0.5f, 0.5f, 0.0f}));
+        EXPECT_FALSE(scene.getCropPolygonData(*polygon)->enabled);
+        EXPECT_EQ(op::undoHistory().undoCount(), 1u);
+
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(points(), means);
+        const auto restored = scene.getCropPolygonForSplat(cloud);
+        ASSERT_NE(restored, core::NULL_NODE);
+        EXPECT_TRUE(scene.getCropPolygonData(restored)->enabled);
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        EXPECT_EQ(points().size(), 6u);
+    }
+
+    namespace {
+        // 200 points in [-1, 1]^3 around (2, 0, 2) and one outlier far out on +x,
+        // so the trimmed bounds differ from the full ones.
+        std::unique_ptr<core::SplatData> makeCropPolygonFitSplat() {
+            using core::DataType;
+            using core::Device;
+            using core::Tensor;
+            constexpr size_t count = 201;
+            std::vector<float> means;
+            means.reserve(count * 3);
+            for (size_t i = 0; i + 1 < count; ++i) {
+                const float t = static_cast<float>(i) / static_cast<float>(count - 2);
+                means.insert(means.end(), {2.0f + std::cos(t * 37.0f), std::sin(t * 23.0f), 2.0f + (2.0f * t - 1.0f)});
+            }
+            means.insert(means.end(), {40.0f, 0.0f, 2.0f});
+            std::vector<float> rotation(count * 4, 0.0f);
+            for (size_t i = 0; i < count; ++i)
+                rotation[i * 4] = 1.0f;
+            return std::make_unique<core::SplatData>(
+                0, Tensor::from_vector(means, {count, size_t{3}}, Device::CPU),
+                Tensor::zeros({count, size_t{1}, size_t{3}}, Device::CPU, DataType::Float32),
+                Tensor::zeros({count, size_t{0}, size_t{3}}, Device::CPU, DataType::Float32),
+                Tensor::zeros({count, size_t{3}}, Device::CPU, DataType::Float32),
+                Tensor::from_vector(rotation, {count, size_t{4}}, Device::CPU),
+                Tensor::zeros({count, size_t{1}}, Device::CPU, DataType::Float32), 1.0f);
+        }
+
+        glm::vec3 columnLengths(const glm::mat4& m) {
+            return {glm::length(glm::vec3(m[0])), glm::length(glm::vec3(m[1])), glm::length(glm::vec3(m[2]))};
+        }
+    } // namespace
+
+    // Fit keeps the outline and the rotation and stretches each local axis so the
+    // prism's box is the bounds seen from the unscaled polygon frame; Reset goes
+    // back to scale 1 in place. Each is one undo step.
+    TEST_F(SceneManagerRenderStateTest, CropPolygonFitTrimAndResetKeepOutlineAndRotation) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto parent = scene.addSplat("Model", makeCropPolygonFitSplat());
+        const auto data = makeCropPolygonData();
+        const glm::mat4 drawn =
+            glm::scale(glm::rotate(glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, -2.0f, 0.5f)),
+                                   glm::radians(30.0f), glm::normalize(glm::vec3(1.0f, 1.0f, 0.0f))),
+                       glm::vec3(2.0f, 0.5f, 3.0f));
+        const auto polygon = scene.addCropPolygon("Model_crop_polygon", parent, data, drawn);
+        ASSERT_NE(polygon, core::NULL_NODE);
+        op::undoHistory().clear();
+
+        const glm::mat3 rotation(glm::normalize(glm::vec3(drawn[0])), glm::normalize(glm::vec3(drawn[1])),
+                                 glm::normalize(glm::vec3(drawn[2])));
+        const glm::vec3 prism_half(core::crop_polygon::outlineHalfExtents(data.vertices), data.half_depth);
+        const auto transform = [&] { return scene.getNodeById(polygon)->local_transform.get(); };
+        const auto expectFittedTo = [&](const bool trimmed) {
+            glm::vec3 lo_bounds, hi_bounds;
+            ASSERT_TRUE(core::compute_bounds(*scene.getNodeById(parent)->model, lo_bounds, hi_bounds, 0.0f, trimmed));
+            glm::vec3 lo(std::numeric_limits<float>::max());
+            glm::vec3 hi(std::numeric_limits<float>::lowest());
+            for (int corner = 0; corner < 8; ++corner) {
+                const glm::vec3 point(corner & 1 ? hi_bounds.x : lo_bounds.x, corner & 2 ? hi_bounds.y : lo_bounds.y,
+                                      corner & 4 ? hi_bounds.z : lo_bounds.z);
+                const glm::vec3 local = glm::transpose(rotation) * (point - glm::vec3(drawn[3]));
+                lo = glm::min(lo, local);
+                hi = glm::max(hi, local);
+            }
+            const glm::mat4 fitted = transform();
+            for (int axis = 0; axis < 3; ++axis) {
+                EXPECT_NEAR(glm::dot(glm::normalize(glm::vec3(fitted[axis])), rotation[axis]), 1.0f, 1e-5f);
+                EXPECT_NEAR(columnLengths(fitted)[axis] * prism_half[axis], (hi[axis] - lo[axis]) * 0.5f, 1e-3f);
+            }
+            const glm::vec3 centre = glm::transpose(rotation) * (glm::vec3(fitted[3]) - glm::vec3(drawn[3]));
+            for (int axis = 0; axis < 3; ++axis)
+                EXPECT_NEAR(centre[axis], (lo[axis] + hi[axis]) * 0.5f, 1e-3f);
+            EXPECT_EQ(scene.getCropPolygonData(polygon)->vertices, data.vertices);
+            EXPECT_EQ(scene.getCropPolygonData(polygon)->half_depth, data.half_depth);
+        };
+
+        ASSERT_TRUE(cap::fitCropPolygonToParent(manager, nullptr, polygon, false));
+        expectFittedTo(false);
+        const glm::mat4 full = transform();
+        EXPECT_EQ(op::undoHistory().undoCount(), 1u);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(transform(), drawn);
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        EXPECT_EQ(transform(), full);
+
+        ASSERT_TRUE(cap::fitCropPolygonToParent(manager, nullptr, polygon, true));
+        expectFittedTo(true);
+        EXPECT_LT(columnLengths(transform()).x * prism_half.x, columnLengths(full).x * prism_half.x * 0.5f);
+        EXPECT_EQ(op::undoHistory().undoCount(), 2u);
+
+        const glm::mat4 trimmed = transform();
+        ASSERT_TRUE(cap::resetCropPolygon(manager, nullptr, polygon));
+        const glm::mat4 reset = transform();
+        for (int axis = 0; axis < 3; ++axis) {
+            EXPECT_NEAR(columnLengths(reset)[axis], 1.0f, 1e-5f);
+            EXPECT_NEAR(glm::dot(glm::vec3(reset[axis]), rotation[axis]), 1.0f, 1e-5f);
+        }
+        EXPECT_EQ(reset[3], trimmed[3]);
+        EXPECT_EQ(op::undoHistory().undoCount(), 3u);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(transform(), trimmed);
+        EXPECT_EQ(scene.getCropPolygonData(polygon)->vertices, data.vertices);
+
+        // The polygon functions refuse other node types.
+        const auto cloud = scene.addPointCloud("Cloud", makeTestPointCloud());
+        EXPECT_FALSE(cap::fitCropPolygonToParent(manager, nullptr, cloud, false));
+        EXPECT_FALSE(cap::resetCropPolygon(manager, nullptr, parent));
+
+        // A point cloud's polygon fits to the cloud's bounds, x in [0, 1].
+        const auto cloud_polygon = scene.addCropPolygon("Cloud_crop_polygon", cloud, data);
+        ASSERT_NE(cloud_polygon, core::NULL_NODE);
+        ASSERT_TRUE(cap::fitCropPolygonToParent(manager, nullptr, cloud_polygon, false));
+        const glm::mat4 cloud_fit = scene.getNodeById(cloud_polygon)->local_transform.get();
+        EXPECT_NEAR(cloud_fit[3].x, 0.5f, 1e-5f);
+        EXPECT_NEAR(columnLengths(cloud_fit).x * prism_half.x, 0.5f, 1e-5f);
+    }
+
+    // Moving, inserting and removing a vertex re-centres the outline on the node
+    // origin and moves the node to compensate: no other vertex moves in the world.
+    TEST_F(SceneManagerRenderStateTest, CropPolygonOutlineEditsKeepTheOtherVerticesInPlace) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto parent = scene.addSplat("Model", makeTwoPointTestSplat(0.0f, 2.0f));
+        scene.setNodeTransform(parent, glm::rotate(glm::translate(glm::mat4(1.0f), glm::vec3(0.5f, 1.0f, -2.0f)),
+                                                   glm::radians(20.0f), glm::vec3(0.0f, 0.0f, 1.0f)));
+        const auto data = makeCropPolygonData();
+        const auto polygon = scene.addCropPolygon(
+            "Model_crop_polygon", parent, data,
+            glm::scale(glm::rotate(glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, -1.0f, 3.0f)), glm::radians(40.0f),
+                                   glm::normalize(glm::vec3(1.0f, 0.0f, 1.0f))),
+                       glm::vec3(2.0f, 0.5f, 1.5f)));
+        ASSERT_NE(polygon, core::NULL_NODE);
+        op::undoHistory().clear();
+
+        const auto world = [&] {
+            std::vector<glm::vec3> points;
+            for (const glm::vec2& vertex : scene.getCropPolygonData(polygon)->vertices)
+                points.emplace_back(scene.getWorldTransform(polygon) * glm::vec4(vertex, data.half_depth, 1.0f));
+            return points;
+        };
+        const auto expectCentred = [&] {
+            const auto& vertices = scene.getCropPolygonData(polygon)->vertices;
+            glm::vec2 lo(std::numeric_limits<float>::max());
+            glm::vec2 hi(std::numeric_limits<float>::lowest());
+            for (const glm::vec2& vertex : vertices) {
+                lo = glm::min(lo, vertex);
+                hi = glm::max(hi, vertex);
+            }
+            EXPECT_NEAR(lo.x + hi.x, 0.0f, 1e-5f);
+            EXPECT_NEAR(lo.y + hi.y, 0.0f, 1e-5f);
+        };
+        const auto expectNearPoint = [](const glm::vec3& actual, const glm::vec3& expected) {
+            EXPECT_NEAR(glm::distance(actual, expected), 0.0f, 1e-4f);
+        };
+        const auto local_to_world = scene.getWorldTransform(polygon);
+        const auto at = [&](const glm::vec2 local) {
+            return glm::vec3(local_to_world * glm::vec4(local, data.half_depth, 1.0f));
+        };
+        const auto before = world();
+        const glm::mat4 drawn = scene.getNodeById(polygon)->local_transform.get();
+
+        // Move vertex 1 out to the right: the outline's box grows and shifts.
+        auto moved = data.vertices;
+        moved[1] = {2.5f, -1.0f};
+        ASSERT_TRUE(cap::setCropPolygonOutline(manager, nullptr, polygon, moved));
+        expectCentred();
+        auto after = world();
+        ASSERT_EQ(after.size(), before.size());
+        for (size_t i = 0; i < after.size(); ++i)
+            expectNearPoint(after[i], i == 1 ? at(moved[1]) : before[i]);
+        EXPECT_NE(scene.getNodeById(polygon)->local_transform.get(), drawn);
+        EXPECT_EQ(op::undoHistory().undoCount(), 1u);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getCropPolygonData(polygon)->vertices, data.vertices);
+        EXPECT_EQ(scene.getNodeById(polygon)->local_transform.get(), drawn);
+
+        // Insert a vertex above the edge from vertex 2 to vertex 3.
+        auto inserted = data.vertices;
+        inserted.insert(inserted.begin() + 3, glm::vec2(0.75f, 1.75f));
+        ASSERT_TRUE(cap::setCropPolygonOutline(manager, nullptr, polygon, inserted));
+        expectCentred();
+        after = world();
+        ASSERT_EQ(after.size(), before.size() + 1);
+        for (size_t i = 0; i < after.size(); ++i)
+            expectNearPoint(after[i], i == 3 ? at(inserted[3]) : before[i < 3 ? i : i - 1]);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+
+        // Remove the top vertex: the box shrinks and the rest stay put.
+        auto removed = data.vertices;
+        removed.erase(removed.begin() + 3);
+        ASSERT_TRUE(cap::setCropPolygonOutline(manager, nullptr, polygon, removed));
+        expectCentred();
+        after = world();
+        ASSERT_EQ(after.size(), before.size() - 1);
+        for (size_t i = 0; i < after.size(); ++i)
+            expectNearPoint(after[i], before[i < 3 ? i : i + 1]);
+        EXPECT_EQ(op::undoHistory().undoCount(), 1u);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getCropPolygonData(polygon)->vertices, data.vertices);
+        EXPECT_EQ(scene.getNodeById(polygon)->local_transform.get(), drawn);
+
+        // Invalid outlines leave the polygon and the history alone.
+        std::vector<glm::vec2> too_many(core::kMaxCropPolygonVertices + 1);
+        for (size_t i = 0; i < too_many.size(); ++i)
+            too_many[i] = {std::cos(0.09f * static_cast<float>(i)), std::sin(0.09f * static_cast<float>(i))};
+        for (const auto& invalid : {std::vector<glm::vec2>{{-1.0f, -1.0f}, {1.0f, -1.0f}},
+                                    std::vector<glm::vec2>{{0.0f, 0.0f}, {1.0f, 1.0f}, {2.0f, 2.0f}},
+                                    std::vector<glm::vec2>{{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}},
+                                    too_many}) {
+            EXPECT_FALSE(cap::setCropPolygonOutline(manager, nullptr, polygon, invalid));
+        }
+        EXPECT_EQ(scene.getCropPolygonData(polygon)->vertices, data.vertices);
+        EXPECT_EQ(scene.getNodeById(polygon)->local_transform.get(), drawn);
+        EXPECT_EQ(op::undoHistory().undoCount(), 0u);
+        EXPECT_FALSE(cap::setCropPolygonOutline(manager, nullptr, parent, data.vertices));
+    }
+
+    TEST_F(SceneManagerRenderStateTest, ViewportRequestCarriesEnabledCropPolygonsAndTheLiveTransform) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto parent = scene.addSplat("Model", makeTwoPointTestSplat(0.0f, 2.0f));
+        auto data = makeCropPolygonData();
+        data.inverse = true;
+        const auto polygon = scene.addCropPolygon(
+            "Model_crop_polygon", parent, data, glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 2.0f, 3.0f)));
+        ASSERT_NE(polygon, core::NULL_NODE);
+
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        settings.desaturate_cropping = true;
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = settings,
+            .render_size = {640, 480},
+        };
+        ASSERT_EQ(ctx.scene_state.crop_polygons.size(), 1u);
+        const auto& renderable = ctx.scene_state.crop_polygons.front();
+
+        auto request = buildViewportRenderRequest(ctx, {640, 480}, nullptr, std::nullopt);
+        ASSERT_EQ(request.filters.crop_polygon_regions.size(), 1u);
+        const auto& region = request.filters.crop_polygon_regions.front();
+        EXPECT_EQ(region.bounds.vertices, data.vertices);
+        EXPECT_FLOAT_EQ(region.bounds.half_depth, data.half_depth);
+        EXPECT_EQ(region.bounds.transform, glm::inverse(renderable.world_transform));
+        EXPECT_TRUE(region.inverse);
+        EXPECT_TRUE(region.desaturate);
+        EXPECT_EQ(region.parent_node_index, renderable.parent_node_index);
+
+        // A crop tool drag previews its pending transform in place of the stored one.
+        const glm::mat4 live = glm::scale(renderable.world_transform, glm::vec3(1.0f, 1.0f, 3.0f));
+        ctx.gizmo.crop_polygon_active = true;
+        ctx.gizmo.crop_polygon_vertices = data.vertices;
+        ctx.gizmo.crop_polygon_half_depth = data.half_depth;
+        ctx.gizmo.crop_polygon_transform = live;
+        ctx.gizmo.crop_polygon_parent_node_index = renderable.parent_node_index;
+        request = buildViewportRenderRequest(ctx, {640, 480}, nullptr, std::nullopt);
+        ASSERT_EQ(request.filters.crop_polygon_regions.size(), 1u);
+        EXPECT_EQ(request.filters.crop_polygon_regions.front().bounds.transform, glm::inverse(live));
+        EXPECT_TRUE(request.filters.crop_polygon_regions.front().inverse);
+
+        scene.getCropPolygonData(polygon)->enabled = false;
+        ctx.gizmo = {};
+        ctx.scene_state = manager.buildRenderState();
+        EXPECT_TRUE(buildViewportRenderRequest(ctx, {640, 480}, nullptr, std::nullopt)
+                        .filters.crop_polygon_regions.empty());
+    }
+
+    // The polygon slots follow the 207-slot table the Metal viewport's tensor projector reads, which keeps its layout.
+    TEST(VksplatOverlayParamsTest, CropPolygonSlotsPackDenselyAfterTheSharedTable) {
+        namespace ov = detail;
+        static_assert(ov::ParamCount == 207 && ov::ViewWindow == 206);
+        static_assert(ov::CropPolygonBase == ov::ParamCount);
+        static_assert(ov::CropPolygonParamStride == ov::CropPolygonVertices + core::kMaxCropPolygonVertices / 2);
+        static_assert(ov::TableParamCount == ov::CropPolygonBase + ov::CropPolygonParamStride * ov::CropPolygonCount);
+        static_assert(ov::RevealParams == ov::TableParamCount);
+
+        const glm::mat4 transform =
+            glm::scale(glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, -2.0f, 3.0f)), glm::vec3(2.0f, 3.0f, 4.0f));
+        const auto region = [&](std::vector<glm::vec2> vertices, const bool inverse, const int parent) {
+            return lfs::rendering::GaussianScopedCropPolygonFilter{
+                .bounds = {.vertices = std::move(vertices), .half_depth = 0.5f, .transform = transform},
+                .inverse = inverse,
+                .desaturate = inverse,
+                .parent_node_index = parent};
+        };
+        std::vector<glm::vec2> full(core::kMaxCropPolygonVertices);
+        for (size_t i = 0; i < full.size(); ++i)
+            full[i] = {std::cos(0.1f * static_cast<float>(i)), std::sin(0.1f * static_cast<float>(i))};
+
+        lfs::rendering::ViewportRenderRequest request{};
+        request.filters.crop_polygon_regions = {
+            region({{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.5f, 2.0f}, {0.0f, 1.0f}}, true, 3),
+            region({{0.0f, 0.0f}, {1.0f, 0.0f}}, false, 1), // Degenerate: skipped without a gap.
+            region(full, false, 2),
+        };
+        auto params = ov::buildOverlayParamsCpuFloats(request, false, false, false, 0, false).value();
+        ASSERT_EQ(params.size(), std::size_t{ov::TableParamCount} * 4u);
+        const auto slot = [&](const std::size_t index) {
+            return glm::vec4(params[index * 4], params[index * 4 + 1], params[index * 4 + 2], params[index * 4 + 3]);
+        };
+
+        const std::size_t first = ov::CropPolygonBase;
+        EXPECT_EQ(slot(first), glm::vec4(1.0f, 1.0f, 1.0f, 3.0f));
+        EXPECT_EQ(slot(first + ov::CropPolygonParams), glm::vec4(0.5f, 5.0f, 0.0f, 0.0f));
+        for (int row = 0; row < 4; ++row)
+            EXPECT_EQ(slot(first + ov::CropPolygonTransform + row),
+                      glm::vec4(transform[0][row], transform[1][row], transform[2][row], transform[3][row]));
+        EXPECT_EQ(slot(first + ov::CropPolygonVertices), glm::vec4(0.0f, 0.0f, 1.0f, 0.0f));
+        EXPECT_EQ(slot(first + ov::CropPolygonVertices + 1), glm::vec4(1.0f, 1.0f, 0.5f, 2.0f));
+        EXPECT_EQ(slot(first + ov::CropPolygonVertices + 2), glm::vec4(0.0f, 1.0f, 0.0f, 0.0f));
+
+        const std::size_t second = first + ov::CropPolygonParamStride;
+        EXPECT_EQ(slot(second), glm::vec4(1.0f, 0.0f, 0.0f, 2.0f));
+        EXPECT_EQ(slot(second + ov::CropPolygonParams).y, static_cast<float>(core::kMaxCropPolygonVertices));
+        EXPECT_EQ(slot(second + ov::CropPolygonParamStride - 1), glm::vec4(full[62], full[63]));
+        EXPECT_EQ(slot(second + ov::CropPolygonParamStride), glm::vec4(0.0f));
+
+        // More polygons than slots: the table keeps its size and the last slot holds the 16th.
+        request.filters.crop_polygon_regions.assign(ov::CropPolygonCount + 4, region(full, false, 7));
+        params = ov::buildOverlayParamsCpuFloats(request, false, false, false, 0, false).value();
+        ASSERT_EQ(params.size(), std::size_t{ov::TableParamCount} * 4u);
+        EXPECT_EQ(slot(first + (ov::CropPolygonCount - 1) * ov::CropPolygonParamStride).w, 7.0f);
+    }
+
+    TEST(VksplatOverlayParamsTest, RevealParametersArePackedForProjection) {
+        namespace ov = detail;
+        lfs::rendering::ViewportRenderRequest request{};
+        request.reveal = lfs::rendering::GaussianRevealState{0.25f, 0.2f, 1.0f, 2.0f, 5.0f, 2, -3.0f, 6.0f};
+        auto params = ov::buildOverlayParamsCpuFloats(request, false, false, false, 0, false).value();
+        ASSERT_EQ(params.size(), std::size_t{ov::TableParamCount} * 4u);
+        ov::appendVksplatRevealParams(params, request);
+        ASSERT_EQ(params.size(), std::size_t{ov::VksplatTableParamCount} * 4u);
+        EXPECT_FLOAT_EQ(params[ov::RevealParams * 4], 1.2f);
+        EXPECT_FLOAT_EQ(params[ov::RevealParams * 4 + 1], -3.0f);
+        EXPECT_FLOAT_EQ(params[ov::RevealParams * 4 + 2], 6.0f);
+        EXPECT_FLOAT_EQ(params[ov::RevealParams * 4 + 3], 0.25f);
+        EXPECT_FLOAT_EQ(params[ov::RevealEffectBounds * 4], 2.0f);
+        EXPECT_FLOAT_EQ(params[ov::RevealEffectBounds * 4 + 1], 1.0f);
+        EXPECT_FLOAT_EQ(params[ov::RevealEffectBounds * 4 + 2], 2.0f);
+        EXPECT_FLOAT_EQ(params[ov::RevealEffectBounds * 4 + 3], 5.0f);
+    }
+
     TEST_F(SceneManagerRenderStateTest, DeleteSelectedGaussiansRejectsSelectedCropVolumeWithoutRemovingIt) {
         SceneManager manager;
         auto& scene = manager.getScene();
@@ -3799,6 +5065,27 @@ namespace lfs::vis {
         EXPECT_EQ(request.filters.crop_box->transform, glm::mat4(1.0f));
         EXPECT_FALSE(request.filters.crop_inverse);
         EXPECT_FALSE(request.filters.crop_desaturate);
+    }
+
+    TEST(ViewportRequestBuilderTest, MeshHeadlightDirectionIsBoundToEachViewCamera) {
+        SceneRenderState scene_state;
+        lfs::core::MeshData mesh;
+        scene_state.meshes.push_back({
+            .mesh = &mesh,
+            .transform = glm::mat4(1.0f),
+        });
+        const RenderSettings settings{};
+
+        const auto left_items = buildViewportMeshDrawItems(scene_state, settings, {1.0f, 0.0f, 0.0f});
+        const auto right_items = buildViewportMeshDrawItems(scene_state, settings, {0.0f, 0.0f, -1.0f});
+
+        ASSERT_EQ(left_items.size(), 1u);
+        ASSERT_EQ(right_items.size(), 1u);
+        EXPECT_TRUE(left_items.front().camera_relative_light);
+        EXPECT_TRUE(right_items.front().camera_relative_light);
+        EXPECT_EQ(left_items.front().light_dir, glm::vec3(1.0f, 0.0f, 0.0f));
+        EXPECT_EQ(right_items.front().light_dir, glm::vec3(0.0f, 0.0f, -1.0f));
+        EXPECT_NE(left_items.front().light_dir, right_items.front().light_dir);
     }
 
     TEST(ViewportRequestBuilderTest, PointCloudRequestKeepsActiveCropBoxBehavior) {
@@ -4329,6 +5616,77 @@ namespace lfs::vis {
         expect_one_redraw(0);
     }
 
+    TEST_F(RenderingManagerEventsTest, SceneReconstructionReadinessRequestsOneFollowupFrame) {
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        manager.retainVisibleViews({manager_views.activeView()});
+        auto settings = manager.getSettings();
+        settings.scene_upscaler = "spatial";
+        settings.scene_upscaler_preset = "balanced";
+        manager.updateSettings(settings);
+        auto& ledger = manager.frameDemandLedger();
+        // The settings frame rendered before presentation prepared reconstruction.
+        (void)ledger.plan(FrameClock::now());
+
+        const auto ready = resolveSceneUpscalerSelection(SceneUpscalerBackend::Spatial, true);
+        manager.reportSceneUpscalerRuntimeSelection(manager_views.activeView(), ready);
+        EXPECT_EQ(manager.sceneUpscalerRuntimeSelection(), ready);
+        const auto plan = ledger.plan(FrameClock::now());
+        EXPECT_TRUE(plan.present);
+        EXPECT_NE(plan.view_flags[0] & DirtyFlag::TEMPORAL, 0u);
+        EXPECT_FLOAT_EQ(manager.getSettings().scene_upscaler_scale, 0.67f);
+
+        for (int i = 0; i < 3; ++i) {
+            manager.reportSceneUpscalerRuntimeSelection(manager_views.activeView(), ready);
+            EXPECT_TRUE(ledger.plan(FrameClock::now()).empty());
+            EXPECT_FALSE(ledger.nextDeadline(FrameClock::now()).has_value());
+        }
+    }
+
+    TEST_F(RenderingManagerEventsTest, SceneReconstructionFallbackAndRecoveryRequestFrames) {
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        manager.retainVisibleViews({manager_views.activeView()});
+        auto& ledger = manager.frameDemandLedger();
+        (void)ledger.plan(FrameClock::now());
+        const auto ready = resolveSceneUpscalerSelection(SceneUpscalerBackend::Spatial, true);
+        const auto fallback = resolveSceneUpscalerSelection(SceneUpscalerBackend::Spatial, false);
+        const auto native = resolveSceneUpscalerSelection(SceneUpscalerBackend::Native, true);
+        for (const auto selection : {ready, fallback, ready, native}) {
+            manager.reportSceneUpscalerRuntimeSelection(manager_views.activeView(), selection);
+            EXPECT_EQ(manager.sceneUpscalerRuntimeSelection(), selection);
+            const auto plan = ledger.plan(FrameClock::now());
+            EXPECT_TRUE(plan.present);
+            EXPECT_NE(plan.view_flags[0] & DirtyFlag::TEMPORAL, 0u);
+            manager.reportSceneUpscalerRuntimeSelection(manager_views.activeView(), selection);
+            EXPECT_TRUE(ledger.plan(FrameClock::now()).empty());
+        }
+    }
+
+    TEST_F(RenderingManagerEventsTest, SceneReconstructionUnchangedFeedbackPreservesIdleAndPresetUpdates) {
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        manager.retainVisibleViews({manager_views.activeView()});
+        auto& ledger = manager.frameDemandLedger();
+        (void)ledger.plan(FrameClock::now());
+        manager.reportSceneUpscalerRuntimeSelection(manager_views.activeView(), {});
+        EXPECT_TRUE(ledger.plan(FrameClock::now()).empty());
+
+        const auto ready = resolveSceneUpscalerSelection(SceneUpscalerBackend::Spatial, true);
+        manager.reportSceneUpscalerRuntimeSelection(manager_views.activeView(), ready);
+        (void)ledger.plan(FrameClock::now());
+        for (const auto& preset : sceneUpscalerDescriptor(SceneUpscalerBackend::Spatial).presets) {
+            auto settings = manager.getSettings();
+            settings.scene_upscaler = "spatial";
+            settings.scene_upscaler_preset = preset.id;
+            manager.updateSettings(settings);
+            EXPECT_TRUE(ledger.plan(FrameClock::now()).present);
+            EXPECT_FLOAT_EQ(manager.getSettings().scene_upscaler_scale, preset.input_scale);
+            manager.reportSceneUpscalerRuntimeSelection(manager_views.activeView(), ready);
+            EXPECT_TRUE(ledger.plan(FrameClock::now()).empty());
+        }
+    }
+
     TEST(RenderAnimationStateTest, PivotAndExplicitOverlayAnimationsStillRequestFrames) {
         RenderAnimationState state;
         EXPECT_EQ(state.pollDirtyState(), 0u);
@@ -4361,6 +5719,212 @@ namespace lfs::vis {
         EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
     }
 
+    TEST_F(RenderingManagerEventsTest, PlyComparisonRequiresTwoVisibleModelsAndExplainsWhy) {
+        struct Consumer : lfs::NativeErrorConsumer {
+            int notices = 0;
+            void on_error(const lfs::ErrorNotification& notification,
+                          const lfs::ErrorDeliveryInfo&) noexcept override {
+                EXPECT_EQ(notification.error.code(), lfs::ErrorCode::FailedPrecondition);
+                EXPECT_EQ(notification.surface, lfs::ErrorSurface::StatusOnly);
+                EXPECT_FALSE(notification.error.user_message().empty());
+                ++notices;
+            }
+        } consumer;
+        auto subscription = lfs::ErrorBus::instance().subscribe(consumer);
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        const auto reject = [&] {
+            const auto before = consumer.notices;
+            lfs::core::events::cmd::ToggleSplitView{}.emit();
+            EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+            EXPECT_EQ(consumer.notices, before + 1);
+        };
+        reject();
+        SceneManager scene_manager;
+        services().set(&scene_manager);
+        reject();
+        auto& scene = scene_manager.getScene();
+        scene.addSplat("first", makeTestSplat(0.0f));
+        reject();
+        const auto second = scene.addSplat("second", makeTestSplat(1.0f));
+        scene.setNodeVisibility(second, false);
+        reject();
+        const auto group = scene.addGroup("hidden group");
+        ASSERT_TRUE(scene.reparent(second, group));
+        scene.setNodeVisibility(second, true);
+        scene.setNodeVisibility(group, false);
+        reject();
+    }
+
+    TEST_F(RenderingManagerEventsTest, PlyComparisonStillTogglesAndCanAlwaysExit) {
+        SceneManager scene_manager;
+        services().set(&scene_manager);
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto& scene = scene_manager.getScene();
+        scene.addSplat("first", makeTestSplat(0.0f));
+        const auto second = scene.addSplat("second", makeTestSplat(1.0f));
+        auto settings = manager.getSettings();
+        settings.split_position = 0.35f;
+        settings.split_view_offset = 7;
+        manager.updateSettings(settings);
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+        EXPECT_FLOAT_EQ(manager.getSettings().split_position, 0.35f);
+        EXPECT_EQ(manager.getSettings().split_view_offset, 0u);
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        scene.setNodeVisibility(second, false);
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+    }
+
+    TEST_F(RenderingManagerEventsTest, HidingComparisonModelDisablesSplitAndResetsOffset) {
+        SceneManager scene_manager;
+        services().set(&scene_manager);
+        screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto& scene = scene_manager.getScene();
+        scene.addSplat("first", makeTestSplat(0.0f));
+        const auto second = scene.addSplat("second", makeTestSplat(1.0f));
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        auto settings = manager.getSettings();
+        settings.split_view_offset = 3;
+        settings.split_position = 0.35f;
+        manager.updateSettings(settings);
+        manager.retainVisibleViews({manager_views.activeView()});
+        (void)manager.frameDemandLedger().plan(FrameClock::now());
+
+        scene.setNodeVisibility(second, false);
+
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+        EXPECT_EQ(manager.getSettings().split_view_offset, 0u);
+        EXPECT_FLOAT_EQ(manager.getSettings().split_position, 0.35f);
+        EXPECT_TRUE(manager.frameDemandLedger().plan(FrameClock::now()).present);
+        EXPECT_TRUE(manager.frameDemandLedger().plan(FrameClock::now()).empty());
+        scene.setNodeVisibility(second, true);
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+    }
+
+    TEST_F(RenderingManagerEventsTest, ComparisonUsesEffectiveVisibilityAfterGroupChanges) {
+        SceneManager scene_manager;
+        services().set(&scene_manager);
+        screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto& scene = scene_manager.getScene();
+        const auto group = scene.addGroup("group");
+        scene.addSplat("first", makeTestSplat(0.0f));
+        const auto second = scene.addSplat("second", makeTestSplat(1.0f));
+        ASSERT_TRUE(scene.reparent(second, group));
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        scene.setNodeVisibility(group, false);
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+
+        ASSERT_TRUE(scene.reparent(second, lfs::core::NULL_NODE));
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        ASSERT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+        ASSERT_TRUE(scene.reparent(second, group));
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+    }
+
+    TEST_F(RenderingManagerEventsTest, VisibilityKeepsComparisonWhileTwoModelsRemain) {
+        SceneManager scene_manager;
+        services().set(&scene_manager);
+        screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto& scene = scene_manager.getScene();
+        scene.addSplat("first", makeTestSplat(0.0f));
+        scene.addSplat("second", makeTestSplat(1.0f));
+        const auto third = scene.addSplat("third", makeTestSplat(2.0f));
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        auto settings = manager.getSettings();
+        settings.split_view_offset = 1;
+        settings.split_position = 0.35f;
+        manager.updateSettings(settings);
+        for (const bool visible : {false, true}) {
+            scene.setNodeVisibility(third, visible);
+            EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+            EXPECT_EQ(manager.getSettings().split_view_offset, 1u);
+            EXPECT_FLOAT_EQ(manager.getSettings().split_position, 0.35f);
+        }
+        scene.removeNode("third");
+        lfs::core::events::state::PLYRemoved{}.emit();
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+        scene.removeNode("second");
+        lfs::core::events::state::PLYRemoved{}.emit();
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+    }
+
+    TEST_F(RenderingManagerEventsTest, VisibilityPreservesOtherViewModes) {
+        SceneManager scene_manager;
+        addDatasetCameraWithImage(scene_manager);
+        services().set(&scene_manager);
+        screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto& scene = scene_manager.getScene();
+        const auto model = scene.addSplat("model", makeTestSplat(0.0f));
+        const auto active = manager_views.activeView();
+        for (const bool independent : {false, true}) {
+            if (independent) {
+                const auto second = manager_views.screen().split(
+                    screen::AreaId{active}, screen::SplitAxis::Columns, 0.5f);
+                ASSERT_TRUE(manager_views.viewSettings(second.value).has_value());
+            }
+            const auto view_ids = manager_views.screen().views();
+            for (const auto mode : {SplitViewMode::Disabled, SplitViewMode::GTComparison}) {
+                auto settings = manager.getSettings();
+                settings.split_view_mode = mode;
+                manager.updateSettings(settings);
+                const auto before = manager.getSettings();
+                for (const bool visible : {false, true}) {
+                    scene.setNodeVisibility(model, visible);
+                    const auto after = manager.getSettings();
+                    EXPECT_EQ(manager_views.activeView(), active);
+                    EXPECT_EQ(manager_views.screen().views(), view_ids);
+                    EXPECT_EQ(after.split_view_mode, before.split_view_mode);
+                    EXPECT_EQ(after.equirectangular, before.equirectangular);
+                    EXPECT_EQ(after.show_camera_frustums, before.show_camera_frustums);
+                    EXPECT_EQ(after.split_view_offset, before.split_view_offset);
+                    EXPECT_EQ(after.split_position, before.split_position);
+                }
+            }
+        }
+    }
+
+    TEST_F(RenderingManagerEventsTest, RejectedPlyComparisonPreservesIndependentView) {
+        SceneManager scene_manager;
+        services().set(&scene_manager);
+        scene_manager.getScene().addSplat("model", makeTestSplat(0.0f));
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        const auto second = manager_views.screen().split(
+            screen::AreaId{manager_views.activeView()}, screen::SplitAxis::Columns, 0.5f);
+        const auto active = manager_views.activeView();
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+        EXPECT_EQ(manager_views.activeView(), active);
+        EXPECT_TRUE(manager_views.viewSettings(second.value).has_value());
+    }
+
+    TEST_F(RenderingManagerEventsTest, RejectedPlyComparisonPreservesGroundTruthView) {
+        SceneManager scene_manager;
+        addDatasetCameraWithImage(scene_manager);
+        services().set(&scene_manager);
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        lfs::core::events::cmd::ToggleGTComparison{}.emit();
+        ASSERT_EQ(manager.getSettings().split_view_mode, SplitViewMode::GTComparison);
+        const auto before = manager.getSettings();
+        lfs::core::events::cmd::ToggleSplitView{}.emit();
+        const auto after = manager.getSettings();
+        EXPECT_EQ(after.split_view_mode, SplitViewMode::GTComparison);
+        EXPECT_EQ(after.equirectangular, before.equirectangular);
+        EXPECT_EQ(after.show_camera_frustums, before.show_camera_frustums);
+    }
+
     TEST_F(RenderingManagerEventsTest, ViewerCannotEnterGtComparisonThroughCommand) {
         services().clear();
         SceneManager scene_manager;
@@ -4387,6 +5951,48 @@ namespace lfs::vis {
         lfs::core::events::state::SceneCleared{}.emit();
 
         EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+    }
+
+    TEST_F(RenderingManagerEventsTest, SceneClearedDiscardsTemporaryProjectionBackend) {
+        using Backend = lfs::rendering::GaussianRasterBackend;
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto event = lfs::core::events::ui::RenderSettingsChanged{};
+        event.equirectangular = true;
+        event.emit();
+        lfs::core::events::state::SceneCleared{}.emit();
+
+        auto settings = manager.getSettings();
+        settings.equirectangular = false;
+        settings.raster_backend = Backend::ThreeDgut;
+        settings.gut = true;
+        manager.updateSettings(settings);
+        EXPECT_EQ(manager.getSettings().raster_backend, Backend::ThreeDgut);
+        EXPECT_TRUE(manager.getSettings().gut);
+    }
+
+    TEST_F(RenderingManagerEventsTest, RenderSettingsChangedEquirectangularRestoresBackend) {
+        using Backend = lfs::rendering::GaussianRasterBackend;
+        for (const auto backend : {Backend::ThreeDgs, Backend::ThreeDgut}) {
+            lfs::vis::screen::ScreenService manager_views;
+            RenderingManager manager{manager_views};
+            auto settings = manager.getSettings();
+            settings.raster_backend = backend;
+            settings.gut = lfs::rendering::isGutBackend(backend);
+            manager.updateSettings(settings);
+            for (int cycle = 0; cycle < 3; ++cycle) {
+                for (const bool enabled : {true, true, false, false}) {
+                    auto event = lfs::core::events::ui::RenderSettingsChanged{};
+                    event.equirectangular = enabled;
+                    event.emit();
+                    EXPECT_EQ(manager.getSettings().raster_backend, backend);
+                    EXPECT_EQ(manager.getSettings().gut, lfs::rendering::isGutBackend(backend));
+                    auto effective = manager.getSettings();
+                    enforceProjectionBackend(effective);
+                    EXPECT_EQ(effective.raster_backend, enabled ? Backend::ThreeDgut : backend);
+                }
+            }
+        }
     }
 
     TEST_F(RenderingManagerEventsTest,
@@ -4625,7 +6231,6 @@ namespace lfs::vis {
     protected:
         void SetUp() override {
             lfs::event::EventBridge::instance().clear_all();
-            lfs::core::event::bus().clear_all();
             lfs::vis::services().clear();
             lfs::vis::op::undoHistory().clear();
 
@@ -4675,7 +6280,6 @@ namespace lfs::vis {
         void TearDown() override {
             lfs::vis::op::operators().cancelModalOperator();
             lfs::event::EventBridge::instance().clear_all();
-            lfs::core::event::bus().clear_all();
             lfs::vis::services().clear();
             viewer_.reset();
             lfs::vis::op::undoHistory().clear();
@@ -4725,6 +6329,43 @@ namespace lfs::vis {
         EXPECT_EQ(lfs::vis::op::depthWindowOverlayState().hovered_handle, lfs::vis::op::DepthWindowHandle::None);
     }
 
+    // Catches the scene-change handler counting splat models only: a splat and a mesh
+    // are a valid split pair, so an unrelated visibility change must keep the drag.
+    TEST_F(DepthWindowGtHookTest, VisibilityChangeKeepsDragWhileSplitPairsSplatWithMesh) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        auto mesh = std::make_shared<lfs::core::MeshData>();
+        mesh->vertices = lfs::core::Tensor::from_vector(
+            std::vector<float>{0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f}, {3, 3}, lfs::core::Device::CPU);
+        mesh->indices = lfs::core::Tensor::from_vector(
+            std::vector<int32_t>{0, 1, 2}, {1, 3}, lfs::core::Device::CPU);
+        scene.addMesh("split_mesh", mesh);
+        const auto spare = scene.addMesh("spare_mesh", mesh);
+        scene.setNodeVisibility(spare, false);
+        ASSERT_EQ(plyComparisonNodes(scene).size(), 2u);
+
+        auto settings = rendering_manager_->getSettings();
+        settings.split_view_mode = SplitViewMode::PLYComparison;
+        rendering_manager_->updateSettings(settings);
+        ASSERT_TRUE(startDepthDrag());
+        const op::ModalEvent move{
+            .type = op::ModalEvent::Type::MOUSE_MOVE,
+            .data = MouseMoveEvent{
+                .position = {60.0, 60.0},
+                .delta = {50.0, 50.0},
+            },
+        };
+        ASSERT_EQ(op::operators().dispatchModalEvent(move), op::OperatorResult::RUNNING_MODAL);
+        ASSERT_TRUE(rendering_manager_->depthWindowDragPreview());
+
+        scene.setNodeVisibility(spare, true);
+        scene.setNodeVisibility(spare, false);
+
+        EXPECT_TRUE(rendering_manager_->depthWindowDragPreview());
+        EXPECT_TRUE(op::operators().hasModalOperator());
+        EXPECT_EQ(rendering_manager_->getSettings().split_view_mode, SplitViewMode::PLYComparison);
+        op::operators().cancelModalOperator();
+    }
+
     TEST_F(DepthWindowGtHookTest, GtToggleLeavesUnrelatedSelectionStrokeModalActive) {
         lfs::vis::op::OperatorProperties stroke_props;
         stroke_props.set("mode", 0);
@@ -4739,6 +6380,33 @@ namespace lfs::vis {
         EXPECT_TRUE(lfs::vis::op::operators().hasModalOperator());
         EXPECT_EQ(lfs::vis::op::operators().activeModalId(), "selection.stroke");
         lfs::vis::op::operators().cancelModalOperator();
+    }
+
+    TEST_F(GTComparisonAsyncTest, EmptyIndependentSplitSkipsMeshPanels) {
+        // A second 3D view is its own viewport here. A ground-truth split with no
+        // triangle meshes still publishes the composite and allocates no mesh panels.
+        settings.split_view_mode = SplitViewMode::GTComparison;
+        manager->updateSettings(settings);
+        refreshReference();
+        const auto frame = vulkanViewRenderState(
+                               manager->viewState(manager_views.activeView()))
+                               .mesh_frame;
+
+        ASSERT_TRUE(frame.split_view.enabled);
+        EXPECT_TRUE(frame.items.empty());
+        EXPECT_EQ(frame.panels.capacity(), 0u);
+    }
+
+    TEST(MeshDepthSourceTest, UsesOnlyReadyPaneDepth) {
+        VulkanViewportPassParams params;
+        params.split_view.enabled = true;
+        params.mesh_panels.emplace_back();
+        EXPECT_FALSE(meshUsesLeftDepth(params, false));
+        EXPECT_FALSE(meshUsesLeftDepth(params, true));
+        params.split_view.left.depth_blit.depth = std::make_shared<lfs::core::Tensor>();
+        EXPECT_TRUE(meshUsesLeftDepth(params, true));
+        params.mesh_panels.clear();
+        EXPECT_FALSE(meshUsesLeftDepth(params, true));
     }
 
 } // namespace lfs::vis
@@ -4769,4 +6437,67 @@ namespace lfs::vis::gui {
         EXPECT_TRUE(activeVolumeGuideVisible(true, 8, volumes));
         EXPECT_FALSE(activeVolumeGuideVisible(true, 9, volumes));
     }
+
+    TEST_F(SceneManagerRenderStateTest, RawPointSourceClipboardPreservesHintInNodesAndGroups) {
+        for (const bool grouped : {false, true}) {
+            SceneManager manager;
+            manager.changeContentType(SceneManager::ContentType::SplatFiles);
+            auto& scene = manager.getScene();
+            const auto parent = grouped ? scene.addGroup("Source group") : core::NULL_NODE;
+            const auto id = scene.addSplat("Raw source", makeTwoPointTestSplat(0.f, 1.f), parent);
+            scene.getNodeById(id)->point_cloud_source = true;
+            manager.selectNode(grouped ? parent : id);
+            ASSERT_TRUE(manager.copySelectedNodes());
+            const auto pasted = manager.pasteNodes();
+            ASSERT_EQ(pasted.size(), 1u);
+            const auto* root = scene.getNode(pasted.front());
+            ASSERT_NE(root, nullptr);
+            const auto* cloud = grouped ? scene.getNodeById(root->children.front()) : root;
+            ASSERT_NE(cloud, nullptr);
+            ASSERT_NE(cloud->model, nullptr);
+            EXPECT_TRUE(cloud->point_cloud_source);
+        }
+    }
+
+    TEST_F(SceneManagerRenderStateTest, PointNodePreviewIsSlicedOnlyForEditedNode) {
+        using core::DataType;
+        using core::Device;
+        using core::Tensor;
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto left = scene.addSplat("left", makeTwoPointTestSplat(0.f, 1.f));
+        const auto right = scene.addSplat("right", makeTwoPointTestSplat(2.f, 3.f));
+        manager.selectNode(right);
+        scene.setSelection({3});
+        Viewport viewport(640, 480);
+        Tensor preview = Tensor::from_vector(std::vector<int>{0, 0, 1, 0}, {size_t{4}}, Device::CPU).to(DataType::UInt8);
+        const FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .model = manager.getModelForRendering(),
+            .scene_state = manager.buildRenderState(),
+            .settings = RenderSettings{},
+            .render_size = {640, 480},
+            .gaussian_selection_visible = true,
+            .cursor_preview = {.active = true, .add_mode = false, .preview_selection = &preview},
+        };
+        const std::vector<glm::mat4> transforms{glm::mat4(1.f)};
+        auto a = buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(left), {320, 480}, transforms);
+        auto b = buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(right), {320, 480}, transforms);
+        for (const auto* request : {&a, &b}) {
+            ASSERT_NE(request->overlay.selection_mask, nullptr);
+            EXPECT_EQ(request->overlay.selection_mask->numel(), 2u);
+        }
+        const auto left_mask = a.overlay.selection_mask->cpu();
+        const auto right_mask = b.overlay.selection_mask->cpu();
+        EXPECT_EQ(left_mask.ptr<std::uint8_t>()[1], 0);
+        EXPECT_NE(right_mask.ptr<std::uint8_t>()[1], 0);
+        EXPECT_EQ(a.overlay.transient_mask.mask, nullptr);
+        ASSERT_NE(b.overlay.transient_mask.mask, nullptr);
+        EXPECT_EQ(b.overlay.transient_mask.mask->numel(), 2u);
+        EXPECT_EQ(b.overlay.transient_mask.mask->ptr<std::uint8_t>()[0], 1);
+        EXPECT_EQ(b.overlay.transient_mask.mask->ptr<std::uint8_t>()[1], 0);
+        EXPECT_FALSE(b.overlay.transient_mask.additive);
+    }
+
 } // namespace lfs::vis::gui

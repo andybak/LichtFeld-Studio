@@ -2,19 +2,30 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "preferences.hpp"
+#include "core/native_fs.hpp"
+#include "gpu_preferences_state.hpp"
+#include "input/gamepad_navigation.hpp"
+#include "input/gamepad_profiles.hpp"
+#include "rendering/rendering_types.hpp"
+#include "visualizer/navigation_up_axis.hpp"
 
 #include "core/environment.hpp"
 #include "core/error.hpp"
+#include "core/gpu_device_info.hpp"
+#include "core/gpu_device_selection.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
+#include "core/persisted_settings.hpp"
 #include "core/user_paths.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <initializer_list>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -22,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 #ifdef _WIN32
 #include <process.h>
@@ -32,6 +44,10 @@
 namespace lfs::vis {
     namespace {
         using json = nlohmann::json;
+        std::mutex gpu_runtime_mutex;
+        std::optional<TensorPreferenceState> startup_gpu_preferences;
+        std::string rendering_gpu_identity, rendering_gpu_name;
+        bool rendering_tensor_adoption_available = false;
 
         [[nodiscard]] bool disabled() {
             return lfs::core::environment::flag("LFS_SAFE_MODE", false);
@@ -42,7 +58,7 @@ namespace lfs::vis {
         }
 
         [[nodiscard]] bool knownProgressBarStyle(std::string_view style) {
-            return style == "classic" || style == "miner";
+            return style == "classic" || style == "miner" || style == "tessle";
         }
 
         [[nodiscard]] bool knownViewportChromeStyle(std::string_view style) {
@@ -55,6 +71,32 @@ namespace lfs::vis {
 
         [[nodiscard]] bool knownProjectManagerView(std::string_view view) {
             return view == "remember" || view == "gallery" || view == "list";
+        }
+
+        void eraseKnownProjectManagerFields(json& project_manager) {
+            for (const char* key : {"default_view", "open_at_startup", "remember_state"})
+                project_manager.erase(key);
+            auto state = project_manager.find("state");
+            if (state == project_manager.end() || !state->is_object())
+                return;
+            for (const char* key : {"view_mode", "bottom_panel_height", "inspector_width",
+                                    "inspector_height", "inspector_height_version", "thumbnail_size",
+                                    "operations_expanded", "sort_mode", "sort_descending",
+                                    "selected_folder_id", "active_filter", "panel_width",
+                                    "panel_open", "navigator_width", "thumbnail_sizes"})
+                state->erase(key);
+            for (const char* nested : {"list_column_overrides", "inspector_sections"}) {
+                auto children = state->find(nested);
+                if (children == state->end() || !children->is_object())
+                    continue;
+                for (const char* key : {"name", "gallery", "size", "modified", "folder",
+                                        "project", "file"})
+                    children->erase(key);
+                if (children->empty())
+                    state->erase(nested);
+            }
+            if (state->empty())
+                project_manager.erase("state");
         }
 
         constexpr float kDefaultZoomSpeed = 11.0f;
@@ -146,7 +188,7 @@ namespace lfs::vis {
                     expanded);
             }
             absolute = absolute.lexically_normal();
-            std::filesystem::create_directories(absolute, error);
+            lfs::core::native_fs::create_directories(absolute, error);
             if (error) {
                 return preferencePathError(
                     lfs::ErrorCode::PermissionDenied,
@@ -154,7 +196,7 @@ namespace lfs::vis {
                     error.message(),
                     absolute);
             }
-            if (!std::filesystem::is_directory(absolute, error) || error) {
+            if (!lfs::core::native_fs::is_directory(absolute, error) || error) {
                 return preferencePathError(
                     lfs::ErrorCode::InvalidArgument,
                     display_name + " path is not a directory.",
@@ -172,7 +214,7 @@ namespace lfs::vis {
                  std::to_string(
                      std::chrono::steady_clock::now().time_since_epoch().count()));
             {
-                std::ofstream output(probe, std::ios::binary | std::ios::trunc);
+                std::ofstream output(lfs::core::native_fs::native_path(probe), std::ios::binary | std::ios::trunc);
                 if (!output) {
                     return preferencePathError(
                         lfs::ErrorCode::PermissionDenied,
@@ -184,7 +226,7 @@ namespace lfs::vis {
                 output.flush();
                 if (!output) {
                     std::error_code ignored;
-                    std::filesystem::remove(probe, ignored);
+                    lfs::core::native_fs::remove(probe, ignored);
                     return preferencePathError(
                         lfs::ErrorCode::PermissionDenied,
                         display_name + " is not writable.",
@@ -192,7 +234,7 @@ namespace lfs::vis {
                         absolute);
                 }
             }
-            std::filesystem::remove(probe, error);
+            lfs::core::native_fs::remove(probe, error);
             if (error) {
                 return preferencePathError(
                     lfs::ErrorCode::PermissionDenied,
@@ -212,14 +254,13 @@ namespace lfs::vis {
 
         [[nodiscard]] bool containsLichtProject(const std::filesystem::path& directory) {
             std::error_code error;
-            if (!std::filesystem::is_directory(directory, error) || error)
+            if (!lfs::core::native_fs::is_directory(directory, error) || error)
                 return false;
 
             constexpr int max_depth = 4;
-            std::filesystem::recursive_directory_iterator iterator(
-                directory,
-                std::filesystem::directory_options::skip_permission_denied,
-                error);
+            std::filesystem::recursive_directory_iterator iterator(lfs::core::native_fs::traversal_path(directory),
+                                                                   std::filesystem::directory_options::skip_permission_denied,
+                                                                   error);
             const std::filesystem::recursive_directory_iterator end;
             while (iterator != end) {
                 if (error) {
@@ -245,24 +286,112 @@ namespace lfs::vis {
     struct UserPreferences::Impl {
         std::mutex mutex;
         json values = json::object();
+        json persisted_values = json::object();
         std::optional<lfs::core::UserPaths> paths;
         std::filesystem::path loaded_path;
         bool loaded = false;
         bool writable = true;
         bool warned = false;
+        bool reset_project_manager_on_save = false;
 
         void saveValuesLocked() {
             if (!paths || !writable)
                 return;
-            values["schema_version"] = 2;
-            if (const auto result = paths->writePreferencesAtomically(values.dump(2) + '\n'); !result)
-                LOG_WARN("Unable to save user preferences: {}",
-                         lfs::format_for_developer(result.error()));
+            try {
+                if (lfs::core::persisted_settings::field<std::uint64_t>(values, "schema_version", 2) <= 2)
+                    values["schema_version"] = 2;
+                auto merged = lfs::core::persisted_settings::mergeForWrite(
+                    paths->preferencesFile(), values, "schema_version", 2,
+                    nullptr, {}, paths->backupDir());
+                // This map is authoritative: removed panel positions must stay removed.
+                if (values.contains("floating_window_geometry"))
+                    merged["floating_window_geometry"] = values["floating_window_geometry"];
+                if (reset_project_manager_on_save) {
+                    auto saved_pm = merged.find("project_manager");
+                    if (saved_pm != merged.end() && saved_pm->is_object()) {
+                        eraseKnownProjectManagerFields(*saved_pm);
+                        if (saved_pm->empty())
+                            merged.erase("project_manager");
+                    }
+                }
+                for (auto previous = persisted_values.begin(); previous != persisted_values.end(); ++previous) {
+                    if (!values.contains(previous.key()))
+                        merged.erase(previous.key());
+                }
+                if (lfs::core::persisted_settings::field<std::uint64_t>(merged, "schema_version", 2) <= 1) {
+                    for (const char* legacy : {"working_directory", "asset_manager_directory"})
+                        if (!values.contains(legacy))
+                            merged.erase(legacy);
+                }
+                if (const auto result = paths->writePreferencesAtomically(merged.dump(2) + '\n'); !result)
+                    LOG_WARN("Unable to save user preferences: {}",
+                             lfs::format_for_developer(result.error()));
+                else {
+                    values = std::move(merged);
+                    persisted_values = values;
+                    reset_project_manager_on_save = false;
+                }
+            } catch (const std::exception& error) {
+                LOG_WARN("Unable to save user preferences: {}", error.what());
+            }
+        }
+
+        void logInvalidFieldsLocked() const {
+            using lfs::core::persisted_settings::field;
+            for (const char* key : {"theme", "language", "project_location",
+                                    "working_directory", "asset_manager_directory",
+                                    "legacy_working_directory", "new_project_navigation_up_axis",
+                                    "camera_navigation_mode", "status_bar_progress_style",
+                                    "viewport_chrome_style", "viewport_toolbar_position",
+                                    "scene_upscaler", "marketplace_view"})
+                (void)field<std::string>(values, key, {});
+            for (const char* key : {"remember_camera_navigation", "remember_camera_view_snap",
+                                    "camera_view_snap", "new_project_align_grid", "camera_browse_repeat",
+                                    "scene_graph_selection_markers", "marketplace_git_checkout"})
+                (void)field<bool>(values, key, false);
+            for (const char* key : {"zoom_speed", "navigation_speed", "camera_browse_repeat_rate", "viewport_toolbar_free_y"})
+                (void)field<float>(values, key, 0.0f);
+            const auto scale = values.find("ui_scale");
+            if (scale != values.end() && !scale->is_number() &&
+                !(scale->is_string() && scale->get<std::string>() == "auto"))
+                LOG_WARN("Invalid type for preference 'ui_scale'; using its default");
+            for (const char* key : {"project_manager", "mcp", "scene_upscaler_presets"}) {
+                const auto item = values.find(key);
+                if (item != values.end() && !item->is_null() && !item->is_object())
+                    LOG_WARN("Invalid type for preference '{}'; using its default", key);
+            }
+            const auto project_manager = values.find("project_manager");
+            if (project_manager != values.end() && project_manager->is_object()) {
+                (void)field<std::string>(*project_manager, "default_view", {});
+                (void)field<bool>(*project_manager, "open_at_startup", true);
+                (void)field<bool>(*project_manager, "remember_state", true);
+                const auto state = project_manager->find("state");
+                if (state != project_manager->end() && !state->is_null() && !state->is_object())
+                    LOG_WARN("Invalid type for preference 'project_manager.state'; using its default");
+            }
+            const auto mcp = values.find("mcp");
+            if (mcp != values.end() && mcp->is_object()) {
+                (void)field<bool>(*mcp, "enabled", false);
+                (void)field<bool>(*mcp, "expose_network", false);
+                (void)field<int>(*mcp, "port", 0);
+                (void)field<bool>(*mcp, "request_logging", false);
+            }
+        }
+
+        // Camera browsing preferences were first saved under GT comparison names.
+        void migrateRenamedKeysLocked() {
+            for (const auto& [from, to] : {std::pair{"gt_comparison_key_repeat", "camera_browse_repeat"},
+                                           std::pair{"gt_comparison_repeat_rate", "camera_browse_repeat_rate"}}) {
+                if (values.contains(from) && !values.contains(to))
+                    values[to] = values[from];
+                values.erase(from);
+            }
         }
 
         void migrateProjectLocationLocked() {
             if (!paths || !writable)
                 return;
+            const bool future = lfs::core::persisted_settings::field<std::uint64_t>(values, "schema_version", 1) > 1;
 
             const auto working = values.find("working_directory");
             if (working != values.end() && working->is_string() &&
@@ -273,8 +402,10 @@ namespace lfs::vis {
             const auto project = values.find("project_location");
             bool changed = false;
             if (project != values.end() && project->is_string()) {
-                changed = values.erase("working_directory") > 0;
-                changed = values.erase("asset_manager_directory") > 0 || changed;
+                if (!future) {
+                    changed = values.erase("working_directory") > 0;
+                    changed = values.erase("asset_manager_directory") > 0 || changed;
+                }
             } else {
                 std::string selected;
                 const auto asset = values.find("asset_manager_directory");
@@ -292,10 +423,12 @@ namespace lfs::vis {
                 }
                 values["project_location"] = selected;
                 changed = true;
-                changed = values.erase("working_directory") > 0 || changed;
-                changed = values.erase("asset_manager_directory") > 0 || changed;
+                if (!future) {
+                    changed = values.erase("working_directory") > 0 || changed;
+                    changed = values.erase("asset_manager_directory") > 0 || changed;
+                }
             }
-            if (changed)
+            if (changed && lfs::core::persisted_settings::field<std::uint64_t>(values, "schema_version", 1) <= 1)
                 saveValuesLocked();
         }
 
@@ -349,8 +482,10 @@ namespace lfs::vis {
             writable = true;
             warned = false;
             values = json::object();
+            persisted_values = json::object();
+            reset_project_manager_on_save = false;
 
-            std::ifstream input(path);
+            std::ifstream input(lfs::core::native_fs::native_path(path));
             if (!input)
                 return;
 
@@ -359,11 +494,26 @@ namespace lfs::vis {
                 if (!parsed.is_object())
                     throw std::runtime_error("root value is not an object");
                 values = std::move(parsed);
+                persisted_values = values;
                 input.close();
-                // Migrations save the current schema, so read the loaded one first.
+                migrateRenamedKeysLocked();
+                logInvalidFieldsLocked();
                 const auto schema = values.find("schema_version");
-                const bool before_schema_2 = schema == values.end() || !schema->is_number_integer() ||
-                                             schema->get<int>() < 2;
+                const bool before_schema_2 =
+                    schema == values.end() || !schema->is_number_integer() ||
+                    lfs::core::persisted_settings::field<std::uint64_t>(values, "schema_version", 1) < 2;
+                if (schema != values.end() &&
+                    (!schema->is_number_integer() ||
+                     (!schema->is_number_unsigned() && schema->get<std::int64_t>() < 0))) {
+                    const auto backup = paths->backupCorruptPreferences();
+                    if (!backup) {
+                        writable = false;
+                        LOG_WARN("Invalid preference version could not be backed up: {}",
+                                 lfs::format_for_developer(backup.error()));
+                    } else {
+                        LOG_WARN("Invalid preference version was backed up before migration");
+                    }
+                }
                 migrateProjectLocationLocked();
                 if (before_schema_2)
                     migrateTensorBackendLocked();
@@ -401,6 +551,432 @@ namespace lfs::vis {
     UserPreferences::UserPreferences() : impl_(std::make_unique<Impl>()) {}
     UserPreferences::~UserPreferences() = default;
 
+    namespace {
+        lfs::Status invalidRenderingPreference(const std::string_view message, const std::string_view field = {}) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::App,
+                .user_message = std::string(message),
+                .detail = std::string(field),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+    } // namespace
+
+    std::string renderingDefaultsFromSettings(const RenderSettings& settings) {
+        json values = json::object();
+        values["show_coord_axes"] = settings.show_coord_axes;
+        values["show_pivot"] = settings.show_pivot;
+        values["show_grid"] = settings.show_grid;
+        values["show_camera_frustums"] = settings.show_camera_frustums;
+        values["hide_disabled_camera_frustums"] = settings.hide_disabled_camera_frustums;
+        values["desaturate_unselected"] = settings.desaturate_unselected;
+        values["selection_outline"] = settings.selection_outline;
+        values["selection_outline_opacity"] = settings.selection_outline_opacity;
+        values["selection_outline_width"] = settings.selection_outline_width;
+        values["selection_outline_threshold"] = settings.selection_outline_threshold;
+        values["selection_outline_holes"] = settings.selection_outline_holes;
+        values["selection_outline_color"] = {settings.selection_outline_color.r, settings.selection_outline_color.g, settings.selection_outline_color.b};
+        values["desaturate_cropping"] = settings.desaturate_cropping;
+        values["hide_outside_depth_box"] = settings.depth_filter_viz_mode == 2;
+        values["axes_size"] = settings.axes_size;
+        values["grid_opacity"] = settings.grid_opacity;
+        values["camera_frustum_scale"] = settings.camera_frustum_scale;
+        values["lod_pool_vram_fraction"] = settings.lod_pool_vram_fraction;
+        values["lod_page_pool_splats"] = settings.lod_page_pool_splats;
+        values["selection_color_preview"] = {settings.selection_color_preview.r, settings.selection_color_preview.g, settings.selection_color_preview.b};
+        values["selection_color_center_marker"] = {settings.selection_color_center_marker.r, settings.selection_color_center_marker.g, settings.selection_color_center_marker.b};
+        return values.dump();
+    }
+
+    lfs::Status applyRenderingDefaults(RenderSettings& settings, const std::string_view serialized) {
+        const auto values = json::parse(serialized, nullptr, false);
+        if (!values.is_object())
+            return invalidRenderingPreference("Rendering defaults must be an object.");
+        auto candidate = settings;
+        const auto invalid = [](const char* field) {
+            return invalidRenderingPreference("Invalid rendering default.", field);
+        };
+        if (const auto it = values.find("show_coord_axes"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("show_coord_axes");
+            candidate.show_coord_axes = it->get<bool>();
+        }
+        if (const auto it = values.find("show_pivot"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("show_pivot");
+            candidate.show_pivot = it->get<bool>();
+        }
+        if (const auto it = values.find("show_grid"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("show_grid");
+            candidate.show_grid = it->get<bool>();
+        }
+        if (const auto it = values.find("show_camera_frustums"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("show_camera_frustums");
+            candidate.show_camera_frustums = it->get<bool>();
+        }
+        if (const auto it = values.find("hide_disabled_camera_frustums"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("hide_disabled_camera_frustums");
+            candidate.hide_disabled_camera_frustums = it->get<bool>();
+        }
+        if (const auto it = values.find("selection_outline"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("selection_outline");
+            candidate.selection_outline = it->get<bool>();
+        }
+        if (const auto it = values.find("desaturate_unselected"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("desaturate_unselected");
+            candidate.desaturate_unselected = it->get<bool>();
+        }
+        if (const auto it = values.find("desaturate_cropping"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("desaturate_cropping");
+            candidate.desaturate_cropping = it->get<bool>();
+        }
+        if (const auto it = values.find("hide_outside_depth_box"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("hide_outside_depth_box");
+            candidate.depth_filter_viz_mode = it->get<bool>() ? 2 : 0;
+        }
+        if (const auto it = values.find("axes_size"); it != values.end()) {
+            if (!it->is_number())
+                return invalid("axes_size");
+            const double value = it->get<double>();
+            if (!std::isfinite(value) || value < 0.5 || value > 10)
+                return invalid("axes_size");
+            candidate.axes_size = static_cast<float>(value);
+        }
+        if (const auto it = values.find("grid_opacity"); it != values.end()) {
+            if (!it->is_number())
+                return invalid("grid_opacity");
+            const double value = it->get<double>();
+            if (!std::isfinite(value) || value < 0 || value > 1)
+                return invalid("grid_opacity");
+            candidate.grid_opacity = static_cast<float>(value);
+        }
+        if (const auto it = values.find("camera_frustum_scale"); it != values.end()) {
+            if (!it->is_number())
+                return invalid("camera_frustum_scale");
+            const double value = it->get<double>();
+            if (!std::isfinite(value) || value < 0.01 || value > 10)
+                return invalid("camera_frustum_scale");
+            candidate.camera_frustum_scale = static_cast<float>(value);
+        }
+        if (const auto it = values.find("lod_pool_vram_fraction"); it != values.end()) {
+            if (!it->is_number())
+                return invalid("lod_pool_vram_fraction");
+            const double value = it->get<double>();
+            if (!std::isfinite(value) || value < 0.05 || value > 0.9)
+                return invalid("lod_pool_vram_fraction");
+            candidate.lod_pool_vram_fraction = static_cast<float>(value);
+        }
+        if (const auto it = values.find("lod_page_pool_splats"); it != values.end()) {
+            if (!it->is_number())
+                return invalid("lod_page_pool_splats");
+            const double value = it->get<double>();
+            if (!std::isfinite(value) || value < 0 || value > 100'000'000 || std::floor(value) != value)
+                return invalid("lod_page_pool_splats");
+            candidate.lod_page_pool_splats = static_cast<size_t>(value);
+        }
+        if (const auto it = values.find("selection_color_preview"); it != values.end()) {
+            if (!it->is_array() || it->size() != 3)
+                return invalid("selection_color_preview");
+            for (size_t i = 0; i < 3; ++i) {
+                if (!(*it)[i].is_number())
+                    return invalid("selection_color_preview");
+                const double value = (*it)[i].get<double>();
+                if (!std::isfinite(value) || value < 0 || value > 1)
+                    return invalid("selection_color_preview");
+                candidate.selection_color_preview[static_cast<int>(i)] = static_cast<float>(value);
+            }
+        }
+        if (const auto it = values.find("selection_color_center_marker"); it != values.end()) {
+            if (!it->is_array() || it->size() != 3)
+                return invalid("selection_color_center_marker");
+            for (size_t i = 0; i < 3; ++i) {
+                if (!(*it)[i].is_number())
+                    return invalid("selection_color_center_marker");
+                const double value = (*it)[i].get<double>();
+                if (!std::isfinite(value) || value < 0 || value > 1)
+                    return invalid("selection_color_center_marker");
+                candidate.selection_color_center_marker[static_cast<int>(i)] = static_cast<float>(value);
+            }
+        }
+        if (const auto it = values.find("selection_outline_color"); it != values.end()) {
+            if (!it->is_array() || it->size() != 3)
+                return invalid("selection_outline_color");
+            for (size_t i = 0; i < 3; ++i) {
+                if (!(*it)[i].is_number())
+                    return invalid("selection_outline_color");
+                const double value = (*it)[i].get<double>();
+                if (!std::isfinite(value) || value < 0 || value > 1)
+                    return invalid("selection_outline_color");
+                candidate.selection_outline_color[static_cast<int>(i)] = static_cast<float>(value);
+            }
+        }
+        if (const auto it = values.find("selection_outline_opacity"); it != values.end()) {
+            if (!it->is_number())
+                return invalid("selection_outline_opacity");
+            const double value = it->get<double>();
+            if (!std::isfinite(value) || value < 0 || value > 1)
+                return invalid("selection_outline_opacity");
+            candidate.selection_outline_opacity = static_cast<float>(value);
+        }
+
+        if (const auto it = values.find("selection_outline_width"); it != values.end()) {
+            if (!it->is_number())
+                return invalid("selection_outline_width");
+            const double value = it->get<double>();
+            if (!std::isfinite(value) || value < 1 || value > 12)
+                return invalid("selection_outline_width");
+            candidate.selection_outline_width = static_cast<float>(value);
+        }
+
+        if (const auto it = values.find("selection_outline_threshold"); it != values.end()) {
+            if (!it->is_number())
+                return invalid("selection_outline_threshold");
+            const double value = it->get<double>();
+            if (!std::isfinite(value) || value < 0.05 || value > 0.95)
+                return invalid("selection_outline_threshold");
+            candidate.selection_outline_threshold = static_cast<float>(value);
+        }
+
+        if (const auto it = values.find("selection_outline_holes"); it != values.end()) {
+            if (!it->is_boolean())
+                return invalid("selection_outline_holes");
+            candidate.selection_outline_holes = it->get<bool>();
+        }
+
+        settings = std::move(candidate);
+        return {};
+    }
+
+    namespace {
+        input::GamepadProfiles gamepadProfilesFromValues(const json& values) {
+            if (const auto legacy = values.find("gamepad_navigation"); legacy != values.end())
+                (void)input::GamepadNavigationSettings::fromJson(*legacy);
+            if (const auto profiles = values.find("gamepad_profiles"); profiles != values.end())
+                return input::GamepadProfiles::fromJson(*profiles);
+            return input::GamepadProfiles::migrate(input::GamepadNavigationSettings::fromJson(
+                values.value("gamepad_navigation", json::object())));
+        }
+    } // namespace
+
+    std::string UserPreferences::gamepadNavigation() {
+        std::lock_guard lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto found = impl_->values.find("gamepad_navigation");
+        if (!impl_->values.contains("gamepad_profiles"))
+            return found == impl_->values.end() ? "{}" : found->dump();
+        const bool enabled = found != impl_->values.end() ? found->value("enabled", false) : false;
+        return gamepadProfilesFromValues(impl_->values).activeSettings(enabled).json().dump();
+    }
+
+    std::string UserPreferences::gamepadProfiles() {
+        std::lock_guard lock(impl_->mutex);
+        impl_->loadLocked();
+        return gamepadProfilesFromValues(impl_->values).value.dump();
+    }
+
+    lfs::Status UserPreferences::setGamepadProfiles(const std::string_view serialized, bool enabled, const std::string_view expected) {
+        try {
+            auto profiles = input::GamepadProfiles::fromJson(json::parse(serialized));
+            std::lock_guard lock(impl_->mutex);
+            impl_->loadLocked();
+            if (!impl_->paths || !impl_->writable)
+                return invalidRenderingPreference("Gamepad preferences are not writable");
+            // Never replace unreadable/newer data, including via reset.
+            const auto previous = gamepadProfilesFromValues(impl_->values);
+            if (!expected.empty() && previous.value.dump() != expected)
+                return invalidRenderingPreference("Gamepad profiles changed while editing");
+            auto candidate = impl_->values;
+            if (core::persisted_settings::field<std::uint64_t>(candidate, "schema_version", 2) <= 2)
+                candidate["schema_version"] = 2;
+            candidate["gamepad_profiles"] = profiles.value;
+            candidate["gamepad_navigation"] = profiles.activeSettings(enabled).json();
+            auto merged = core::persisted_settings::mergeForWrite(impl_->paths->preferencesFile(), candidate,
+                                                                  "schema_version", 2, nullptr, {}, impl_->paths->backupDir());
+            merged["gamepad_profiles"] = candidate["gamepad_profiles"];
+            merged["gamepad_navigation"] = candidate["gamepad_navigation"];
+            if (auto result = impl_->paths->writePreferencesAtomically(merged.dump(2) + '\n'); !result)
+                return result;
+            impl_->values = merged;
+            impl_->persisted_values = std::move(merged);
+            return {};
+        } catch (const std::exception& error) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::App,
+                .user_message = error.what(),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+    }
+
+    lfs::Status UserPreferences::setGamepadNavigation(const std::string_view serialized) {
+        try {
+            const auto settings = input::GamepadNavigationSettings::fromJson(json::parse(serialized));
+            // Read/modify/write under the same mutex: slider/binding edits update
+            // only the active profile and cannot resurrect deleted profiles/overrides.
+            std::lock_guard lock(impl_->mutex);
+            impl_->loadLocked();
+            if (!impl_->paths || !impl_->writable)
+                return invalidRenderingPreference("Gamepad preferences are not writable");
+            auto profiles = gamepadProfilesFromValues(impl_->values);
+            profiles.updateActive(settings);
+            auto candidate = impl_->values;
+            if (core::persisted_settings::field<std::uint64_t>(candidate, "schema_version", 2) <= 2)
+                candidate["schema_version"] = 2;
+            candidate["gamepad_navigation"] = settings.json();
+            candidate["gamepad_profiles"] = profiles.value;
+            auto merged = core::persisted_settings::mergeForWrite(impl_->paths->preferencesFile(), candidate,
+                                                                  "schema_version", 2, nullptr, {}, impl_->paths->backupDir());
+            merged["gamepad_navigation"] = candidate["gamepad_navigation"];
+            merged["gamepad_profiles"] = candidate["gamepad_profiles"];
+            if (auto result = impl_->paths->writePreferencesAtomically(merged.dump(2) + '\n'); !result)
+                return result;
+            impl_->values = merged;
+            impl_->persisted_values = std::move(merged);
+            return {};
+        } catch (const std::exception& error) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::App,
+                .user_message = error.what(),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+    }
+
+    lfs::Status UserPreferences::setRenderingDefaults(const std::string_view serialized) {
+        RenderSettings validated;
+        if (auto result = applyRenderingDefaults(validated, serialized); !result)
+            return result;
+        const auto update = json::parse(serialized);
+        const auto known = json::parse(renderingDefaultsFromSettings(validated));
+        std::lock_guard lock(impl_->mutex);
+        impl_->loadLocked();
+        auto& saved = impl_->values["rendering_defaults"];
+        if (!saved.is_object())
+            saved = json::object();
+        for (auto it = update.begin(); it != update.end(); ++it)
+            if (known.contains(it.key()))
+                saved[it.key()] = known[it.key()];
+        impl_->saveValuesLocked();
+        return {};
+    }
+
+    std::string UserPreferences::renderingDefaults() {
+        std::lock_guard lock(impl_->mutex);
+        impl_->loadLocked();
+        RenderSettings defaults;
+        const auto stored = impl_->values.find("rendering_defaults");
+        if (stored != impl_->values.end() && stored->is_object()) {
+            for (auto it = stored->begin(); it != stored->end(); ++it) {
+                // Validate independently so one damaged value does not erase valid defaults.
+                (void)applyRenderingDefaults(defaults, json{{it.key(), it.value()}}.dump());
+            }
+        }
+        return renderingDefaultsFromSettings(defaults);
+    }
+
+    lfs::Status UserPreferences::setViewportVignette(const std::string_view serialized) {
+        const auto values = json::parse(serialized, nullptr, false);
+        if (!values.is_object())
+            return invalidRenderingPreference("Vignette preferences must be an object.");
+        if (values.contains("enabled") && !values["enabled"].is_boolean())
+            return invalidRenderingPreference("Invalid vignette enabled flag.");
+        for (const char* key : {"intensity", "radius", "softness"}) {
+            if (!values.contains(key))
+                continue;
+            if (!values[key].is_number())
+                return invalidRenderingPreference("Invalid vignette preference.", key);
+            const auto value = values[key].get<double>();
+            if (!std::isfinite(value) || value < 0 || value > 1)
+                return invalidRenderingPreference("Invalid vignette preference.", key);
+        }
+        std::lock_guard lock(impl_->mutex);
+        impl_->loadLocked();
+        auto& saved = impl_->values["viewport_vignette"];
+        if (!saved.is_object())
+            saved = json::object();
+        saved.update(values);
+        impl_->saveValuesLocked();
+        return {};
+    }
+
+    std::string UserPreferences::viewportVignette() {
+        std::lock_guard lock(impl_->mutex);
+        impl_->loadLocked();
+        json result = json::object();
+        const auto stored = impl_->values.find("viewport_vignette");
+        if (stored != impl_->values.end() && stored->is_object()) {
+            if (stored->contains("enabled") && (*stored)["enabled"].is_boolean())
+                result["enabled"] = (*stored)["enabled"];
+            for (const char* key : {"intensity", "radius", "softness"}) {
+                const auto field = stored->find(key);
+                if (field != stored->end() && field->is_number()) {
+                    const auto value = field->get<double>();
+                    if (std::isfinite(value) && value >= 0 && value <= 1)
+                        result[key] = value;
+                }
+            }
+        }
+        return result.dump();
+    }
+
+    void UserPreferences::setSidebarDefaults(const float width, const float scene_ratio,
+                                             const std::string& active_tab) {
+        if (!std::isfinite(width) || width <= 0 || !std::isfinite(scene_ratio))
+            return;
+        std::lock_guard lock(impl_->mutex);
+        impl_->loadLocked();
+        auto& saved = impl_->values["sidebar_defaults"];
+        if (!saved.is_object())
+            saved = json::object();
+        saved["right_panel_width"] = width;
+        saved["scene_panel_ratio"] = std::clamp(scene_ratio, 0.01f, 0.99f);
+        saved["active_tab"] = active_tab;
+        impl_->saveValuesLocked();
+    }
+
+    std::string UserPreferences::sidebarDefaults() {
+        std::lock_guard lock(impl_->mutex);
+        impl_->loadLocked();
+        json result = json::object();
+        const auto stored = impl_->values.find("sidebar_defaults");
+        if (stored != impl_->values.end() && stored->is_object()) {
+            for (const char* key : {"right_panel_width", "scene_panel_ratio"}) {
+                const auto field = stored->find(key);
+                if (field != stored->end() && field->is_number()) {
+                    const auto value = field->get<double>();
+                    if (std::isfinite(value) && value > 0 &&
+                        (std::string_view(key) != "scene_panel_ratio" || value < 1))
+                        result[key] = value;
+                }
+            }
+            if (const auto tab = stored->find("active_tab"); tab != stored->end() && tab->is_string())
+                result["active_tab"] = *tab;
+        }
+        return result.dump();
+    }
+
+    void UserPreferences::clearSidebarDefaults() {
+        std::lock_guard lock(impl_->mutex);
+        impl_->loadLocked();
+        auto saved = impl_->values.find("sidebar_defaults");
+        if (saved != impl_->values.end() && saved->is_object())
+            for (const char* key : {"right_panel_width", "scene_panel_ratio", "active_tab"})
+                // Explicit nulls replace these fields during the recursive
+                // settings merge, without deleting future/unknown children.
+                (*saved)[key] = nullptr;
+        impl_->saveValuesLocked();
+    }
+
     void UserPreferences::setThemeName(const std::string& value) {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
@@ -410,7 +986,93 @@ namespace lfs::vis {
     std::string UserPreferences::themeName() {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        return impl_->values.value("theme", std::string{});
+        return lfs::core::persisted_settings::field<std::string>(impl_->values, "theme", {});
+    }
+    void UserPreferences::setNativeFloatingWindows(bool enabled) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["native_floating_windows"] = enabled;
+        impl_->saveLocked();
+    }
+    bool UserPreferences::nativeFloatingWindows() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto it = impl_->values.find("native_floating_windows");
+        return it != impl_->values.end() && it->is_boolean() && it->get<bool>();
+    }
+
+    namespace {
+        [[nodiscard]] VrPreferences clampedVrPreferences(VrPreferences preferences) {
+            constexpr VrPreferences defaults;
+            const auto clamp = [](const float value, const float low, const float high, const float fallback) {
+                return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+            };
+            preferences.resolution_scale = clamp(preferences.resolution_scale, 0.25f, 1.5f, defaults.resolution_scale);
+            preferences.scene_units_per_meter =
+                clamp(preferences.scene_units_per_meter, 0.001f, 1000.0f, defaults.scene_units_per_meter);
+            preferences.move_speed = clamp(preferences.move_speed, 0.1f, 10.0f, defaults.move_speed);
+            return preferences;
+        }
+    } // namespace
+
+    void UserPreferences::setVrPreferences(const VrPreferences& preferences, const bool persist) {
+        const auto clamped = clampedVrPreferences(preferences);
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["vr_enabled"] = clamped.enabled;
+        impl_->values["vr_resolution_scale"] = clamped.resolution_scale;
+        impl_->values["vr_scene_units_per_meter"] = clamped.scene_units_per_meter;
+        impl_->values["vr_move_speed"] = clamped.move_speed;
+        impl_->values["vr_show_hands"] = clamped.show_hands;
+        if (persist)
+            impl_->saveLocked();
+    }
+
+    VrPreferences UserPreferences::vrPreferences() {
+        using lfs::core::persisted_settings::field;
+        constexpr VrPreferences defaults;
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto& values = impl_->values;
+        return clampedVrPreferences({
+            .enabled = field<bool>(values, "vr_enabled", defaults.enabled),
+            .resolution_scale = field<float>(values, "vr_resolution_scale", defaults.resolution_scale),
+            .scene_units_per_meter = field<float>(values, "vr_scene_units_per_meter", defaults.scene_units_per_meter),
+            .move_speed = field<float>(values, "vr_move_speed", defaults.move_speed),
+            .show_hands = field<bool>(values, "vr_show_hands", defaults.show_hands),
+        });
+    }
+
+    void UserPreferences::setVrRuntime(const std::string& manifest) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        if (manifest.empty())
+            impl_->values.erase("vr_runtime");
+        else
+            impl_->values["vr_runtime"] = manifest;
+        impl_->saveLocked();
+    }
+
+    std::string UserPreferences::vrRuntime() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto it = impl_->values.find("vr_runtime");
+        return it != impl_->values.end() && it->is_string() ? it->get<std::string>() : std::string{};
+    }
+    void UserPreferences::setFloatingWindowGeometry(const std::string& value) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto parsed = json::parse(value, nullptr, false);
+        if (!parsed.is_object())
+            return;
+        impl_->values["floating_window_geometry"] = parsed;
+        impl_->saveLocked();
+    }
+    std::string UserPreferences::floatingWindowGeometry() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto it = impl_->values.find("floating_window_geometry");
+        return it != impl_->values.end() && it->is_object() ? it->dump() : "{}";
     }
     void UserPreferences::setUiScale(const float value) {
         std::scoped_lock lock(impl_->mutex);
@@ -433,11 +1095,12 @@ namespace lfs::vis {
         }
         return 0.0f;
     }
-    void UserPreferences::setZoomSpeed(const float value) {
+    void UserPreferences::setZoomSpeed(const float value, const bool persist) {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
         impl_->values["zoom_speed"] = clampNavigationSpeed(value, kDefaultZoomSpeed);
-        impl_->saveLocked();
+        if (persist)
+            impl_->saveLocked();
     }
     float UserPreferences::zoomSpeed() {
         std::scoped_lock lock(impl_->mutex);
@@ -447,11 +1110,12 @@ namespace lfs::vis {
             return clampNavigationSpeed(it->get<float>(), kDefaultZoomSpeed);
         return kDefaultZoomSpeed;
     }
-    void UserPreferences::setNavigationSpeed(const float value) {
+    void UserPreferences::setNavigationSpeed(const float value, const bool persist) {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
         impl_->values["navigation_speed"] = clampNavigationSpeed(value, kDefaultNavigationSpeed);
-        impl_->saveLocked();
+        if (persist)
+            impl_->saveLocked();
     }
     float UserPreferences::navigationSpeed() {
         std::scoped_lock lock(impl_->mutex);
@@ -460,6 +1124,30 @@ namespace lfs::vis {
         if (it != impl_->values.end() && it->is_number())
             return clampNavigationSpeed(it->get<float>(), kDefaultNavigationSpeed);
         return kDefaultNavigationSpeed;
+    }
+    void UserPreferences::setCameraBrowseRepeat(const bool enabled) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["camera_browse_repeat"] = enabled;
+        impl_->saveLocked();
+    }
+    bool UserPreferences::cameraBrowseRepeat() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        return lfs::core::persisted_settings::field<bool>(impl_->values, "camera_browse_repeat", true);
+    }
+    void UserPreferences::setCameraBrowseRepeatRate(const float value, const bool persist) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["camera_browse_repeat_rate"] = std::isfinite(value) ? std::clamp(value, 1.0f, 20.0f) : 5.0f;
+        if (persist)
+            impl_->saveLocked();
+    }
+    float UserPreferences::cameraBrowseRepeatRate() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const float value = lfs::core::persisted_settings::field<float>(impl_->values, "camera_browse_repeat_rate", 5.0f);
+        return std::isfinite(value) ? std::clamp(value, 1.0f, 20.0f) : 5.0f;
     }
     void UserPreferences::setLanguage(const std::string& value) {
         if (value.empty())
@@ -481,10 +1169,35 @@ namespace lfs::vis {
         impl_->values.erase("language");
         impl_->saveLocked();
     }
+    void UserPreferences::setNewProjectNavigation(const std::string_view axis, const bool align_grid) {
+        if (!navigationUpAxisFromName(axis))
+            throw std::invalid_argument("navigation up axis must be legacy_y or data_z");
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["new_project_navigation_up_axis"] = axis;
+        impl_->values["new_project_align_grid"] = align_grid;
+        impl_->saveLocked();
+    }
+    std::string UserPreferences::newProjectNavigationUpAxis() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto it = impl_->values.find("new_project_navigation_up_axis");
+        if (it == impl_->values.end() || !it->is_string())
+            return "legacy_y";
+        const auto axis = it->get<std::string>();
+        return navigationUpAxisFromName(axis) ? axis : "legacy_y";
+    }
+    bool UserPreferences::alignNewProjectGrid() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto it = impl_->values.find("new_project_align_grid");
+        return it != impl_->values.end() && it->is_boolean() ? it->get<bool>() : true;
+    }
+
     void UserPreferences::setCameraNavigation(const std::string& value) {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        if (!impl_->values.value("remember_camera_navigation", false))
+        if (!lfs::core::persisted_settings::field<bool>(impl_->values, "remember_camera_navigation", false))
             return;
         impl_->values["camera_navigation_mode"] = knownCameraMode(value) ? value : "orbit";
         impl_->saveLocked();
@@ -492,9 +1205,9 @@ namespace lfs::vis {
     std::string UserPreferences::cameraNavigation() {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        if (!impl_->values.value("remember_camera_navigation", false))
+        if (!lfs::core::persisted_settings::field<bool>(impl_->values, "remember_camera_navigation", false))
             return "orbit";
-        const std::string mode = impl_->values.value("camera_navigation_mode", "orbit");
+        const std::string mode = lfs::core::persisted_settings::field<std::string>(impl_->values, "camera_navigation_mode", "orbit");
         return knownCameraMode(mode) ? mode : "orbit";
     }
     void UserPreferences::setRememberCameraNavigation(const bool enabled) {
@@ -508,12 +1221,12 @@ namespace lfs::vis {
     bool UserPreferences::rememberCameraNavigation() {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        return impl_->values.value("remember_camera_navigation", false);
+        return lfs::core::persisted_settings::field<bool>(impl_->values, "remember_camera_navigation", false);
     }
     void UserPreferences::setCameraViewSnap(const bool enabled) {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        if (!impl_->values.value("remember_camera_view_snap", false))
+        if (!lfs::core::persisted_settings::field<bool>(impl_->values, "remember_camera_view_snap", false))
             return;
         impl_->values["camera_view_snap"] = enabled;
         impl_->saveLocked();
@@ -521,9 +1234,9 @@ namespace lfs::vis {
     bool UserPreferences::cameraViewSnap() {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        if (!impl_->values.value("remember_camera_view_snap", false))
+        if (!lfs::core::persisted_settings::field<bool>(impl_->values, "remember_camera_view_snap", false))
             return false;
-        return impl_->values.value("camera_view_snap", false);
+        return lfs::core::persisted_settings::field<bool>(impl_->values, "camera_view_snap", false);
     }
     void UserPreferences::setRememberCameraViewSnap(const bool enabled) {
         std::scoped_lock lock(impl_->mutex);
@@ -536,7 +1249,49 @@ namespace lfs::vis {
     bool UserPreferences::rememberCameraViewSnap() {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        return impl_->values.value("remember_camera_view_snap", false);
+        return lfs::core::persisted_settings::field<bool>(impl_->values, "remember_camera_view_snap", false);
+    }
+    void UserPreferences::setZoomTowardCursor(const bool enabled) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["zoom_toward_cursor"] = enabled;
+        impl_->saveLocked();
+    }
+    bool UserPreferences::zoomTowardCursor() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto it = impl_->values.find("zoom_toward_cursor");
+        return it != impl_->values.end() && it->is_boolean() && it->get<bool>();
+    }
+    void UserPreferences::setSplatDrag(const SplatDragPreferenceState& state) {
+        if ((state.format != "ply" && state.format != "spz") || !state.axes.valid())
+            return;
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["splat_drag"] = {{"format", state.format}, {"sh_degree", std::clamp(state.sh_degree, 0, 3)}, {"up_axis", state.axes.up}};
+        impl_->saveLocked();
+    }
+    SplatDragPreferenceState UserPreferences::splatDrag() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        SplatDragPreferenceState state;
+        const auto it = impl_->values.find("splat_drag");
+        if (it == impl_->values.end() || !it->is_object())
+            return state;
+        using lfs::core::persisted_settings::field;
+        state.format = field<std::string>(*it, "format", "ply");
+        if (state.format != "ply" && state.format != "spz")
+            state.format = "ply";
+        state.sh_degree = std::clamp(field<int>(*it, "sh_degree", 3), 0, 3);
+        // Preserve the old checkbox for existing users, while fresh settings
+        // retain source axes unless the native drag recognizes Blender.
+        if (!it->contains("up_axis") && field<bool>(*it, "blender_axes", false))
+            state.axes = SplatDragAxes::blender();
+        else
+            state.axes = {field<int>(*it, "up_axis", -2)};
+        if (!state.axes.valid())
+            state.axes = {};
+        return state;
     }
     void UserPreferences::setSceneGraphSelectionMarkers(const bool enabled) {
         std::scoped_lock lock(impl_->mutex);
@@ -547,9 +1302,9 @@ namespace lfs::vis {
     bool UserPreferences::sceneGraphSelectionMarkers() {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        return impl_->values.value("scene_graph_selection_markers", false);
+        return lfs::core::persisted_settings::field<bool>(impl_->values, "scene_graph_selection_markers", false);
     }
-    void UserPreferences::setTrackpad(const TrackpadPreferenceState& state) {
+    void UserPreferences::setTrackpad(const TrackpadPreferenceState& state, const bool persist) {
         const TrackpadPreferenceState defaults;
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
@@ -559,7 +1314,8 @@ namespace lfs::vis {
             {"swipe_speed", clampNavigationSpeed(state.swipe_speed, defaults.swipe_speed)},
             {"zoom_speed", clampNavigationSpeed(state.zoom_speed, defaults.zoom_speed)},
         };
-        impl_->saveLocked();
+        if (persist)
+            impl_->saveLocked();
     }
     TrackpadPreferenceState UserPreferences::trackpad() {
         std::scoped_lock lock(impl_->mutex);
@@ -658,6 +1414,8 @@ namespace lfs::vis {
         const nlohmann::json values = {
             {"backend", backend},
             {"vulkan_device", state.options.vulkan_device},
+            {"rendering_vulkan_device", state.options.rendering_vulkan_device},
+            {"cuda_device", state.options.cuda_device},
             {"vulkan_validation", std::clamp(state.options.vulkan_validation, 0, 2)},
             {"force_fp32_half", state.options.force_fp32_half},
             {"force_no_atomic_float", state.options.force_no_atomic_float},
@@ -668,15 +1426,165 @@ namespace lfs::vis {
         impl_->saveLocked();
     }
 
+    void recordGpuStartupPreferences(const TensorPreferenceState& requested) {
+        std::lock_guard lock(gpu_runtime_mutex);
+        startup_gpu_preferences = requested;
+    }
+
+    std::optional<core::GpuBackend> gpuStartupBackendRequest() {
+        std::lock_guard lock(gpu_runtime_mutex);
+        return startup_gpu_preferences ? startup_gpu_preferences->backend : std::nullopt;
+    }
+
+    void publishRenderingGpuIdentity(std::string uuid, std::string name, const bool tensor_adoption_available) {
+        std::lock_guard lock(gpu_runtime_mutex);
+        rendering_gpu_identity = std::move(uuid);
+        rendering_gpu_name = std::move(name);
+        rendering_tensor_adoption_available = tensor_adoption_available;
+    }
+
+    GpuPreferenceRuntimeStatus gpuPreferenceRuntimeStatus() {
+        // Discovery is cached separately from tensor contexts: polling UI state
+        // cannot freeze options or create a GPU tensor device.
+        TensorPreferenceState startup;
+        GpuRuntimeSelection running;
+        GpuPreferenceRuntimeStatus result;
+        bool renderer_can_host_tensors = false;
+        {
+            std::lock_guard lock(gpu_runtime_mutex);
+            if (!startup_gpu_preferences)
+                return result;
+            startup = *startup_gpu_preferences;
+            running.rendering_uuid = rendering_gpu_identity;
+            result.rendering_gpu = rendering_gpu_name;
+            renderer_can_host_tensors = rendering_tensor_adoption_available;
+        }
+        static const auto cuda = core::enumerate_cuda_hardware();
+        static const auto vulkan = core::enumerate_vulkan_hardware();
+        running.backend = core::configured_gpu_backend();
+        running.options = core::tensor_backend_options_snapshot();
+        const auto automatic = [](const auto& devices, bool rendering, bool prefer_discrete = true) -> std::string {
+            const auto selected = core::automatic_gpu_device<core::VulkanHardwareDevice>(devices, rendering, prefer_discrete);
+            return selected ? devices[*selected].uuid : "";
+        };
+        running.automatic_cuda_uuid = automatic(cuda, false, false);
+        running.automatic_vulkan_uuid = automatic(vulkan, false);
+        if (renderer_can_host_tensors) {
+            const auto renderer = core::find_gpu_device<core::VulkanHardwareDevice>(vulkan, running.rendering_uuid);
+            if (renderer && vulkan[*renderer].tensor_unavailable_reason.empty())
+                running.automatic_vulkan_uuid = vulkan[*renderer].uuid;
+        }
+        running.automatic_backend = !running.automatic_cuda_uuid.empty()                   ? core::GpuBackend::CUDA
+                                    : core::gpu_backend_available(core::GpuBackend::Metal) ? core::GpuBackend::Metal
+                                                                                           : core::GpuBackend::Vulkan;
+        running.cuda_uuid = requestedGpuIdentity(running.options.cuda_device, cuda, running.automatic_cuda_uuid);
+        running.vulkan_uuid = requestedGpuIdentity(running.options.vulkan_device, vulkan, running.automatic_vulkan_uuid);
+        if (const auto active = core::gpu_backend_device_info(running.backend)) {
+            result.tensor_gpu = active->name;
+            if (running.backend == core::GpuBackend::Vulkan)
+                running.vulkan_uuid = core::gpu_identity_string(active->uuid);
+            else if (running.backend == core::GpuBackend::CUDA)
+                running.cuda_uuid = core::gpu_identity_string(active->uuid);
+        }
+        if (result.tensor_gpu.empty()) {
+            const auto& devices = running.backend == core::GpuBackend::CUDA ? cuda : vulkan;
+            const auto selected = core::find_gpu_device<core::VulkanHardwareDevice>(devices,
+                                                                                    running.backend == core::GpuBackend::CUDA ? running.cuda_uuid : running.vulkan_uuid);
+            if (selected)
+                result.tensor_gpu = devices[*selected].name;
+            else if (running.backend == core::GpuBackend::Metal)
+                result.tensor_gpu = result.rendering_gpu;
+        }
+        result.rendering_gpu = gpuPreferenceDeviceName(running.rendering_uuid, vulkan, result.rendering_gpu);
+        if (running.backend != core::GpuBackend::Metal) {
+            const auto& devices = running.backend == core::GpuBackend::CUDA ? cuda : vulkan;
+            result.tensor_gpu = gpuPreferenceDeviceName(
+                running.backend == core::GpuBackend::CUDA ? running.cuda_uuid : running.vulkan_uuid,
+                devices, result.tensor_gpu);
+        }
+        const auto preferred_rendering = running.backend == core::GpuBackend::CUDA ? running.cuda_uuid : running.vulkan_uuid;
+        const auto shared = core::find_gpu_device<core::VulkanHardwareDevice>(vulkan, preferred_rendering);
+        running.automatic_rendering_uuid = shared && vulkan[*shared].rendering_unavailable_reason.empty()
+                                               ? vulkan[*shared].uuid
+                                               : automatic(vulkan, true);
+        auto requested = UserPreferences::instance().tensorBackend();
+#ifdef LFS_GRAPHICS_METAL
+        running.vulkan_renderer = false;
+        requested.options.rendering_vulkan_device = startup.options.rendering_vulkan_device;
+#endif
+        result.restart_required = gpuPreferencesRequireRestart(requested, startup, running, cuda, vulkan);
+        result.tensor_backend = core::gpu_backend_name(running.backend);
+        return result;
+    }
+
     TensorPreferenceState UserPreferences::sanitizeTensorBackend() {
         auto state = tensorBackend();
         if (state.backend && std::find(core::kCompiledGpuBackends.begin(),
                                        core::kCompiledGpuBackends.end(), *state.backend) ==
                                  core::kCompiledGpuBackends.end()) {
-            LOG_WARN("Saved tensor backend {} is not compiled in this build; ignoring the preference for this run and selecting automatically",
+            LOG_WARN("GPU fallback: role=tensor/training, requested={}, effective=Auto, reason=backend not compiled; saved preference preserved",
                      core::gpu_backend_name(*state.backend));
             state.backend.reset();
         }
+#if LFS_HAS_CUDA
+        if (state.backend == core::GpuBackend::Vulkan) {
+            // The backend availability probe reads (and freezes) tensor options.
+            // Startup discovery must happen before those options are installed.
+            const auto devices = core::enumerate_vulkan_hardware();
+            if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+                    return device.tensor_unavailable_reason.empty();
+                }) &&
+                core::gpu_backend_available(core::GpuBackend::CUDA)) {
+                LOG_WARN("GPU fallback: requested=Vulkan, effective=CUDA, reason=no compatible Vulkan GPU/runtime; saved preference preserved");
+                state.backend = core::GpuBackend::CUDA;
+            }
+        }
+#endif
+        if (state.backend && state.backend != core::GpuBackend::CUDA)
+            state.options.cuda_device.clear(); // Inactive saved choices remain persisted.
+        if ((!state.backend || state.backend == core::GpuBackend::CUDA) && !state.options.cuda_device.empty()) {
+            const auto devices = core::enumerate_cuda_hardware();
+            const auto selected = core::find_gpu_device<core::VulkanHardwareDevice>(devices, state.options.cuda_device);
+            if (!selected || !devices[*selected].tensor_unavailable_reason.empty()) {
+                LOG_WARN("GPU fallback: role=tensor/training, requested CUDA GPU={}, effective=Auto, reason=GPU missing or incompatible; saved preference preserved", state.options.cuda_device);
+                state.options.cuda_device.clear();
+            } else {
+                state.options.cuda_device = devices[*selected].uuid;
+            }
+        }
+#if LFS_HAS_CUDA
+        if ((!state.backend || state.backend == core::GpuBackend::CUDA) && state.options.cuda_device.empty()) {
+            const auto devices = core::enumerate_cuda_hardware();
+            const auto selected = core::automatic_gpu_device<core::VulkanHardwareDevice>(devices, false, false);
+            if (selected && devices[*selected].index != 0) {
+                state.options.cuda_device = devices[*selected].uuid;
+                LOG_INFO("Automatic CUDA GPU selection: {} (device {}); earlier adapters are incompatible with this build", devices[*selected].name, devices[*selected].index);
+            }
+        }
+#endif
+#ifdef LFS_TENSOR_VULKAN
+        if (!state.options.vulkan_device.empty() || !state.options.rendering_vulkan_device.empty()) {
+            const auto hardware = core::enumerate_vulkan_hardware();
+            const auto resolve = [&](std::string& requested, const bool rendering) {
+                if (requested.empty())
+                    return;
+                const auto selected = core::find_gpu_device<core::VulkanHardwareDevice>(hardware, requested);
+                const auto found = selected ? hardware.begin() + *selected : hardware.end();
+                const std::string reason = found == hardware.end() ? "GPU not detected"
+                                           : rendering             ? found->rendering_unavailable_reason
+                                                                   : found->tensor_unavailable_reason;
+                if (!reason.empty()) {
+                    LOG_WARN("GPU fallback: role={}, requested={}, effective=Auto, reason={}; saved preference preserved",
+                             rendering ? "rendering" : "tensor/training", requested, reason);
+                    requested.clear();
+                } else {
+                    requested = found->uuid; // Canonical run-only identity; preserve the saved spelling.
+                }
+            };
+            resolve(state.options.vulkan_device, false);
+            resolve(state.options.rendering_vulkan_device, true);
+        }
+#endif
         return state;
     }
 
@@ -701,6 +1609,10 @@ namespace lfs::vis {
         }
         if (const auto device = it->find("vulkan_device"); device != it->end() && device->is_string())
             result.options.vulkan_device = device->get<std::string>();
+        if (const auto device = it->find("rendering_vulkan_device"); device != it->end() && device->is_string())
+            result.options.rendering_vulkan_device = device->get<std::string>();
+        if (const auto device = it->find("cuda_device"); device != it->end() && device->is_string())
+            result.options.cuda_device = device->get<std::string>();
         if (const auto mode = it->find("vulkan_validation"); mode != it->end() && mode->is_number_integer()) {
             const auto value = mode->get<std::int64_t>();
             if (value >= 0 && value <= 2)
@@ -714,6 +1626,47 @@ namespace lfs::vis {
         read_bool("force_fp32_half", result.options.force_fp32_half);
         read_bool("force_no_atomic_float", result.options.force_no_atomic_float);
         return result;
+    }
+
+    void UserPreferences::setMarketplaceView(const std::string_view value) {
+        if (value != "card" && value != "list")
+            throw std::invalid_argument("Unsupported Marketplace view");
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["marketplace_view"] = std::string(value);
+        impl_->saveLocked();
+    }
+
+    std::string UserPreferences::marketplaceView() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto it = impl_->values.find("marketplace_view");
+        if (it == impl_->values.end() || !it->is_string())
+            return "list";
+        const auto value = it->get<std::string>();
+        return value == "card" || value == "list" ? value : "list";
+    }
+
+    void UserPreferences::setMarketplaceGitCheckout(const bool enabled) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["marketplace_git_checkout"] = enabled;
+        impl_->saveLocked();
+    }
+
+    bool UserPreferences::marketplaceGitCheckout() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        const auto it = impl_->values.find("marketplace_git_checkout");
+        return it != impl_->values.end() && it->is_boolean() && it->get<bool>();
+    }
+
+    void UserPreferences::resetMarketplacePreferences() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values.erase("marketplace_view");
+        impl_->values.erase("marketplace_git_checkout");
+        impl_->saveLocked();
     }
 
     void UserPreferences::setProjectManagerDefaultView(const std::string_view value) {
@@ -794,7 +1747,14 @@ namespace lfs::vis {
         auto& project_manager = impl_->values["project_manager"];
         if (!project_manager.is_object())
             project_manager = json::object();
-        project_manager["state"] = state;
+        if (lfs::core::persisted_settings::field<std::uint64_t>(impl_->values, "schema_version", 1) > 1) {
+            auto& stored_state = project_manager["state"];
+            if (!stored_state.is_object())
+                stored_state = json::object();
+            lfs::core::persisted_settings::mergeKnown(stored_state, state);
+        } else {
+            project_manager["state"] = state;
+        }
         impl_->saveLocked();
     }
 
@@ -813,19 +1773,28 @@ namespace lfs::vis {
     void UserPreferences::resetProjectManagerPreferences() {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        impl_->values.erase("project_manager");
+        auto project_manager = impl_->values.find("project_manager");
+        if (lfs::core::persisted_settings::field<std::uint64_t>(impl_->values, "schema_version", 1) > 1) {
+            if (project_manager == impl_->values.end() || !project_manager->is_object())
+                return;
+            impl_->reset_project_manager_on_save = true;
+            eraseKnownProjectManagerFields(*project_manager);
+        } else {
+            impl_->values.erase("project_manager");
+        }
         impl_->saveLocked();
     }
 
     void UserPreferences::setMcp(const McpPreferenceState& state) {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
-        impl_->values["mcp"] = {
-            {"enabled", state.enabled},
-            {"expose_network", state.expose_network},
-            {"port", std::clamp(state.port, 1, 65535)},
-            {"request_logging", state.request_logging},
-        };
+        auto& mcp = impl_->values["mcp"];
+        if (!mcp.is_object())
+            mcp = json::object();
+        mcp["enabled"] = state.enabled;
+        mcp["expose_network"] = state.expose_network;
+        mcp["port"] = std::clamp(state.port, 1, 65535);
+        mcp["request_logging"] = state.request_logging;
         impl_->saveLocked();
     }
 
@@ -910,9 +1879,9 @@ namespace lfs::vis {
     void clearLanguagePreference() { UserPreferences::instance().clearLanguage(); }
     void saveCameraNavigationPreference(const std::string& value) { UserPreferences::instance().setCameraNavigation(value); }
     std::string loadCameraNavigationPreference() { return UserPreferences::instance().cameraNavigation(); }
-    void saveZoomSpeedPreference(const float speed) { UserPreferences::instance().setZoomSpeed(speed); }
+    void saveZoomSpeedPreference(const float speed, const bool persist) { UserPreferences::instance().setZoomSpeed(speed, persist); }
     float loadZoomSpeedPreference() { return UserPreferences::instance().zoomSpeed(); }
-    void saveNavigationSpeedPreference(const float speed) { UserPreferences::instance().setNavigationSpeed(speed); }
+    void saveNavigationSpeedPreference(const float speed, const bool persist) { UserPreferences::instance().setNavigationSpeed(speed, persist); }
     float loadNavigationSpeedPreference() { return UserPreferences::instance().navigationSpeed(); }
     void setRememberCameraNavigationPreference(const bool enabled) { UserPreferences::instance().setRememberCameraNavigation(enabled); }
     bool rememberCameraNavigationPreference() { return UserPreferences::instance().rememberCameraNavigation(); }
@@ -920,14 +1889,16 @@ namespace lfs::vis {
     bool loadCameraViewSnapPreference() { return UserPreferences::instance().cameraViewSnap(); }
     void setRememberCameraViewSnapPreference(const bool enabled) { UserPreferences::instance().setRememberCameraViewSnap(enabled); }
     bool rememberCameraViewSnapPreference() { return UserPreferences::instance().rememberCameraViewSnap(); }
+    void saveZoomTowardCursorPreference(const bool enabled) { UserPreferences::instance().setZoomTowardCursor(enabled); }
+    bool loadZoomTowardCursorPreference() { return UserPreferences::instance().zoomTowardCursor(); }
     void saveSceneGraphSelectionMarkersPreference(const bool enabled) {
         UserPreferences::instance().setSceneGraphSelectionMarkers(enabled);
     }
     bool loadSceneGraphSelectionMarkersPreference() {
         return UserPreferences::instance().sceneGraphSelectionMarkers();
     }
-    void saveTrackpadPreferences(const TrackpadPreferenceState& state) {
-        UserPreferences::instance().setTrackpad(state);
+    void saveTrackpadPreferences(const TrackpadPreferenceState& state, const bool persist) {
+        UserPreferences::instance().setTrackpad(state, persist);
     }
     TrackpadPreferenceState loadTrackpadPreferences() { return UserPreferences::instance().trackpad(); }
     void saveProgressBarStylePreference(const std::string_view style) {
@@ -1012,7 +1983,7 @@ namespace lfs::vis {
         const auto resolved = lfs::core::UserPaths::resolve();
         if (!resolved)
             return {};
-        std::ifstream input(resolved->preferencesFile());
+        std::ifstream input(lfs::core::native_fs::native_path(resolved->preferencesFile()));
         if (!input)
             return {};
         try {
@@ -1037,6 +2008,24 @@ namespace lfs::vis {
     }
     std::filesystem::path projectLocationPreferenceRaw() {
         return UserPreferences::instance().projectLocationPreference();
+    }
+    std::filesystem::path resolvedProjectLocationPreference() {
+        const auto raw = projectLocationPreferenceRaw();
+        if (raw.empty())
+            return {};
+        const auto expanded = expandLeadingTilde(raw);
+        std::error_code error;
+        const auto absolute = std::filesystem::absolute(expanded, error);
+        return error || !expanded.is_absolute() ? std::filesystem::path{}
+                                                : absolute.lexically_normal();
+    }
+    lfs::Status probeProjectLocation(const std::filesystem::path& path) {
+        if (auto probed = validateWritableDirectory(
+                path, "project_location", "The project location",
+                ".lfs-project-write-probe-");
+            !probed)
+            return lfs::Status::failure(std::move(probed).error());
+        return {};
     }
     void clearProjectLocationPreference() {
         UserPreferences::instance().clearProjectLocation();

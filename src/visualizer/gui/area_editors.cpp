@@ -93,10 +93,10 @@ namespace lfs::vis::gui {
                          .label = icon_only_view ? "" : LOC("view3d.view"),
                          .icon = icon_only_view ? "camera-orbit" : "",
                          .tooltip = LOC("view3d.view")});
-        const auto display_icon = mode == "points"    ? "dots-diagonal"
+        const auto display_icon = mode == "points"    ? "points"
                                   : mode == "rings"   ? "ring"
                                   : mode == "centers" ? "circle-dot"
-                                                      : "blob";
+                                                      : "splats";
         if (compact_display) {
             items.push_back({.kind = HeaderItem::Kind::Menu,
                              .id = "display",
@@ -108,12 +108,12 @@ namespace lfs::vis::gui {
         } else {
             items.push_back({.kind = HeaderItem::Kind::Toggle,
                              .id = "display:splats",
-                             .icon = "blob",
+                             .icon = "splats",
                              .tooltip = LOC("view3d.splats"),
                              .active = mode == "splats"});
             items.push_back({.kind = HeaderItem::Kind::Toggle,
                              .id = "display:points",
-                             .icon = "dots-diagonal",
+                             .icon = "points",
                              .tooltip = LOC("view3d.point_cloud"),
                              .active = mode == "points"});
             items.push_back({.kind = HeaderItem::Kind::Toggle,
@@ -128,7 +128,7 @@ namespace lfs::vis::gui {
                              .active = mode == "centers"});
         }
         if (!compact_controls) {
-            items.push_back({.kind = HeaderItem::Kind::Toggle, .id = "depth", .icon = "depth-map", .tooltip = LOC("view3d.depth_map"), .active = s.depth_view});
+            items.push_back({.kind = HeaderItem::Kind::Toggle, .id = "depth", .icon = "depth-map", .tooltip = LOC("toolbar.render_modes"), .active = s.render_mode_controls_open});
             items.push_back({.kind = HeaderItem::Kind::Menu, .id = "overlays", .icon = "overlays", .tooltip = LOC("view3d.overlays"), .active = s.show_grid || s.show_coord_axes || s.show_pivot || s.show_camera_frustums});
             const auto tooltip = std::format("{} (Numpad 5)",
                                              LOC(s.orthographic ? "view3d.orthographic" : "view3d.perspective"));
@@ -192,12 +192,12 @@ namespace lfs::vis::gui {
                                  .is_active = active,
                                  .icon = icon_path});
             };
-            mode_item("view3d.splats", "display:splats", "blob", displayMode(s) == "splats");
-            mode_item("view3d.point_cloud", "display:points", "dots-diagonal", displayMode(s) == "points");
+            mode_item("view3d.splats", "display:splats", "splats", displayMode(s) == "splats");
+            mode_item("view3d.point_cloud", "display:points", "points", displayMode(s) == "points");
             mode_item("view3d.rings", "display:rings", "ring", displayMode(s) == "rings");
             mode_item("view3d.centers", "display:centers", "circle-dot", displayMode(s) == "centers");
             if (area.header.w / std::max(area.header.h / 28.0f, 1.0f) < 420.0f) {
-                items.push_back({.label = LOC("view3d.depth_map"), .action = "depth", .separator_before = true, .is_active = s.depth_view});
+                items.push_back({.label = LOC("toolbar.render_modes"), .action = "depth", .separator_before = true, .is_active = s.render_mode_controls_open});
                 items.push_back({.label = LOC("view3d.overlays"),
                                  .action = "menu:overlays",
                                  .is_submenu_item = true});
@@ -265,6 +265,19 @@ namespace lfs::vis::gui {
         return true;
     }
 
+    bool PropertiesEditor::cycleTab(const int direction) {
+        syncTabs();
+        if (tabs_.empty() || direction == 0)
+            return false;
+        const auto current = std::find_if(tabs_.begin(), tabs_.end(),
+                                          [&](const PanelSummary& tab) { return tab.id == active_tab_; });
+        const int count = static_cast<int>(tabs_.size());
+        int index = current == tabs_.end() ? 0 : static_cast<int>(current - tabs_.begin());
+        index = ((index + direction) % count + count) % count;
+        setActiveTab(tabs_[static_cast<size_t>(index)].id);
+        return true;
+    }
+
     void PropertiesEditor::header(const AreaFrame&, const screen::Screen&, std::vector<HeaderItem>& items) const {
         syncTabs();
         const bool active_valid = std::any_of(tabs_.begin(), tabs_.end(),
@@ -285,9 +298,10 @@ namespace lfs::vis::gui {
         if (action.starts_with("tab:")) {
             setActiveTab(std::string(action.substr(4)));
         } else if (action.starts_with("close:")) {
-            const std::string id(action.substr(6));
-            PanelRegistry::instance().set_panel_enabled(id, false);
-            if (id == active_tab_)
+            // Closing a plugin's tab unloads the plugin, like Unload in the Plugin Marketplace.
+            // A disabled panel would stay disabled after the plugin is loaded again.
+            closed_tab_ = std::string(action.substr(6));
+            if (closed_tab_ == active_tab_)
                 active_tab_.clear();
         }
     }
@@ -306,9 +320,10 @@ namespace lfs::vis::gui {
         }
 
         const auto& c = ctx.area.content;
-        const float pad = 8.0f * lfs::python::get_shared_dpi_scale();
-        const float x = c.x + pad;
-        const float w = std::max(0.0f, c.w - 2.0f * pad);
+        const float scale = lfs::python::get_shared_dpi_scale();
+        const float pad = 8.0f * scale;
+        const float x = c.x + kTabRailDp * scale;
+        const float w = std::max(0.0f, c.right() - pad - x);
         const float top = c.y + pad * 0.5f;
         const float h = std::max(0.0f, c.bottom() - top);
         const PanelInputState input = panelInput(ctx.input);
@@ -335,7 +350,8 @@ namespace lfs::vis::gui {
                                                     ctx.draw);
             scroll_limit = std::max(0.0f, main_h + child_h - h);
         }
-        if (contains(c, input.mouse_x, input.mouse_y) && input.mouse_wheel != 0.0f)
+        // The wheel over the tab rail scrolls the tabs instead.
+        if (contains(c, input.mouse_x, input.mouse_y) && input.mouse_x >= x && input.mouse_wheel != 0.0f)
             scroll_ -= input.mouse_wheel * kWheelStep;
         scroll_ = std::clamp(scroll_, 0.0f, scroll_limit);
 

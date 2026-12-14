@@ -18,6 +18,7 @@
 #include "lfs/training/ops/morton_vulkan.hpp"
 #include "lfs/training/ops/mrnf_vulkan.hpp"
 #include "lfs/training/ops/photometric_vulkan.hpp"
+#include "lfs/training/ops/popspa_portable.hpp"
 #include "lfs/training/ops/ppisp_vulkan.hpp"
 #include "lfs/training/ops/refine_vulkan.hpp"
 #include "lfs/training/ops/session_vulkan.hpp"
@@ -31,6 +32,8 @@ namespace lfs::training {
         static const TrainingOps table{
             .backend = core::GpuBackend::Vulkan,
 #if defined(LFS_TENSOR_VULKAN)
+            .calibration = &portable_calibration_ops(),
+            .pose = &vulkan_pose_ops(),
             .photometric = &vulkan_photometric_ops(),
             .adam = &vulkan_adam_ops(),
             .mcmc = &vulkan_mcmc_ops(),
@@ -52,6 +55,7 @@ namespace lfs::training {
             .lpips = &vulkan_lpips_ops(),
             .structure = &vulkan_structure_ops(),
             .blob = &vulkan_blob_ops(),
+            .popspa = &portable_popspa_ops(),
 #endif
         };
         return table;

@@ -7,6 +7,7 @@
 #include "core/cuda/sh_layout.cuh"
 #include "core/logger.hpp"
 #include "core/point_cloud.hpp"
+#include "core/scene.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor_backend.hpp"
@@ -17,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <format>
 #include <glm/gtc/matrix_transform.hpp>
@@ -802,6 +804,49 @@ namespace lfs::core {
         return inside_both.all(std::span<const int>(reduce_dims), false);
     }
 
+    Tensor compute_crop_polygon_mask(const Tensor& means,
+                                     const std::span<const glm::vec2> vertices,
+                                     const float half_depth,
+                                     const glm::mat4& points_to_polygon) {
+        LFS_ASSERT_MSG(means.is_valid(), "crop polygon means must be valid");
+        LFS_ASSERT_MSG(means.dtype() == DataType::Float32, "crop polygon means must be Float32");
+        LFS_ASSERT_MSG(means.ndim() == 2, "crop polygon means must be a 2D tensor");
+        LFS_ASSERT_MSG(means.size(1) >= 3, "crop polygon means must have at least three columns");
+        LFS_ASSERT_MSG(crop_polygon::isValidOutline(vertices) && crop_polygon::isValidHalfDepth(half_depth),
+                       "crop polygon outline and depth must be valid");
+
+        const size_t num_points = static_cast<size_t>(means.size(0));
+        const auto device = means.device();
+        const auto rotation = Tensor::from_vector(
+            {points_to_polygon[0][0], points_to_polygon[1][0], points_to_polygon[2][0],
+             points_to_polygon[0][1], points_to_polygon[1][1], points_to_polygon[2][1],
+             points_to_polygon[0][2], points_to_polygon[1][2], points_to_polygon[2][2]},
+            {3, 3},
+            device);
+        const auto translation = Tensor::from_vector(
+            {points_to_polygon[3][0], points_to_polygon[3][1], points_to_polygon[3][2]},
+            {1, 3},
+            device);
+        const auto local_pos = means.slice(1, 0, 3).mm(rotation.t()).add(translation);
+        const auto x = local_pos.slice(1, 0, 1).squeeze(1);
+        const auto y = local_pos.slice(1, 1, 2).squeeze(1);
+        const auto z = local_pos.slice(1, 2, 3).squeeze(1);
+
+        // Even-odd rule, vectorised over points with one pass per edge.
+        auto crossings = Tensor::zeros({num_points}, device, DataType::Bool);
+        for (size_t i = 0, j = vertices.size() - 1; i < vertices.size(); j = i++) {
+            const glm::vec2 a = vertices[i];
+            const glm::vec2 b = vertices[j];
+            if (a.y == b.y)
+                continue; // A horizontal edge never straddles a scanline.
+            const float slope = (b.x - a.x) / (b.y - a.y);
+            const auto straddles = (y < a.y).logical_xor(y < b.y);
+            crossings = crossings.logical_xor(straddles.logical_and(x < (y - a.y) * slope + a.x));
+        }
+
+        return (z <= half_depth).logical_and(z >= -half_depth).logical_and(crossings);
+    }
+
     static Tensor compute_cropbox_mask(const Tensor& means,
                                        const lfs::geometry::BoundingBox& bounding_box) {
         const glm::mat4 points_to_cropbox = bounding_box.hasFullTransform()
@@ -876,6 +921,59 @@ namespace lfs::core {
         }
 
         return splat_data.soft_delete(delete_mask);
+    }
+
+    Tensor soft_crop_by_polygon(SplatData& splat_data,
+                                const glm::mat4& world_to_local,
+                                const CropPolygonData& polygon) {
+        LOG_TIMER("soft_crop_by_polygon");
+
+        const auto& means = splat_data.means();
+        if (!means.is_valid() || means.size(0) == 0 ||
+            !crop_polygon::isValidOutline(polygon.vertices) ||
+            !crop_polygon::isValidHalfDepth(polygon.half_depth)) {
+            return Tensor();
+        }
+
+        const auto inside_mask = compute_crop_polygon_mask(means, polygon.vertices, polygon.half_depth, world_to_local);
+        const auto delete_mask = polygon.inverse ? inside_mask : inside_mask.logical_not();
+        const int points_to_delete = delete_mask.sum_scalar();
+
+        if (points_to_delete == 0) {
+            return Tensor();
+        }
+
+        return splat_data.soft_delete(delete_mask);
+    }
+
+    std::optional<NoiseInfillRange> find_noise_infill(const SplatData& model) {
+        for (const auto& range : model.frozen_ranges()) {
+            if (range.start != 0 || range.count == 0)
+                continue;
+            const float opacity = model.opacity_raw().slice(0, 0, 1).item<float>();
+            if (opacity == kHiddenOpacity || opacity == kShownNoiseOpacity)
+                return NoiseInfillRange{range.count, opacity == kHiddenOpacity};
+        }
+        return std::nullopt;
+    }
+
+    std::size_t noise_infill_rows(const SplatData& model) {
+        const auto noise = find_noise_infill(model);
+        return noise ? noise->count : 0;
+    }
+
+    std::optional<SplatData> without_noise_infill(const SplatData& model) {
+        const std::size_t noise_rows = noise_infill_rows(model);
+        if (noise_rows == 0)
+            return std::nullopt;
+        const auto rows = static_cast<std::size_t>(model.size());
+        assert(noise_rows <= rows);
+        std::vector<bool> keep(rows, true);
+        std::fill_n(keep.begin(), noise_rows, false);
+        auto keep_mask = Tensor::from_vector(keep, TensorShape({rows}), model.means().device());
+        if (model.deleted_mask_matches_size())
+            keep_mask = keep_mask.logical_and(model.deleted().logical_not());
+        return extract_by_mask(model, keep_mask);
     }
 
     void random_choose(SplatData& splat_data, int num_required_splat, int seed) {
@@ -954,6 +1052,8 @@ namespace lfs::core {
                 }
                 selected_indices.push_back(idx);
             }
+            // In their order, so each frozen range stays whole and keeps its place among the others.
+            std::ranges::sort(selected_indices);
         }
 
         auto indices_tensor = Tensor::from_vector(
@@ -1095,6 +1195,42 @@ namespace lfs::core {
             return false;
         }
 
+        const auto& deleted = splat_data.deleted();
+        const bool masked = splat_data.has_deleted_mask();
+        if (!use_percentile && means.device() != Device::CPU && means.dtype() == DataType::Float32 &&
+            means.ndim() == 2 && means.size(1) == 3 && (!masked || deleted.numel() >= means.size(0))) {
+            // Reduce in bounded row chunks: an index list plus a gathered copy cost
+            // 20 bytes per Gaussian, which a viewport pick cannot take from a
+            // training run at the VRAM limit. Rows with a non-finite coordinate are
+            // skipped like deleted ones.
+            constexpr std::size_t kChunkRows = std::size_t{1} << 20;
+            constexpr float kInf = std::numeric_limits<float>::infinity();
+            const auto rows = static_cast<std::size_t>(means.size(0));
+            std::vector<Tensor> lows;
+            std::vector<Tensor> highs;
+            for (std::size_t start = 0; start < rows; start += kChunkRows) {
+                const std::size_t end = std::min(rows, start + kChunkRows);
+                const Tensor part = means.slice(0, start, end);
+                Tensor drop = part.isfinite().all(1, true).logical_not();
+                if (masked)
+                    drop = drop.logical_or(deleted.slice(0, start, end).to(DataType::Bool).unsqueeze(1));
+                drop = drop.logical_or(part.isfinite().logical_not());
+                lows.push_back(part.masked_fill(drop, kInf).min(0));
+                highs.push_back(part.masked_fill(drop, -kInf).max(0));
+            }
+            const auto lo = Tensor::stack(lows).min(0).cpu();
+            const auto hi = Tensor::stack(highs).max(0).cpu();
+            const float* low = lo.ptr<float>();
+            const float* high = hi.ptr<float>();
+            if (!(low[0] <= high[0]) || !(low[1] <= high[1]) || !(low[2] <= high[2]))
+                return false;
+            for (int i = 0; i < 3; ++i) {
+                min_bounds[i] = low[i] - padding;
+                max_bounds[i] = high[i] + padding;
+            }
+            return true;
+        }
+
         // Filter deleted gaussians (index_select preserves [N,3] shape)
         Tensor visible_means = means;
         if (splat_data.has_deleted_mask()) {
@@ -1177,15 +1313,13 @@ namespace lfs::core {
         if (const auto backend = gpu_backend_of(splat_data._means))
             backend_scope.emplace(*backend);
 
-        const auto selection_mask = mask.to(DataType::Bool);
-        const int count = selection_mask.sum_scalar();
-        if (count == 0) {
-            return SplatData();
-        }
-
-        auto indices = selection_mask.nonzero();
+        auto indices = mask.to(DataType::Bool).nonzero();
         if (indices.ndim() == 2) {
             indices = indices.squeeze(1);
+        }
+        const size_t count = indices.size(0);
+        if (count == 0) {
+            return SplatData();
         }
 
         Tensor shN_selected, selected_bounds;
@@ -1222,7 +1356,7 @@ namespace lfs::core {
         result.set_active_sh_degree(splat_data._active_sh_degree, std::move(selected_bounds));
 
         // If the mask keeps every gaussian, preserve the LOD tree unchanged.
-        if (count == static_cast<int>(splat_data.size()) && splat_data.lod_tree) {
+        if (count == static_cast<size_t>(splat_data.size()) && splat_data.lod_tree) {
             result.lod_tree = std::make_unique<lfs::core::SplatLodTree>(*splat_data.lod_tree);
         }
 

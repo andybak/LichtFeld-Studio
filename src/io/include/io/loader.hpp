@@ -74,6 +74,9 @@ namespace lfs::io {
         bool load_depths = false;
         bool load_normals = false;
         bool mesh_geometry_only = false;
+        // Export needs every splat, including the leaves of a streamed RAD.
+        // Other formats already load their complete payload.
+        bool full_detail = false;
         // When true, a normal map that fails the size contract is ignored (one
         // warning naming the file) so auto-generate can overwrite it. When false,
         // the load fails with NORMAL_SIZE_MISMATCH as before.
@@ -157,6 +160,8 @@ namespace lfs::io {
         // Set when the source is a 3D Tiles tileset, whether it streams or loaded flat.
         bool is_tileset = false;
         std::optional<PhotoReconstructionView> photo_view;
+        // Keep legacy editable SplatData storage; comparisons draw these as points.
+        bool point_cloud_source = false;
     };
 
     /**
@@ -233,6 +238,10 @@ namespace lfs::io {
     /// Check if PLY contains Gaussian splat properties (opacity, scaling, rotation)
     /// Returns false for simple point clouds (xyz + colors only)
     LFS_IO_API bool is_gaussian_splat_ply(const std::filesystem::path& filepath);
+
+    /// Check if the loader reads this file as a triangle mesh: a mesh format, a PLY with faces,
+    /// or a GLB without splat data
+    LFS_IO_API bool is_mesh_file(const std::filesystem::path& filepath);
 
     /// Load PLY as simple point cloud (xyz + optional colors and normals)
     /// Use this for PLY files that are NOT Gaussian splats

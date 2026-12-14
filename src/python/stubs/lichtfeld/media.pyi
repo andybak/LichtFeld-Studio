@@ -31,6 +31,12 @@ class FrameFileFormat(enum.Enum):
 
     EXR = 2
 
+    TIFF16 = 3
+
+    JXL = 4
+
+    AVIF = 5
+
 class ExrPrecision(enum.Enum):
     Half = 0
 
@@ -64,6 +70,20 @@ class AlphaMode(enum.Enum):
 
     Premultiplied = 2
 
+class ColorUnits(enum.Enum):
+    Relative = 0
+
+    Nits = 1
+
+    SceneRelative = 2
+
+class FloatColorProfile(enum.Enum):
+    Sdr = 0
+
+    PqNits = 1
+
+    HlgScene = 2
+
 class FrameOrigin(enum.Enum):
     Unspecified = 0
 
@@ -93,6 +113,12 @@ class FrameColor:
 
     @alpha.setter
     def alpha(self, arg: AlphaMode, /) -> None: ...
+
+    @property
+    def units(self) -> ColorUnits: ...
+
+    @units.setter
+    def units(self, arg: ColorUnits, /) -> None: ...
 
 class ExrOutputOptions:
     def __init__(self) -> None: ...
@@ -310,6 +336,143 @@ class IngestRequest:
     @input_color.setter
     def input_color(self, arg: FrameColor, /) -> None: ...
 
+    @property
+    def float_color_profile(self) -> FloatColorProfile: ...
+
+    @float_color_profile.setter
+    def float_color_profile(self, arg: FloatColorProfile, /) -> None: ...
+
+class Tiff16OutputOptions:
+    def __init__(self) -> None: ...
+
+    @property
+    def transfer(self) -> ColorTransfer: ...
+
+    @transfer.setter
+    def transfer(self, arg: ColorTransfer, /) -> None: ...
+
+    @property
+    def overwrite(self) -> bool: ...
+
+    @overwrite.setter
+    def overwrite(self, arg: bool, /) -> None: ...
+
+    @property
+    def provenance(self) -> str: ...
+
+    @provenance.setter
+    def provenance(self, arg: str, /) -> None: ...
+
+class AvifOutputOptions:
+    def __init__(self) -> None: ...
+
+    @property
+    def lossless(self) -> bool: ...
+
+    @lossless.setter
+    def lossless(self, arg: bool, /) -> None: ...
+
+    @property
+    def quality(self) -> int: ...
+
+    @quality.setter
+    def quality(self, arg: int, /) -> None: ...
+
+    @property
+    def speed(self) -> int: ...
+
+    @speed.setter
+    def speed(self, arg: int, /) -> None: ...
+
+    @property
+    def bit_depth(self) -> int: ...
+
+    @bit_depth.setter
+    def bit_depth(self, arg: int, /) -> None: ...
+
+    @property
+    def overwrite(self) -> bool: ...
+
+    @overwrite.setter
+    def overwrite(self, arg: bool, /) -> None: ...
+
+class JxlPrecision(enum.Enum):
+    Float32 = 0
+
+    UInt16 = 1
+
+class JxlOutputOptions:
+    def __init__(self) -> None: ...
+
+    @property
+    def lossless(self) -> bool: ...
+
+    @lossless.setter
+    def lossless(self, arg: bool, /) -> None: ...
+
+    @property
+    def distance(self) -> float: ...
+
+    @distance.setter
+    def distance(self, arg: float, /) -> None: ...
+
+    @property
+    def effort(self) -> int: ...
+
+    @effort.setter
+    def effort(self, arg: int, /) -> None: ...
+
+    @property
+    def precision(self) -> JxlPrecision: ...
+
+    @precision.setter
+    def precision(self, arg: JxlPrecision, /) -> None: ...
+
+    @property
+    def transfer(self) -> ColorTransfer: ...
+
+    @transfer.setter
+    def transfer(self, arg: ColorTransfer, /) -> None: ...
+
+    @property
+    def overwrite(self) -> bool: ...
+
+    @overwrite.setter
+    def overwrite(self, arg: bool, /) -> None: ...
+
+class SrtMetadataCatalog:
+    @property
+    def cue_count(self) -> int: ...
+
+    def metadata_json(self) -> str:
+        """Return the owned SRT observation and retained raw bytes as JSON."""
+
+    def lookup_json(self, timestamp: Timestamp, offset_milliseconds: int, point_tolerance_milliseconds: int | None = None) -> str:
+        """
+        Look up a half-open cue interval with an explicit clock offset. Default gaps return null; overlapping matches fail. Optional point tolerance enables nearest-point fallback; equal-distance or duplicate samples fail. No interpolation or last-value hold.
+        """
+
+class SrtFrameMetadata:
+    def __init__(self, catalog: SrtMetadataCatalog, offset_milliseconds: int, point_tolerance_milliseconds: int | None = None) -> None: ...
+
+    @property
+    def catalog(self) -> SrtMetadataCatalog: ...
+
+    @property
+    def offset_milliseconds(self) -> int: ...
+
+    @property
+    def point_tolerance_milliseconds(self) -> int | None: ...
+
+class DjiFrameMetadata:
+    @property
+    def sample_count(self) -> int: ...
+
+    def lookup_json(self, timestamp: Timestamp) -> str:
+        """
+        Match a container presentation timestamp exactly. Gaps return null; no interpolation, hold or camera-clock conversion.
+        """
+
 class FileFrameSinkOptions:
     def __init__(self) -> None: ...
 
@@ -343,6 +506,42 @@ class FileFrameSinkOptions:
     @exr.setter
     def exr(self, arg: ExrOutputOptions, /) -> None: ...
 
+    @property
+    def tiff16(self) -> Tiff16OutputOptions: ...
+
+    @tiff16.setter
+    def tiff16(self, arg: Tiff16OutputOptions, /) -> None: ...
+
+    @property
+    def jxl(self) -> JxlOutputOptions: ...
+
+    @jxl.setter
+    def jxl(self, arg: JxlOutputOptions, /) -> None: ...
+
+    @property
+    def avif(self) -> AvifOutputOptions: ...
+
+    @avif.setter
+    def avif(self, arg: AvifOutputOptions, /) -> None: ...
+
+    @property
+    def embed_source_metadata(self) -> bool: ...
+
+    @embed_source_metadata.setter
+    def embed_source_metadata(self, arg: bool, /) -> None: ...
+
+    @property
+    def srt_metadata(self) -> SrtFrameMetadata | None: ...
+
+    @srt_metadata.setter
+    def srt_metadata(self, arg: SrtFrameMetadata | None) -> None: ...
+
+    @property
+    def dji_metadata(self) -> DjiFrameMetadata | None: ...
+
+    @dji_metadata.setter
+    def dji_metadata(self, arg: DjiFrameMetadata | None) -> None: ...
+
 class FileExtraction:
     def __init__(self) -> None: ...
 
@@ -357,6 +556,24 @@ class FileExtraction:
 
     @write_metadata.setter
     def write_metadata(self, arg: bool, /) -> None: ...
+
+    @property
+    def resume(self) -> bool: ...
+
+    @resume.setter
+    def resume(self, arg: bool, /) -> None: ...
+
+    @property
+    def preserve_source_metadata(self) -> bool: ...
+
+    @preserve_source_metadata.setter
+    def preserve_source_metadata(self, arg: bool, /) -> None: ...
+
+    @property
+    def write_source_metadata_sidecars(self) -> bool: ...
+
+    @write_source_metadata_sidecars.setter
+    def write_source_metadata_sidecars(self, arg: bool, /) -> None: ...
 
 class Rational:
     def __init__(self) -> None: ...
@@ -410,6 +627,9 @@ class Orientation:
 
     @property
     def rotate_tag(self) -> str | None: ...
+
+    @property
+    def rotate_tag_limited(self) -> bool: ...
 
     @property
     def display_matrix(self) -> list[int] | None: ...
@@ -472,6 +692,21 @@ class StreamDescription:
     @property
     def orientation(self) -> Orientation: ...
 
+class TimedMetadataLimits:
+    def __init__(self) -> None: ...
+
+    @property
+    def bytes(self) -> int: ...
+
+    @bytes.setter
+    def bytes(self, arg: int, /) -> None: ...
+
+    @property
+    def records(self) -> int: ...
+
+    @records.setter
+    def records(self, arg: int, /) -> None: ...
+
 class MediaDescription:
     @property
     def container(self) -> str: ...
@@ -490,6 +725,26 @@ class MediaDescription:
 
     @property
     def selected_video_stream(self) -> int | None: ...
+
+    def to_json(self) -> str:
+        """
+        Return the shared probe JSON, including explicitly collected timed packets or Insta360 IMU samples when present.
+        """
+
+    def dji_metadata_json(self) -> str:
+        """
+        Interpret collected djmd packets from supported DJI cameras. Returns one sample per packet, with camera timestamps in microseconds since power-up.
+        """
+
+    def dji_frame_metadata(self) -> DjiFrameMetadata:
+        """
+        Bind collected DJI packets to their container PTS for frames from the same source.
+        """
+
+    def gpmf_metadata_json(self, decoded_byte_limit: int = 134217728) -> str:
+        """
+        Interpret collected GPMF ACCL, GYRO, GPS5 and GPS9 samples. SCAL is applied in recorded axis order; packet clocks, sensor counters and calibration descriptors are retained.
+        """
 
 class FrameLayout:
     @property
@@ -613,7 +868,28 @@ class IngestCapabilities:
     def exr(self) -> bool: ...
 
     @property
+    def tiff16(self) -> bool: ...
+
+    @property
+    def jxl(self) -> bool: ...
+
+    @property
+    def avif(self) -> bool: ...
+
+    @property
     def float_sdr_profile(self) -> str: ...
+
+    @property
+    def rgb_float_pq(self) -> bool: ...
+
+    @property
+    def float_pq_profile(self) -> str: ...
+
+    @property
+    def rgb_float_hlg(self) -> bool: ...
+
+    @property
+    def float_hlg_profile(self) -> str: ...
 
 class CodecBuildInfo:
     @property
@@ -642,15 +918,51 @@ class ImageOutput:
     @staticmethod
     def write_exr(path: str | os.PathLike, frame: FrameSurface, options: ExrOutputOptions = ..., cancelled: object | None = None) -> None: ...
 
+    @staticmethod
+    def write_tiff16(path: str | os.PathLike, frame: FrameSurface, options: Tiff16OutputOptions = ..., cancelled: object | None = None) -> None: ...
+
+    @staticmethod
+    def write_jxl(path: str | os.PathLike, frame: FrameSurface, options: JxlOutputOptions = ..., cancelled: object | None = None) -> None: ...
+
+    @staticmethod
+    def write_avif(path: str | os.PathLike, frame: FrameSurface, options: AvifOutputOptions = ..., cancelled: object | None = None) -> None: ...
+
 class MediaIngest:
     @staticmethod
+    def source_srt_metadata(path: str | os.PathLike) -> SrtMetadataCatalog:
+        """
+        Read an explicitly supplied SRT file once into an immutable catalog for timed lookup. Preserves original cue byte ranges and applies bounded DJI bracket-field interpretation.
+        """
+
+    @staticmethod
     def capabilities() -> IngestCapabilities: ...
+
+    @staticmethod
+    def source_metadata_json(path: str | os.PathLike) -> str:
+        """
+        Read the original image metadata catalog and interpreted summary as JSON, using the source-metadata CLI schema and default limits. Collection and interpretation run with the GIL released; binary values are hex and partial results retain their status.
+        """
+
+    @staticmethod
+    def source_sidecar_metadata_json(image: str | os.PathLike, sidecar: str | os.PathLike) -> str:
+        """
+        Read an explicitly named image/XMP sidecar pair as a separate metadata observation. No discovery, pixel validation or embedded-metadata merge; uses the shared bounded XMP interpreter.
+        """
+
+    @staticmethod
+    def source_exif_json(path: str | os.PathLike) -> str:
+        """
+        Read JPEG/PNG EXIF envelopes, primary HEIF or JPEG XL provider-decoded EXIF, or TIFF decoded tags and observed source ranges as JSON; binary values are hex, MakerNotes opaque.
+        """
 
     @staticmethod
     def codec_build_info() -> CodecBuildInfo: ...
 
     @staticmethod
-    def probe(path: str | os.PathLike, headers_only: bool = False, timeout_ms: int = 10000) -> MediaDescription: ...
+    def probe(path: str | os.PathLike, headers_only: bool = False, timeout_ms: int = 10000, timed_metadata_stream: int | None = None, timed_metadata_limits: TimedMetadataLimits = ..., insta360_imu: bool = False) -> MediaDescription:
+        """
+        Inspect headers or stream information. Select a timed metadata stream to collect its packets, or enable insta360_imu to read supported IMU samples from the trailer in Headers mode.
+        """
 
     @staticmethod
     def extract_files(request: IngestRequest, files: FileExtraction, progress: object | None = None, cancelled: object | None = None) -> IngestReport: ...

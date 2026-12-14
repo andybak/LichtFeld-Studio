@@ -1,3 +1,9 @@
+/* Shared border roles and shape scale. */
+
+.ep-format-dot {
+    border-radius: 4dp;
+}
+
 /* Export panel theme overrides. */
 
 .ep-section-title {
@@ -30,6 +36,12 @@
 .ep-no-models,
 .ep-stage-text {
     color: @{text_dim};
+}
+
+.ep-model-list input[type="checkbox"].is-partial {
+    background-color: @{primary};
+    border-color: @{primary};
+    decorator: none;
 }
 
 .ep-error {

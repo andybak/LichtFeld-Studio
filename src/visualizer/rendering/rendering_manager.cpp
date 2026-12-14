@@ -4,21 +4,29 @@
 
 #include "rendering_manager.hpp"
 #include "core/camera_metrics.hpp"
+#include "core/error_bus.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
+#include "core/path_utils.hpp"
 #include "core/raster_arena.hpp"
 #include "core/tensor_backend.hpp"
+#include "gui/string_keys.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
 #include "preferences.hpp"
+#include "python/python_runtime.hpp"
+#include "rendering/environment_image.hpp"
 #include "rendering/export_post_process.hpp"
 #include "rendering/rendering.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
 #include "rendering/selection_ops.hpp"
 #include "scene/scene_manager.hpp"
+#include "scene_custom_effects.hpp"
 #include "scene_renderer.hpp"
 #include "scene_renderer_factory.hpp"
 #include "scene_training_interop.hpp"
+#include "sequencer/timeline.hpp"
 #include "theme/theme.hpp"
 #include "viewport_reference_renderer.hpp"
 #include "window/graphics_context.hpp"
@@ -27,6 +35,7 @@
 #endif
 #include "core/training_manager.hpp"
 #include "visualizer/app_store.hpp"
+#include "visualizer/visualizer.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -166,6 +175,30 @@ namespace lfs::vis {
 
         constexpr auto kVksplatIdleScratchReleaseDelay = std::chrono::seconds{3};
 
+        [[nodiscard]] lfs::Result<void> validateEnvironmentMapForUser(
+            const std::filesystem::path& path) {
+            try {
+                rendering::probeEnvironmentImage(path);
+                return {};
+            } catch (const std::exception& failure) {
+                auto error = lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::InvalidArgument,
+                    .domain = lfs::ErrorDomain::App,
+                    .user_message = LOCF("runtime.environment_map_failed", core::path_to_utf8(path.filename())),
+                    .detail = failure.what(),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+                LOG_WARN("{}", failure.what());
+                lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                    .error = error,
+                    .surface = lfs::ErrorSurface::Toast,
+                    .actions = {},
+                    .operation_id = lfs::OperationId::generate(),
+                });
+                return lfs::Result<void>::failure(std::move(error));
+            }
+        }
+
         [[nodiscard]] bool applySparkLodViewerDefaults(RenderSettings& settings) {
             bool changed = false;
 
@@ -214,7 +247,8 @@ namespace lfs::vis {
                 .iteration = iteration,
                 .psnr = metrics->psnr,
                 .ssim = metrics->ssim,
-                .used_mask = metrics->used_mask};
+                .used_mask = metrics->used_mask,
+                .status = AppStore::CameraMetricsStatus::Available};
         }
 
         [[nodiscard]] AppStore::CameraMetrics toAppCameraMetrics(
@@ -224,7 +258,8 @@ namespace lfs::vis {
                 .iteration = metrics.iteration,
                 .psnr = metrics.psnr,
                 .ssim = metrics.ssim,
-                .used_mask = metrics.used_mask};
+                .used_mask = metrics.used_mask,
+                .status = metrics.status};
         }
     } // namespace
 
@@ -285,6 +320,15 @@ namespace lfs::vis {
             shutdownViewportReference(*view, context);
         for (auto& view : retired_view_states_)
             shutdownViewportReference(*view, context);
+    }
+
+    void RenderingManager::configureSurfacePicking(FrameContext& frame) const {
+        constexpr DirtyMask camera_flags = DirtyFlag::CAMERA | DirtyFlag::OVERLAY;
+        const bool camera_only = (frame.frame_dirty & DirtyFlag::CAMERA) && !(frame.frame_dirty & ~camera_flags);
+        frame.exact_surface_picking = exact_surface_picking_ &&
+                                      (!camera_only || frame.training_active || frame.deterministic_export ||
+                                       splitViewUsesGTComparison(frame.settings.split_view_mode) ||
+                                       splitViewUsesPLYComparison(frame.settings.split_view_mode));
     }
 
     void RenderingManager::setWakeCallback(std::function<void()> callback) {
@@ -517,8 +561,8 @@ namespace lfs::vis {
         });
     }
 
-    void RenderingManager::requestViewFollowUp(ViewRenderState& view, const DirtyMask flags) {
-        markViewDirty(view.id, flags, FrameReason::AsyncCompletion);
+    void RenderingManager::requestViewFollowUp(ViewRenderState& view, const DirtyMask flags, const FrameReason reason) {
+        markViewDirty(view.id, flags, reason);
 
         std::function<void()> wake_callback;
         {
@@ -528,6 +572,147 @@ namespace lfs::vis {
         if (wake_callback) {
             wake_callback();
         }
+    }
+
+    void RenderingManager::syncCustomPrograms() {
+        if (!shader_service_)
+            return;
+        const auto generation = shader_service_->generation();
+        if (shader_sync_generation_ == generation && !shader_service_->hasBindings() && !custom_effect_snapshot_)
+            return;
+        // Frames plan their hosts, so a service change must reach a drawn frame.
+        if (shader_sync_generation_ != generation)
+            markDirty(DirtyFlag::SPLATS, FrameReason::AsyncCompletion, "custom_effect");
+        shader_sync_generation_ = generation;
+        const auto retained = shader_service_->restrictFallback(last_complete_);
+        if (!retained)
+            last_complete_.reset();
+        auto* const effects = customEffects();
+        if (!effects)
+            return;
+        if (shader_device_generation_ != effects->deviceGeneration()) {
+            shader_device_generation_ = effects->deviceGeneration();
+            shader_service_->observeDisplay({});
+            display_record_.reset();
+            shader_service_->deviceReset();
+        }
+        const auto target = shader_service_->candidate();
+        shaders::SnapshotPtr selected;
+        rendering::ProgramSetHandle handle;
+        const auto wake = [changes = shader_service_->changes(), this] {
+            changes->notify();
+            std::function<void()> callback;
+            {
+                std::scoped_lock lock(wake_callback_mutex_);
+                callback = wake_callback_;
+            }
+            if (callback)
+                callback();
+        };
+        for (const auto& snapshot : {target, retained}) {
+            if (!snapshot)
+                continue;
+            auto ready = effects->preparePrograms(snapshot->programs, handle, wake, snapshot == target);
+            if (!ready) {
+                shader_service_->failCandidate(snapshot, ready.error());
+                continue;
+            }
+            if (*ready) {
+                selected = snapshot;
+                break;
+            }
+        }
+        if (!selected)
+            handle.reset();
+        if (custom_effect_snapshot_ != selected || live_programs_ != handle) {
+            custom_effect_snapshot_ = std::move(selected);
+            live_programs_ = std::move(handle);
+            ++custom_effect_generation_;
+            markDirty(DirtyFlag::SPLATS, FrameReason::AsyncCompletion, "custom_effect");
+        }
+    }
+
+    RenderingManager::ExportLease RenderingManager::prepareShaderExport(const ExportFrame frame, const core::SplatData* model, const RenderSettings* settings, const bool dynamic) {
+        if (!shader_service_ || !shader_service_->hasBindings() || (settings && (settings->point_cloud_mode || ((!model || model->size() == 0) && !dynamic))))
+            return {};
+        if (!model && !settings && !shader_service_->hasApplicableBindings(sequencer_custom_reveal_))
+            return {};
+        auto lease = shader_service_->prepareExport({});
+        lease.per_frame = dynamic || !model || !settings;
+        lease.frame = frame;
+        if (!lease.per_frame) {
+            auto ready = prepareShaderExport(lease, model, settings);
+            if (!ready)
+                lease.error = ready.error();
+        }
+        return lease;
+    }
+
+    Status RenderingManager::selectExportPrograms(std::string_view host) {
+        const auto& lease = *export_draw_;
+        auto* const effects = customEffects();
+        if (!effects || lease.ended() || (lease.snapshot && (!lease.programs || lease.programs->generation != effects->deviceGeneration())))
+            return Status::failure(shadersNotReady());
+        if (lease.request && (!lease.snapshot || !std::ranges::contains(lease.snapshot->programs->hosts, host, &shaders::HostProgram::label))) {
+            // A host beyond the plan, such as the banded retry of a tile-instance overflow only the draw finds.
+            if (!std::ranges::contains(lease.missing, host))
+                lease.missing.emplace_back(host);
+            return Status::failure(shadersNotReady());
+        }
+        effects->usePrograms(export_draw_->programs);
+        return {};
+    }
+
+    void RenderingManager::setSceneTime(const float seconds) {
+        if (scene_time_ == seconds)
+            return;
+        scene_time_ = seconds;
+        if (display_record_ && display_record_->custom)
+            markDirty(DirtyFlag::SPLATS, FrameReason::Playback);
+    }
+
+    SceneCustomEffects* RenderingManager::customEffects() const {
+        return scene_renderer_ ? scene_renderer_->customEffects() : nullptr;
+    }
+
+    void RenderingManager::attachCustomEffect(SceneRenderState& state, const SceneManager& scene_manager, const float time) const {
+        const auto snapshot = export_draw_ ? export_draw_->snapshot : custom_effect_snapshot_;
+        if (!snapshot || (!export_draw_ && shader_service_ && snapshot->epoch != shader_service_->projectToken()[0]))
+            return;
+        const auto scene = shaders::captureEffectScene(scene_manager.getScene(), state.model_transforms.size());
+        state.custom_effect = shaders::makeCustomEffectState(*snapshot, scene, time, sequencer_custom_reveal_);
+    }
+
+    Error RenderingManager::shaderWaitError(const Error& error, const std::stop_token& stop) {
+        // The viewer thread cannot wait for them.
+        if (error.code() == ErrorCode::ContractViolation)
+            return shadersNotReady();
+        using namespace lichtfeld::Strings;
+        std::string message =
+            error.code() != ErrorCode::Cancelled
+                ? LOCF(Runtime::EXPORT_SHADER_UNAVAILABLE, std::string(error.user_message()))
+                : LOC(stop.stop_requested() ? Runtime::EXPORT_CANCELLED : Runtime::EXPORT_STOPPED);
+        return make_error(ErrorInit{.code = error.code(),
+                                    .domain = ErrorDomain::Rendering,
+                                    .user_message = std::move(message),
+                                    .detection = LFS_SOURCE_SITE_CURRENT()});
+    }
+
+    Error RenderingManager::shadersNotReady() {
+        return make_error(ErrorInit{.code = ErrorCode::FailedPrecondition,
+                                    .domain = ErrorDomain::Rendering,
+                                    .user_message = LOC(lichtfeld::Strings::Runtime::EXPORT_SHADER_NOT_READY),
+                                    .detection = LFS_SOURCE_SITE_CURRENT()});
+    }
+
+    RenderingManager::SplatMotion RenderingManager::displayedSplatMotion() const {
+        if (display_record_ && display_record_->custom)
+            return SplatMotion::CustomEffect;
+        if (sequencer_custom_reveal_ ||
+            (sequencer_reveal_ &&
+             lfs::sequencer::revealMovesSplats(static_cast<lfs::sequencer::RevealEffect>(sequencer_reveal_->effect))))
+            return SplatMotion::Reveal;
+        return SplatMotion::None;
     }
 
     void RenderingManager::notifyAsyncLodResultsReady() {
@@ -649,6 +834,10 @@ namespace lfs::vis {
         }
     }
 
+#if !LFS_GRAPHICS_VULKAN
+    void RenderingManager::clearVulkanMeshFrames() {}
+#endif
+
     void RenderingManager::clearViewportImageState(ViewRenderState& view, const glm::ivec2 size,
                                                    const bool flip_y,
                                                    const glm::ivec2 alloc_size) {
@@ -665,6 +854,10 @@ namespace lfs::vis {
     }
 
     void RenderingManager::releaseSceneRenderResources() {
+        if (shader_service_)
+            shader_service_->observeDisplay({});
+        display_record_.reset();
+        live_programs_.reset();
         invalidateGTComparisonImageCache(state());
         dropViewStates();
         invalidatePointCloudData();
@@ -862,6 +1055,65 @@ namespace lfs::vis {
         return std::max(0.0, std::chrono::duration<double>(due - std::chrono::steady_clock::now()).count());
     }
 
+    lfs::Result<void> RenderingManager::updateSettingsFromUser(
+        const RenderSettings& new_settings, const SceneUpscalerPresetUpdate preset_update) {
+        if (auto result = validateSettingsFromUser(new_settings); !result)
+            return result;
+        const auto previous = getSettings();
+        const bool orthographic_selected = new_settings.orthographic && !previous.orthographic &&
+                                           previous.equirectangular;
+        if (new_settings.orthographic && new_settings.equirectangular) {
+            auto projection_settings = new_settings;
+            if (orthographic_selected)
+                projection_settings.equirectangular = false;
+            else
+                projection_settings.orthographic = false;
+            updateSettings(projection_settings, DirtyFlag::ALL, preset_update);
+        } else {
+            updateSettings(new_settings, DirtyFlag::ALL, preset_update);
+        }
+        return {};
+    }
+
+    lfs::Result<void> RenderingManager::validateSettingsFromUser(const RenderSettings& new_settings) const {
+        bool validate_environment = false;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            validate_environment = settings_.environment_map_path != new_settings.environment_map_path ||
+                                   (settings_.environment_mode != new_settings.environment_mode &&
+                                    new_settings.environment_mode == EnvironmentBackgroundMode::Equirectangular);
+        }
+        if (validate_environment) {
+            const auto path = core::utf8_to_path(new_settings.environment_map_path);
+            if (const auto result = validateEnvironmentMapForUser(path); !result)
+                return result;
+        }
+        return {};
+    }
+
+    void RenderingManager::restoreSettingsFromProject(const RenderSettings& settings) {
+        if (settings.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
+            (void)validateEnvironmentMapForUser(
+                core::utf8_to_path(settings.environment_map_path));
+        }
+        updateSettings(settings);
+    }
+
+    bool RenderingManager::setViewportRenderMode(std::string_view mode) {
+        if (mode != "splats" && mode != "points" && mode != "rings" && mode != "centers")
+            return false;
+        auto settings = getSettings();
+        const bool points = mode == "points";
+        const bool changed = settings.point_cloud_mode != points;
+        settings.point_cloud_mode = points;
+        settings.show_rings = mode == "rings";
+        settings.show_center_markers = mode == "centers";
+        updateSettings(settings, changed && points ? DirtyFlag::ALL : DirtyFlag::SELECTION);
+        if (auto* viewer = python::get_visualizer())
+            viewer->projectMarkSessionChapterCommitted("VIEW");
+        return true;
+    }
+
     void RenderingManager::updateSettings(const RenderSettings& new_settings) {
         updateSettings(new_settings, DirtyFlag::ALL);
     }
@@ -879,6 +1131,12 @@ namespace lfs::vis {
             return false;
         auto& target_state = viewState(target_view);
         RenderSettings sanitized_settings = new_settings;
+        const bool conflicting_projection = sanitized_settings.equirectangular &&
+                                            sanitized_settings.orthographic;
+        if (conflicting_projection) {
+            sanitized_settings.orthographic = false;
+            enforceProjectionBackend(sanitized_settings);
+        }
         if (const auto requested = sceneUpscalerBackendFromId(sanitized_settings.scene_upscaler);
             requested && !sceneUpscalerBackendAvailable(*requested)) {
             std::string previous_backend_id;
@@ -977,7 +1235,12 @@ namespace lfs::vis {
             const float previous_depth_max_z = settings.depth_filter_max.z;
             const auto previous_backend = settings.raster_backend;
             const bool previous_gut = settings.gut;
+            if (settings.environment_map_path != sanitized_settings.environment_map_path)
+                environment_map_path_ = std::make_shared<const std::filesystem::path>(sanitized_settings.environment_map_path);
             settings = sanitized_settings;
+            settings.transparency_mode = static_cast<lfs::rendering::GaussianTransparencyMode>(
+                std::clamp(static_cast<int>(settings.transparency_mode), 0, 2));
+            settings.stochastic_max_frames = std::clamp(settings.stochastic_max_frames, 1, 1024);
             const bool gut_toggle_only = settings.raster_backend == previous_backend &&
                                          settings.gut != previous_gut;
             settings.raster_backend = gut_toggle_only
@@ -1015,7 +1278,7 @@ namespace lfs::vis {
                 return false;
             settings_ = settings.scene();
             if (scene_changed)
-                markDirty(dirty_flags, lfs::vis::FrameReason::SceneChange);
+                markDirty(dirty_flags, lfs::vis::FrameReason::SettingsChange);
             else
                 markViewDirty(target_view, dirty_flags, FrameReason::SettingsChange);
             break;
@@ -1049,6 +1312,8 @@ namespace lfs::vis {
     }
 
     void RenderingManager::storeActiveSettingsLocked(const RenderSettings& settings) {
+        if (settings_.environment_map_path != settings.environment_map_path)
+            environment_map_path_ = std::make_shared<const std::filesystem::path>(settings.environment_map_path);
         settings_ = settings.scene();
         view_source_.editViewSettings(view_source_.activeView(), [&](ViewSettings& view) { view = settings.view(); });
     }
@@ -1136,6 +1401,8 @@ namespace lfs::vis {
                                        : 100.0f;
         }
         settings.orthographic = enabled;
+        if (enabled)
+            settings.equirectangular = false;
         updateSettings(settings, DirtyFlag::CAMERA);
     }
 
@@ -1439,9 +1706,15 @@ namespace lfs::vis {
         }
 
         auto* const trainer_mgr = scene_manager->getTrainerManager();
-        if (!trainer_mgr || !trainer_mgr->getTrainer()) {
+        if (!trainer_mgr) {
             return;
         }
+#if LFS_BUILD_TRAINER
+        const auto* const trainer = trainer_mgr->getTrainer();
+        const bool training_session_initialized = trainer && trainer->isInitialized();
+#else
+        constexpr bool training_session_initialized = false;
+#endif
 
         const auto settings = settingsForView(view);
         if (!splitViewUsesGTComparison(settings.split_view_mode) ||
@@ -1455,6 +1728,17 @@ namespace lfs::vis {
         }
 
         const int current_iteration = trainer_mgr->getCurrentIteration();
+        if (!training_session_initialized) {
+            const std::optional<AppStore::CameraMetrics> unavailable =
+                AppStore::CameraMetrics::unavailable(current_camera_id, current_iteration, false);
+            if (app_store().camera_metrics.get() != unavailable) {
+                invalidateCameraMetricsRequests(true);
+                app_store().camera_metrics.set(unavailable);
+                markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
+            }
+            return;
+        }
+
         const bool include_ssim =
             settings.camera_metrics_mode == RenderSettings::CameraMetricsMode::PSNRSSIM;
         const auto now = std::chrono::steady_clock::now();
@@ -1606,6 +1890,10 @@ namespace lfs::vis {
                         app_metrics = toAppCameraMetrics(*metrics);
                     } else {
                         latest_camera_metrics_.reset();
+                        app_metrics = AppStore::CameraMetrics::unavailable(
+                            request.camera_id,
+                            request.iteration,
+                            request.trainer_manager->hasInitializedTrainer());
                     }
                     last_camera_metrics_refresh_time_ = std::chrono::steady_clock::now();
                     applied = true;

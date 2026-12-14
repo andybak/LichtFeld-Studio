@@ -14,9 +14,11 @@
 #include "core/event_bridge/command_center_bridge.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
+#include "core/gpu_device_info.hpp"
 #include "core/image_loader.hpp"
 #include "core/legacy_settings_migration.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/pinned_memory_allocator.hpp"
@@ -50,7 +52,9 @@
 #include "gui/gpu_memory_query.hpp"
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
+#include "io/loaders/missing_dataset_images.hpp"
 #include "io/video/video_encoder.hpp"
+#include "io/video/video_export_schedule.hpp"
 #include "mcp/mcp_http_server.hpp"
 #include "mcp/mcp_tools.hpp"
 #include "preprocessing/preprocess.hpp"
@@ -65,7 +69,7 @@
 #include "visualizer/input/input_bindings.hpp"
 #include "visualizer/preferences.hpp"
 #include "window/graphics_context.hpp"
-#include <cmath>
+#include <algorithm>
 #include <condition_variable>
 #if LFS_HAS_CUDA
 #include <cuda_runtime.h>
@@ -91,6 +95,32 @@
 #endif
 
 namespace lfs::app {
+
+    std::optional<core::nn::WeightFile> prepare_lpips_weights(const bool allow_download) {
+        const auto custom = core::environment::value("LFS_LPIPS_WEIGHTS");
+        auto result = custom ? core::nn::WeightFile::open(core::utf8_to_path(*custom))
+                             : lfs::preprocessing::ensure_lpips_weights(allow_download);
+        if (result)
+            return std::move(*result);
+        LOG_WARN("LPIPS unavailable: {}", result.error().detail());
+        return std::nullopt;
+    }
+
+    void install_image_loader(const bool use_cpu_memory) {
+        // On Windows lfs_io is linked into both the exe and lfs_visualizer.dll, each with its own CacheLoader
+        // singleton; the callback runs in the exe, so the exe's copy must exist before it is invoked.
+        lfs::io::CacheLoader::getInstance(use_cpu_memory);
+        lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
+            return lfs::io::CacheLoader::getInstance().load_cached_image(
+                p.path,
+                {.resize_factor = p.resize_factor,
+                 .max_width = p.max_width,
+                 .cuda_stream = p.stream,
+                 .output_uint8 = p.output_uint8,
+                 .skip_blob_cache = p.skip_blob_cache,
+                 .mask_grayscale = p.mask_grayscale});
+        });
+    }
 
     namespace {
 
@@ -144,7 +174,8 @@ namespace lfs::app {
         [[nodiscard]] lfs::Error training_project_error(
             const lfs::ErrorCode code,
             std::string detail,
-            const lfs::core::SourceSite source) {
+            const lfs::core::SourceSite source,
+            lfs::SmallFields fields = {}) {
             return lfs::make_error(lfs::ErrorInit{
                 .code = code,
                 .domain = lfs::ErrorDomain::App,
@@ -152,17 +183,8 @@ namespace lfs::app {
                     "The training project could not be restored.",
                 .detail = std::move(detail),
                 .detection = source,
+                .fields = std::move(fields),
             });
-        }
-
-        std::optional<std::filesystem::path> prepare_lpips_weights(const bool allow_download) {
-            if (const auto path = core::environment::value("LFS_LPIPS_WEIGHTS"))
-                return core::utf8_to_path(*path);
-            auto result = lfs::preprocessing::ensure_lpips_weights(allow_download);
-            if (result)
-                return std::move(*result);
-            LOG_WARN("LPIPS unavailable: {}", result.error().detail());
-            return std::nullopt;
         }
 
         // --data-path may name an untrained .licht. Resolve its dataset, the
@@ -218,7 +240,7 @@ namespace lfs::app {
                 auto external = io::project::resolve_path_reference(
                     document->references(), path.parent_path(),
                     **dataset_ref);
-                if (external && std::filesystem::is_directory(*external)) {
+                if (external && lfs::core::native_fs::is_directory(*external)) {
                     dataset_root = std::move(*external);
                 }
             }
@@ -254,12 +276,41 @@ namespace lfs::app {
                     LFS_SOURCE_SITE_CURRENT()));
             }
 
+            if (!params.init_path) {
+                auto initialization = document->project().training_initialization();
+                if (!initialization) {
+                    return lfs::Status::failure(std::move(initialization).error());
+                }
+                if (*initialization && (*initialization)->init_reference_uuid) {
+                    const auto& uuid = *(*initialization)->init_reference_uuid;
+                    const auto init_path = io::project::resolve_path_reference(
+                        document->references(), path.parent_path(), uuid);
+                    std::error_code error;
+                    if (init_path && core::native_fs::is_regular_file(*init_path, error)) {
+                        params.init_path = core::path_to_utf8(*init_path);
+                    } else {
+                        LOG_WARN("Training initialization file '{}' is unavailable; using the dataset point cloud.",
+                                 init_path ? core::path_to_utf8(*init_path) : uuid.to_string());
+                    }
+                }
+            }
+
             // Without -o, exports land beside the project.
             if (!params.dataset.output_path_explicit)
                 params.dataset.output_path = path.parent_path();
             io::project::adopt_project_training_parameters(
                 params, std::move(*snapshot), std::move(*dataset_root),
-                std::move(images_folder));
+                std::move(images_folder), document->references(), path.parent_path());
+            // The dataset load disables these cameras again, matched by uid
+            // as for a checkpoint's disabled cameras.
+            auto disabled = io::project::disabled_camera_uids(document->scene_graph());
+            if (!disabled) {
+                return lfs::Status::failure(
+                    std::move(disabled).error().with_context(
+                        "read training project cameras",
+                        LFS_SOURCE_SITE_CURRENT()));
+            }
+            params.disabled_camera_uids = std::move(*disabled);
             // dataset_project stays set: it is the save destination unless
             // -o redirects the result, exactly like --resume.
             LOG_INFO(
@@ -306,7 +357,7 @@ namespace lfs::app {
             if (checkpoint_params.dataset.data_path.empty()) {
                 return std::unexpected("Checkpoint has no dataset path and none provided via --data-path");
             }
-            if (!std::filesystem::exists(checkpoint_params.dataset.data_path)) {
+            if (!lfs::core::native_fs::exists(checkpoint_params.dataset.data_path)) {
                 return std::unexpected(std::format("Dataset path does not exist: {}", core::path_to_utf8(checkpoint_params.dataset.data_path)));
             }
 
@@ -314,6 +365,7 @@ namespace lfs::app {
                 return std::unexpected(std::format("Dataset validation failed: {}", result.error()));
             }
 
+            checkpoint_params.resume_checkpoint = *params.resume_checkpoint;
             if (const auto result = training::loadTrainingDataIntoScene(checkpoint_params, scene); !result) {
                 return std::unexpected(std::format("Failed to load training data: {}", result.error()));
             }
@@ -337,7 +389,6 @@ namespace lfs::app {
             }
             scene.setTrainingModelNode(model_id);
 
-            checkpoint_params.resume_checkpoint = *params.resume_checkpoint;
             return checkpoint_params;
         }
 
@@ -500,6 +551,8 @@ namespace lfs::app {
                 std::move(**parsed_params);
             const auto checkpoint_dataset_path =
                 checkpoint_params.dataset.data_path;
+            checkpoint_params.dataset.images = core::path_to_generic_utf8(core::path_from_source_format(
+                core::utf8_to_path(checkpoint_params.dataset.images), checkpoint_dataset_path));
             const auto checkpoint_images_folder =
                 checkpoint_params.dataset.images;
 
@@ -507,7 +560,7 @@ namespace lfs::app {
             // still denotes the checkpoint's dataset (including path aliases).
             std::error_code dataset_error;
             const bool same_dataset = cli_params.dataset.data_path.empty() ||
-                                      std::filesystem::equivalent(
+                                      lfs::core::native_fs::equivalent(
                                           cli_params.dataset.data_path,
                                           checkpoint_params.dataset.data_path, dataset_error);
             const auto snapshot_source_path = same_dataset
@@ -522,11 +575,11 @@ namespace lfs::app {
                     dataset_ref && *dataset_ref) {
                     auto external = io::project::resolve_path_reference(
                         recovery_document.document().references(), path.parent_path(), **dataset_ref);
-                    if (external && std::filesystem::is_directory(*external)) {
+                    if (external && lfs::core::native_fs::is_directory(*external)) {
                         resolved_dataset = std::move(*external);
                     }
                 }
-                if (!resolved_dataset && std::filesystem::is_directory(checkpoint_dataset_path)) {
+                if (!resolved_dataset && lfs::core::native_fs::is_directory(checkpoint_dataset_path)) {
                     resolved_dataset = checkpoint_dataset_path;
                 }
                 if (!resolved_dataset) {
@@ -570,6 +623,8 @@ namespace lfs::app {
             }
             checkpoint_params.optimization.headless =
                 cli_params.optimization.headless;
+            checkpoint_params.optimization.perf_bench = cli_params.optimization.perf_bench;
+            checkpoint_params.optimization.perf_bench_warmup = cli_params.optimization.perf_bench_warmup;
             checkpoint_params.optimization.auto_train =
                 cli_params.optimization.auto_train;
             checkpoint_params.optimization.no_splash =
@@ -627,16 +682,24 @@ namespace lfs::app {
             }
             if (images_folder_changed) {
                 scene.rebaseCameraAssetPaths(
-                    checkpoint_params.dataset.data_path / checkpoint_images_folder,
-                    checkpoint_params.dataset.data_path / checkpoint_params.dataset.images);
+                    checkpoint_params.dataset.data_path / core::utf8_to_path(checkpoint_images_folder),
+                    checkpoint_params.dataset.data_path / core::utf8_to_path(checkpoint_params.dataset.images));
             }
             if (dataset_root_changed || images_folder_changed) {
                 const auto missing_images = scene.revalidateCameraImagePresence();
                 if (!missing_images.empty()) {
+                    std::vector<std::string> missing_paths;
+                    for (const auto& camera : scene.getAllCameras()) {
+                        if (!camera->has_image() && !camera->image_path().empty())
+                            missing_paths.push_back(core::path_to_utf8(camera->image_path()));
+                    }
+                    lfs::SmallFields fields;
+                    fields.add("missing_count", static_cast<std::int64_t>(missing_images.size()));
+                    fields.add("examples", io::join_missing_dataset_image_examples(missing_paths));
                     return training_project_error(
                         lfs::ErrorCode::InvalidArgument,
                         "The supplied dataset is not compatible with the resumed project's cameras",
-                        LFS_SOURCE_SITE_CURRENT());
+                        LFS_SOURCE_SITE_CURRENT(), std::move(fields));
                 }
             }
             if (checkpoint_params.optimization.mask_mode != core::param::MaskMode::None) {
@@ -765,7 +828,9 @@ namespace lfs::app {
 
                 auto manager = std::make_shared<vis::TrainerManager>();
                 manager->set_evaluation_weights_preparer(
-                    prepare_lpips_weights);
+                    [no_download = params->no_download](const bool allow_download) {
+                        return prepare_lpips_weights(allow_download && !no_download);
+                    });
                 {
                     const auto& effective_params =
                         checkpoint_params
@@ -1047,7 +1112,7 @@ namespace lfs::app {
                     auto trainer =
                         std::move(installed->trainer);
                     if (project->params.optimization.enable_eval)
-                        trainer->set_lpips_weights_path(prepare_lpips_weights(!params->no_download));
+                        trainer->set_lpips_weights_preparer([allow_download = !params->no_download] { return prepare_lpips_weights(allow_download); });
                     training::grant_headless_project_saves(
                         *trainer, project->params,
                         headless_project_save_destination(
@@ -1113,7 +1178,7 @@ namespace lfs::app {
                     // initialize() already loads resume_checkpoint and propagates errors.
                     LOG_INFO("Resumed from iteration {}", trainer->get_current_iteration());
                     if (ckpt_params_result->optimization.enable_eval)
-                        trainer->set_lpips_weights_path(prepare_lpips_weights(!params->no_download));
+                        trainer->set_lpips_weights_preparer([allow_download = !params->no_download] { return prepare_lpips_weights(allow_download); });
 
                     core::Tensor::trim_memory_pool();
 
@@ -1157,7 +1222,7 @@ namespace lfs::app {
                         return 1;
                     }
                     if (params->optimization.enable_eval)
-                        trainer->set_lpips_weights_path(prepare_lpips_weights(!params->no_download));
+                        trainer->set_lpips_weights_preparer([allow_download = !params->no_download] { return prepare_lpips_weights(allow_download); });
                     training::grant_headless_project_saves(
                         *trainer, *params,
                         headless_dataset_project_destination(*params),
@@ -1260,7 +1325,7 @@ namespace lfs::app {
                 model.set_active_sh_degree(model.get_max_sh_degree());
             }
 
-            trainer->set_lpips_weights_path(prepare_lpips_weights(!params->no_download));
+            trainer->set_lpips_weights_preparer([allow_download = !params->no_download] { return prepare_lpips_weights(allow_download); });
             core::Tensor::trim_memory_pool();
             const auto result = trainer->evaluate_current_model();
             trainer->shutdown();
@@ -1295,7 +1360,7 @@ namespace lfs::app {
             // Pipeline creation does not read the scene. Overlap it with the load.
             auto loading = std::async(std::launch::async, [&]() -> std::expected<std::shared_ptr<core::SplatData>, std::string> {
                 std::shared_ptr<core::SplatData> model;
-                const auto load_ext = cfg.load_path.extension().string();
+                const auto load_ext = lfs::core::path_to_utf8(cfg.load_path.extension());
                 if (load_ext == ".resume") {
                     auto splat_result = core::load_checkpoint_splat_data(cfg.load_path);
                     if (!splat_result) {
@@ -1364,7 +1429,7 @@ namespace lfs::app {
             const float duration = timeline.clipDuration();
             const std::vector<glm::mat4> model_transforms{
                 rendering::DATA_TO_VISUALIZER_WORLD_AXES_4};
-            const int total_frames = static_cast<int>(std::ceil(duration * cfg.fps)) + 1;
+            const int total_frames = lfs::io::video::videoExportFrameCount(duration, cfg.fps);
             LOG_INFO("Rendering {} frame(s) ({:.2f}s @ {}fps) from {} to {}",
                      total_frames, duration, cfg.fps,
                      core::path_to_utf8(cfg.camera_path), core::path_to_utf8(cfg.output_path));
@@ -1372,7 +1437,7 @@ namespace lfs::app {
             vis::RenderTargetRegistry targets;
             const auto target = targets.allocate();
             for (int frame = 0; frame < total_frames; ++frame) {
-                const float t = std::min(static_cast<float>(frame) / static_cast<float>(cfg.fps), duration);
+                const float t = lfs::io::video::videoExportSampleTime(frame, cfg.fps);
                 const auto cam_state = timeline.evaluate(t);
 
                 rendering::ViewportRenderRequest request;
@@ -1481,8 +1546,6 @@ namespace lfs::app {
 #if LFS_HAS_CUDA
         if (lfs::core::configured_gpu_backend() == lfs::core::GpuBackend::Vulkan) {
             if (lfs::core::gpu_backend_available(lfs::core::GpuBackend::Vulkan)) {
-                // Training has no Vulkan kernels yet. Let startup reach
-                // Trainer::initialize, which names the missing families.
                 return true;
             }
             reportFatalStartupError(
@@ -1493,10 +1556,24 @@ namespace lfs::app {
         }
         const bool cuda_usable =
             lfs::core::gpu_backend_available(lfs::core::GpuBackend::CUDA);
-        const bool vulkan_usable =
-            lfs::core::gpu_backend_available(lfs::core::GpuBackend::Vulkan);
-        switch (decide_gpu_preflight(viewer_only, cuda_usable, vulkan_usable)) {
-        case GpuPreflightDecision::UseVulkanViewer: {
+        // A usable CUDA session must not initialize a saved, inactive Vulkan
+        // adapter merely to check a fallback it does not need.
+        const auto vulkan_usable = [] {
+            return lfs::core::gpu_backend_available(lfs::core::GpuBackend::Vulkan);
+        };
+        const bool explicit_cuda = lfs::vis::gpuStartupBackendRequest() == lfs::core::GpuBackend::CUDA;
+        bool nvidia_present = false;
+        if (!cuda_usable) {
+            const auto hardware = lfs::core::enumerate_vulkan_hardware();
+            nvidia_present = std::ranges::any_of(hardware, [](const auto& device) {
+                return device.vendor_id == 0x10de && !device.software;
+            });
+        }
+        // A CUDA-capable computer with a broken driver is not a Vulkan-only
+        // computer. Preserve the actionable failure and the user's request.
+        const bool may_fallback = !cuda_usable && !explicit_cuda && !nvidia_present;
+        switch (decide_gpu_preflight(viewer_only, cuda_usable, may_fallback && vulkan_usable(), explicit_cuda, nvidia_present)) {
+        case GpuPreflightDecision::UseVulkan: {
             const lfs::Status backend = lfs::core::set_default_gpu_backend(
                 lfs::core::GpuBackend::Vulkan);
             if (!backend.has_value()) {
@@ -1508,16 +1585,19 @@ namespace lfs::app {
                     show_dialog);
                 return false;
             }
-            LOG_WARN("No usable NVIDIA GPU: training is unavailable, the viewer runs on the "
-                     "Vulkan tensor backend");
+            LOG_WARN("GPU fallback: requested=Auto, effective=Vulkan, reason=no CUDA GPU detected; viewer and training use Vulkan");
             return true;
         }
         case GpuPreflightDecision::Fatal:
             reportFatalStartupError(
                 "LichtFeld Studio - No usable GPU",
-                std::format("No usable NVIDIA GPU found. LichtFeld Studio requires an "
-                            "NVIDIA GPU with compute capability {}.{} or newer.{}",
-                            LFS_MIN_SM / 10, LFS_MIN_SM % 10, kMinGpuHint),
+                std::format("CUDA is unavailable{}. LichtFeld Studio requires an NVIDIA GPU with compute capability {}.{} or newer.{} "
+                            "For NVIDIA hardware, install or update the NVIDIA driver (570 or newer; CUDA 12.8 required). "
+                            "{}",
+                            nvidia_present ? " on the detected NVIDIA GPU" : "",
+                            LFS_MIN_SM / 10, LFS_MIN_SM % 10, kMinGpuHint,
+                            nvidia_present ? "To use Vulkan instead, select it explicitly in Hardware & GPUs."
+                                           : "To use another GPU, select Auto or Vulkan in Hardware & GPUs."),
                 show_dialog);
             return false;
         case GpuPreflightDecision::UseCuda:
@@ -1526,7 +1606,10 @@ namespace lfs::app {
 
         const auto info = lfs::core::check_cuda_version();
         if (info.query_failed) {
-            LOG_WARN("Failed to query CUDA driver version");
+            reportFatalStartupError("LichtFeld Studio - CUDA driver query failed",
+                                    "Could not query the NVIDIA CUDA driver. Install or update the NVIDIA driver (570 or newer; CUDA 12.8 required).",
+                                    show_dialog);
+            return false;
         } else {
             LOG_INFO("CUDA driver version: {}.{}", info.major, info.minor);
             if (!info.supported) {
@@ -1541,7 +1624,7 @@ namespace lfs::app {
         }
 
         cudaDeviceProp prop{};
-        if (const cudaError_t err = cudaGetDeviceProperties(&prop, 0); err != cudaSuccess) {
+        if (const cudaError_t err = cudaGetDeviceProperties(&prop, lfs::core::selected_cuda_device()); err != cudaSuccess) {
             reportFatalStartupError(
                 "LichtFeld Studio - No usable GPU",
                 std::format("No usable NVIDIA GPU found ({}). LichtFeld Studio requires an "
@@ -1564,11 +1647,10 @@ namespace lfs::app {
                 show_dialog);
             return false;
         }
+        lfs::core::activate_selected_cuda_device();
         return true;
 #else
         if (lfs::core::gpu_backend_available(lfs::core::GpuBackend::Vulkan)) {
-            // Training has no Vulkan kernels yet. Let startup reach
-            // Trainer::initialize, which names the missing families.
             return true;
         }
         reportFatalStartupError(
@@ -1589,6 +1671,7 @@ namespace lfs::app {
 
         void warmupCudaAsync() {
             cudaWarmupFuture() = std::async(std::launch::async, [] {
+                lfs::core::activate_selected_cuda_device();
                 auto& profiler = lfs::diagnostics::VramProfiler::instance();
                 // NVML is intentionally first touched here, after the window
                 // has been made visible. The primary context already exists
@@ -1771,15 +1854,17 @@ namespace lfs::app {
 
             viewer->setParameters(*params);
             viewer->set_evaluation_weights_preparer(
-                prepare_lpips_weights);
+                [no_download = params->no_download](const bool allow_download) {
+                    return prepare_lpips_weights(allow_download && !no_download);
+                });
 
             for (const auto& vp : params->view_paths) {
-                if (!std::filesystem::exists(vp)) {
+                if (!lfs::core::native_fs::exists(vp)) {
                     LOG_ERROR("File not found: {}", lfs::core::path_to_utf8(vp));
                     return 1;
                 }
             }
-            if (!params->dataset.data_path.empty() && !std::filesystem::exists(params->dataset.data_path)) {
+            if (!params->dataset.data_path.empty() && !lfs::core::native_fs::exists(params->dataset.data_path)) {
                 LOG_ERROR("Dataset not found: {}", lfs::core::path_to_utf8(params->dataset.data_path));
                 return 1;
             }
@@ -1908,22 +1993,7 @@ namespace lfs::app {
     } // namespace
 
     int Application::run(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
-        // Pre-initialize CacheLoader for the exe module.
-        // On Windows, lfs_io (static lib) is linked into both the exe and
-        // lfs_visualizer.dll, giving each its own CacheLoader singleton.
-        // The callback below executes in the exe's context, so the exe's
-        // copy must be initialized before it is invoked.
-        lfs::io::CacheLoader::getInstance(params->dataset.loading_params.use_cpu_memory);
-
-        lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
-            return lfs::io::CacheLoader::getInstance().load_cached_image(
-                p.path,
-                {.resize_factor = p.resize_factor,
-                 .max_width = p.max_width,
-                 .cuda_stream = p.stream,
-                 .output_uint8 = p.output_uint8,
-                 .skip_blob_cache = p.skip_blob_cache});
-        });
+        install_image_loader(params->dataset.loading_params.use_cpu_memory);
 
         if (params->render_path) {
             const int result = runHeadlessRender(std::move(params));

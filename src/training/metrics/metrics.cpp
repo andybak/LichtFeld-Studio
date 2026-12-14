@@ -3,13 +3,17 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "metrics.hpp"
+#include "../noise_infill.hpp"
+#include "core/camera_views.hpp"
 #include "core/events.hpp"
 #include "core/gpu_device_runtime.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
+#include "core/scene.hpp"
 #include "core/shared_image_ops.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor_backend.hpp"
@@ -17,6 +21,7 @@
 #include "core/tensor_image.hpp"
 #include "core/tensor_label.hpp"
 #include "core/tensor_upload.hpp"
+#include "eval_image_labels.hpp"
 #include "eval_mask.hpp"
 #include "flip.hpp"
 #include "io/filesystem_utils.hpp"
@@ -27,6 +32,7 @@
 #include "lfs/training/ops/gsplat_services.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "mesh_mask.hpp"
+#include "training/components/calibration_correction.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -40,6 +46,7 @@
 #include <iterator>
 #include <limits>
 #include <numeric>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -174,19 +181,10 @@ namespace lfs::training {
             }
         };
 
-        std::unique_ptr<lfs::io::PipelinedImageLoader> make_eval_image_loader(
-            const lfs::core::param::TrainingParameters& params) {
-            lfs::io::PipelinedLoaderConfig config;
-            config.backend = lfs::core::default_gpu_backend();
-            config.jpeg_batch_size = 1;
-            config.prefetch_count = 1;
-            config.output_queue_size = 1;
-            config.decode_frame_ring_capacity = 2;
-            config.decoder_pool_size = 1;
-            config.io_threads = 1;
-            config.cold_process_threads = 1;
-            config.use_16bit_color = params.dataset.loading_params.use_16bit_color;
-            return std::make_unique<lfs::io::PipelinedImageLoader>(config);
+        bool score_distorted_grid(const lfs::core::Camera& camera,
+                                  const lfs::core::param::TrainingParameters& params) {
+            return params.optimization.eval_space == lfs::core::param::EvalSpace::Distorted &&
+                   !is_view(camera.undistort_params());
         }
 
         lfs::io::LoadParams evaluation_load_params(const lfs::core::Camera& camera,
@@ -205,11 +203,42 @@ namespace lfs::training {
             load_params.decode_float = !exact_uint8;
             load_params.skip_blob_cache = true;
             if (params.optimization.undistort && camera.is_undistort_prepared() &&
-                params.optimization.eval_space == lfs::core::param::EvalSpace::Undistorted)
+                !score_distorted_grid(camera, params))
                 load_params.undistort = &camera.undistort_params();
             return load_params;
         }
     } // namespace
+
+    std::unique_ptr<lfs::io::PipelinedImageLoader> make_eval_image_loader(
+        const lfs::core::param::TrainingParameters& params) {
+        lfs::io::PipelinedLoaderConfig config;
+        config.backend = lfs::core::default_gpu_backend();
+        config.jpeg_batch_size = 1;
+        config.prefetch_count = 1;
+        config.output_queue_size = 1;
+        config.decode_frame_ring_capacity = 2;
+        config.decoder_pool_size = 1;
+        config.io_threads = 1;
+        config.cold_process_threads = 1;
+        config.use_16bit_color = params.dataset.loading_params.use_16bit_color;
+        return std::make_unique<lfs::io::PipelinedImageLoader>(config);
+    }
+
+    lfs::io::LoadParams evaluation_load_params_like_reference(const std::filesystem::path& path,
+                                                              const lfs::core::Camera& camera,
+                                                              const lfs::core::param::TrainingParameters& params,
+                                                              const bool undistort) {
+        auto load_params = evaluation_load_params(camera, params);
+        if (!undistort)
+            load_params.undistort = nullptr;
+        if (load_params.output_uint8 &&
+            evaluation_bit_depth(path, lfs::core::param::EvalBitDepth::Auto) != 8) {
+            load_params.output_uint8 = false;
+            load_params.decode_16bit = true;
+            load_params.decode_float = true;
+        }
+        return load_params;
+    }
 
     lfs::core::Tensor image_for_metrics_and_save(const lfs::core::Tensor& image) {
         if (image.device() == lfs::core::Device::GPU && image.dtype() == lfs::core::DataType::Float32) {
@@ -303,6 +332,12 @@ namespace lfs::training {
 
     float SSIM::compute(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
                         const lfs::core::Tensor& mask) {
+        return compute_impl(pred, target, mask, true);
+    }
+
+    float SSIM::compute_impl(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
+                             const lfs::core::Tensor& mask, const bool normalize_windows,
+                             lfs::core::Tensor* const shared_map) {
         if (pred.shape() != target.shape()) {
             throw std::runtime_error("SSIM: prediction and target must have the same shape");
         }
@@ -314,7 +349,7 @@ namespace lfs::training {
             }
             ops_ = training_ops(backend).photometric;
         }
-        if (ops_ == nullptr || ops_->metric == nullptr || ops_->create == nullptr) {
+        if (ops_ == nullptr || ops_->metric == nullptr || ops_->masked_metric_map == nullptr || ops_->create == nullptr) {
             throw std::runtime_error("SSIM: photometric ops are unavailable");
         }
         if (!saved_.backend) {
@@ -322,14 +357,29 @@ namespace lfs::training {
         }
 
         if (mask.is_valid()) {
-            // Match masked training semantics: no valid-padding crop, masked mean over all pixels.
+            // Ordinary masks exclude samples from each window as well as its center.
             const auto layout = get_layout_info(pred, "SSIM");
-            const auto mask_f = mask_as_float01(mask);
+            const auto mask_f = (mask.dtype() == lfs::core::DataType::UInt8 ||
+                                 mask.dtype() == lfs::core::DataType::Bool)
+                                    ? mask.to(lfs::core::DataType::Float32).clamp(0.0f, 1.0f)
+                                    : mask;
             validate_mask_shape_or_throw(mask_f, layout, "SSIM");
             const float mask_sum = get_non_empty_mask_sum_or_throw(mask_f, "SSIM");
 
-            (void)ops_->metric(saved_, pred, target, true, false);
-            auto ssim_map = saved_.ssim_map;
+            lfs::core::Tensor ssim_map;
+            if (normalize_windows) {
+                ssim_map = ops_->masked_metric_map(pred, target, mask);
+            } else if (shared_map && shared_map->is_valid()) {
+                ssim_map = *shared_map;
+            } else {
+                (void)ops_->metric(saved_, pred, target, true, false);
+                ssim_map = saved_.ssim_map;
+                if (shared_map) {
+                    // PhotoSaved::ssim_map is a reused workspace. Own the copy before another set scores.
+                    ssim_map = ssim_map.clone();
+                    *shared_map = ssim_map;
+                }
+            }
             assert(ssim_map.ndim() == 4);
             assert(static_cast<int>(ssim_map.shape()[2]) == layout.h);
             assert(static_cast<int>(ssim_map.shape()[3]) == layout.w);
@@ -411,7 +461,7 @@ namespace lfs::training {
 
         void write_json_file(const std::filesystem::path& path, const nlohmann::json& document) {
             std::error_code ec;
-            std::filesystem::create_directories(path.parent_path(), ec);
+            lfs::core::native_fs::create_directories(path.parent_path(), ec);
             auto temp_path = path;
             temp_path += ".tmp";
             {
@@ -426,9 +476,40 @@ namespace lfs::training {
                     return;
                 }
             }
-            std::filesystem::rename(temp_path, path, ec);
+            lfs::core::native_fs::rename(temp_path, path, ec);
             if (ec)
                 LOG_WARN("Eval: failed to replace '{}': {}", lfs::core::path_to_utf8(path), ec.message());
+        }
+
+        void report_green_infill(const int iteration,
+                                 lfs::core::SplatData& model,
+                                 const size_t rows,
+                                 const CameraDataset& cameras,
+                                 const EvalMetrics& green,
+                                 const std::function<bool()>& on_view_boundary,
+                                 const lfs::core::param::TrainingParameters& params) {
+            LOG_INFO("Eval: with green inside the mesh: PSNR {:.4f}, SSIM {:.4f}, LPIPS {:.4f}", green.psnr, green.ssim,
+                     green.lpips.value_or(0.0f));
+            nlohmann::json document{{"iteration", iteration}, {"psnr", green.psnr}, {"ssim", green.ssim}, {"lpips", json_metric(green.lpips)}};
+            try {
+                // The surface opacity score renders with the pinhole rasterizer.
+                if (!params.optimization.gut) {
+                    const auto scored = surface_see_through(model, rows, cameras, params.optimization.mip_filter, on_view_boundary);
+                    if (!scored) {
+                        LOG_WARN("Eval: surface opacity not scored: stopped, or no view sees the inside of the mesh");
+                        write_json_file(params.dataset.output_path / std::format("green_infill_step_{}.json", iteration), document);
+                        return;
+                    }
+                    const double see_through = *scored;
+                    const double score = std::log(see_through + 1e-10) / std::log(1e-10);
+                    LOG_INFO("Eval: surface opacity {:.4f}: {:.3e} of the inside shows through the surface", score, see_through);
+                    document["see_through"] = see_through;
+                    document["surface_opacity"] = score;
+                }
+            } catch (const std::exception& e) {
+                LOG_WARN("Eval: surface opacity not scored ({})", e.what());
+            }
+            write_json_file(params.dataset.output_path / std::format("green_infill_step_{}.json", iteration), document);
         }
 
         [[nodiscard]] nlohmann::json read_json_object(const std::filesystem::path& path) {
@@ -446,16 +527,33 @@ namespace lfs::training {
         }
     } // namespace
 
+    namespace {
+        std::pair<lfs::core::Tensor, bool> select_ssim_evaluation_mask(
+            const lfs::core::Tensor& mask, const bool complete_windows_only,
+            const std::string_view camera_name) {
+            if (!complete_windows_only || !mask.is_valid())
+                return {mask, false};
+            auto complete_windows = lfs::training::erode_metrics_mask(mask, 5);
+            if (complete_windows.to(lfs::core::DataType::Float32).sum().item<float>() > 0.0f)
+                return {std::move(complete_windows), true};
+            LOG_WARN("Eval: camera '{}' has no complete SSIM window inside the evaluated pixels; SSIM includes partial windows",
+                     camera_name);
+            return {mask, false};
+        }
+    } // namespace
+
     lfs::core::Tensor ssim_evaluation_mask(const lfs::core::Tensor& mask, const bool complete_windows_only,
                                            const std::string_view camera_name) {
-        if (!complete_windows_only || !mask.is_valid())
-            return mask;
-        auto complete_windows = lfs::training::erode_metrics_mask(mask, 5);
-        if (complete_windows.to(lfs::core::DataType::Float32).sum().item<float>() > 0.0f)
-            return complete_windows;
-        LOG_WARN("Eval: camera '{}' has no complete SSIM window inside the evaluated pixels; SSIM includes partial windows",
-                 camera_name);
-        return mask;
+        return select_ssim_evaluation_mask(mask, complete_windows_only, camera_name).first;
+    }
+
+    float SSIM::compute_evaluation(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
+                                   const lfs::core::Tensor& mask, const bool complete_windows_only,
+                                   const std::string_view camera_name, lfs::core::Tensor* const shared_map) {
+        const auto [centers, complete] = select_ssim_evaluation_mask(mask, complete_windows_only, camera_name);
+        // Erosion selects centers, not sample support. These windows already
+        // exclude ignored input, so retain their original statistics exactly.
+        return compute_impl(pred, target, centers, !complete, shared_map);
     }
 
     lfs::Error evaluation_error(std::string detail, const lfs::core::SourceSite site) {
@@ -469,7 +567,7 @@ namespace lfs::training {
     }
 
     lfs::Result<EvaluationMesh> load_evaluation_mesh(
-        const std::filesystem::path& path, const std::array<float, 3>& training_origin, const bool invert) {
+        const std::filesystem::path& path, const std::array<float, 3>& training_origin) {
         lfs::io::LoadOptions options;
         options.mesh_geometry_only = true;
         auto loaded = lfs::io::Loader::create()->load(path, options);
@@ -501,8 +599,7 @@ namespace lfs::training {
         return EvaluationMesh{
             .vertices = (data.vertices.to(lfs::core::Device::GPU) - origin).contiguous(),
             .indices = data.indices.to(lfs::core::Device::GPU).contiguous(),
-            .z_near = std::max(1.0e-6f, 1.0e-4f * diagonal),
-            .invert = invert};
+            .z_near = std::max(1.0e-6f, 1.0e-4f * diagonal)};
     }
 
     lfs::Result<lfs::core::SplatData> load_evaluation_splat(
@@ -588,7 +685,9 @@ namespace lfs::training {
         const EvaluationViewInputs* cached_inputs,
         lfs::io::PipelinedImageLoader* image_loader,
         const EvaluationMaskSources& mask_sources,
-        const lfs::core::Tensor& background) {
+        const lfs::core::Tensor& background,
+        const int warp_supersample) {
+        assert(warp_supersample >= 1);
         const auto* mesh = mask_sources.mesh;
         const auto* points = mask_sources.points;
         const auto* mask_folder = mask_sources.folder;
@@ -602,7 +701,7 @@ namespace lfs::training {
         try {
             const bool undistorted_reference =
                 params.optimization.undistort && camera.is_undistort_prepared() &&
-                params.optimization.eval_space == lfs::core::param::EvalSpace::Undistorted;
+                !score_distorted_grid(camera, params);
             if (cached_inputs) {
                 inputs = *cached_inputs;
                 if (!inputs.gt_image.is_valid() || inputs.source_width <= 0 ||
@@ -653,16 +752,19 @@ namespace lfs::training {
 
             if (!cached_inputs) {
                 if (mask_folder) {
-                    const auto mask_path = mask_folder->find(camera.image_name());
+                    const auto mask_path = mask_folder->find(
+                        scaled_undistort && is_view(*scaled_undistort)
+                            ? lfs::core::photograph_image_name(camera.image_name())
+                            : camera.image_name());
                     if (mask_path.empty())
                         return evaluation_error(std::format("no evaluation mask for '{}' in the mask folder",
                                                             camera.image_name()),
                                                 LFS_SOURCE_SITE_CURRENT());
                     inputs.user_mask = camera.load_mask_file(
                         mask_path, params.dataset.resize_factor, params.dataset.max_width,
-                        params.optimization.eval_mask_invert, params.optimization.mask_threshold, true,
+                        false, params.optimization.mask_threshold, true,
                         undistorted_reference);
-                    if (inputs.user_mask.numel() != inputs.gt_image.shape()[1] * inputs.gt_image.shape()[2])
+                    if (inputs.user_mask.shape() != lfs::core::TensorShape({inputs.gt_image.shape()[1], inputs.gt_image.shape()[2]}))
                         return evaluation_error(std::format("evaluation mask '{}' does not match the image size",
                                                             lfs::core::path_to_utf8(mask_path)),
                                                 LFS_SOURCE_SITE_CURRENT());
@@ -701,8 +803,7 @@ namespace lfs::training {
             int render_height = inputs.source_height;
             float dilation_scale = 1.0f;
             const bool distorted_evaluation =
-                scaled_undistort &&
-                params.optimization.eval_space == lfs::core::param::EvalSpace::Distorted;
+                scaled_undistort && !undistorted_reference;
             const bool native_gut_evaluation = distorted_evaluation && params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT;
             const bool warp_to_distorted = distorted_evaluation && !native_gut_evaluation;
             // Geometric masks follow the lens the scored image was taken with: the source lens when
@@ -743,8 +844,7 @@ namespace lfs::training {
                     .cy = cy,
                     .undistorted = false};
             } else if (scaled_undistort) {
-                constexpr int evaluation_supersample = 2;
-                const int factor = warp_to_distorted ? evaluation_supersample : 1;
+                const int factor = warp_to_distorted ? warp_supersample : 1;
                 scoped_camera.emplace(camera, camera.world_view_transform());
                 scoped_camera->set_image_dimensions(
                     scaled_undistort->dst_width * factor,
@@ -793,6 +893,46 @@ namespace lfs::training {
                     .undistorted = false};
             }
 
+            const auto consumer = lfs::core::TensorExecutionTarget::current();
+            // The rasterizers hand out per-thread output buffers that the next render overwrites, so the splat mask
+            // renders before the scored image and keeps only its coverage. Same camera and rasterizer as the scored
+            // image, so it follows the same lens.
+            lfs::core::Tensor splat_coverage;
+            if (mask_splat) {
+                auto& model = const_cast<lfs::core::SplatData&>(mask_splat->model);
+                auto mask_background =
+                    background.is_valid() ? background : lfs::core::Tensor::zeros({3}, lfs::core::Device::GPU);
+                lfs::gpu_ops::GsplatSaved mask_gsplat;
+                lfs::gpu_ops::FastSaved mask_fast;
+                lfs::core::Tensor alpha;
+                try {
+                    const auto& ops = training_ops(lfs::core::default_gpu_backend());
+                    if (params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT) {
+                        if (!ops.gsplat)
+                            throw std::runtime_error(*unavailable_training_family(lfs::core::default_gpu_backend(), Family::Gsplat));
+                        mask_gsplat.backend = ops.gsplat->create();
+                        alpha = gsplat_infer(*ops.gsplat, mask_gsplat, *render_camera, model, mask_background).alpha;
+                    } else {
+                        if (!ops.fast)
+                            throw std::runtime_error(*unavailable_training_family(lfs::core::default_gpu_backend(), Family::Fast));
+                        mask_fast.backend = ops.fast->create();
+                        alpha = fast_infer(*ops.fast, mask_fast, *render_camera, model, mask_background,
+                                           params.optimization.mip_filter, {}, false, dilation_scale)
+                                    .alpha;
+                    }
+                } catch (const std::exception& e) {
+                    // LFS-CENSUS-OK(empty-catch): converted into a typed evaluation error
+                    return evaluation_error(std::string("splat mask render failed: ") + e.what(),
+                                            LFS_SOURCE_SITE_CURRENT());
+                }
+                if (!alpha.is_valid())
+                    return evaluation_error("splat mask render has no alpha", LFS_SOURCE_SITE_CURRENT());
+                alpha.set_stream(consumer);
+                if (warp_to_distorted)
+                    alpha = lfs::core::distort_mask_to_source_area(alpha, *inverse_warp, alpha.stream());
+                splat_coverage = squeeze_to_hw(alpha).ge(mask_splat->opacity).to(lfs::core::DataType::UInt8);
+            }
+
             auto rendered = render(*render_camera, dilation_scale);
             if (!rendered)
                 return std::move(rendered.error());
@@ -809,7 +949,6 @@ namespace lfs::training {
             }
 
             // The render may finish on another stream; everything below runs on the caller's.
-            const auto consumer = lfs::core::TensorExecutionTarget::current();
             for (auto* produced : {&rendered->output.image, &rendered->raw_image, &rendered->output.alpha,
                                    &rendered->output.depth, &rendered->output.normal}) {
                 if (produced->is_valid())
@@ -886,10 +1025,8 @@ namespace lfs::training {
                 assert(alpha.ndim() == 2 && alpha.shape() == depth.shape());
                 // Both rasterizers return alpha-weighted accumulated depth.
                 const auto expected = depth / alpha.clamp_min(1.0e-6f);
-                auto coverage = (alpha.gt(0.5f) && expected.ge((*range)[0]) && expected.le((*range)[1]))
-                                    .to(lfs::core::DataType::UInt8);
-                if (params.optimization.eval_mask_invert)
-                    coverage = coverage.eq(0).to(lfs::core::DataType::UInt8);
+                const auto coverage = (alpha.gt(0.5f) && expected.ge((*range)[0]) && expected.le((*range)[1]))
+                                          .to(lfs::core::DataType::UInt8);
                 metric_mask = validity_mask.is_valid()
                                   ? (coverage.to(lfs::core::DataType::Float32) *
                                      validity_mask.to(lfs::core::DataType::Float32))
@@ -901,49 +1038,14 @@ namespace lfs::training {
                     return evaluation_error("depth mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
             }
 
-            if (mask_splat) {
-                // Rendered with the same camera and rasterizer as the scored image, so it follows the same lens.
-                auto& model = const_cast<lfs::core::SplatData&>(mask_splat->model);
-                auto mask_background =
-                    background.is_valid() ? background : lfs::core::Tensor::zeros({3}, lfs::core::Device::GPU);
-                lfs::gpu_ops::GsplatSaved mask_gsplat;
-                lfs::gpu_ops::FastSaved mask_fast;
-                lfs::core::Tensor alpha;
-                try {
-                    const auto& ops = training_ops(lfs::core::default_gpu_backend());
-                    if (params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT) {
-                        if (!ops.gsplat)
-                            throw std::runtime_error(*unavailable_training_family(lfs::core::default_gpu_backend(), Family::Gsplat));
-                        mask_gsplat.backend = ops.gsplat->create();
-                        alpha = gsplat_infer(*ops.gsplat, mask_gsplat, *render_camera, model, mask_background).alpha;
-                    } else {
-                        if (!ops.fast)
-                            throw std::runtime_error(*unavailable_training_family(lfs::core::default_gpu_backend(), Family::Fast));
-                        mask_fast.backend = ops.fast->create();
-                        alpha = fast_infer(*ops.fast, mask_fast, *render_camera, model, mask_background,
-                                           params.optimization.mip_filter, {}, false, dilation_scale)
-                                    .alpha;
-                    }
-                } catch (const std::exception& e) {
-                    // LFS-CENSUS-OK(empty-catch): converted into a typed evaluation error
-                    return evaluation_error(std::string("splat mask render failed: ") + e.what(),
-                                            LFS_SOURCE_SITE_CURRENT());
-                }
-                if (!alpha.is_valid())
-                    return evaluation_error("splat mask render has no alpha", LFS_SOURCE_SITE_CURRENT());
-                alpha.set_stream(consumer);
-                if (warp_to_distorted)
-                    alpha = lfs::core::distort_mask_to_source_area(alpha, *inverse_warp, alpha.stream());
-                auto coverage = squeeze_to_hw(alpha).ge(mask_splat->opacity).to(lfs::core::DataType::UInt8);
-                if (mask_splat->invert)
-                    coverage = coverage.eq(0).to(lfs::core::DataType::UInt8);
+            if (splat_coverage.is_valid()) {
                 metric_mask = validity_mask.is_valid()
-                                  ? (coverage.to(lfs::core::DataType::Float32) *
+                                  ? (splat_coverage.to(lfs::core::DataType::Float32) *
                                      validity_mask.to(lfs::core::DataType::Float32))
                                         .gt(0.5f)
                                         .to(lfs::core::DataType::UInt8)
                                         .contiguous()
-                                  : coverage.contiguous();
+                                  : splat_coverage.contiguous();
                 if (metric_mask.to(lfs::core::DataType::Float32).sum().item<float>() <= 0.0f)
                     return evaluation_error("splat mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
             }
@@ -973,8 +1075,6 @@ namespace lfs::training {
                 }
                 auto coverage = splat_point_coverage(points->means, point_camera, points->radius, points->close,
                                                      mask_lens ? &*mask_lens : nullptr, stream);
-                if (points->invert)
-                    coverage = coverage.eq(0).to(lfs::core::DataType::UInt8);
                 metric_mask = validity_mask.is_valid()
                                   ? (coverage.to(lfs::core::DataType::Float32) *
                                      validity_mask.to(lfs::core::DataType::Float32))
@@ -1031,6 +1131,8 @@ namespace lfs::training {
 
             if (rendered->raw_image.is_valid())
                 rendered->raw_image = rendered->raw_image.clamp(0.0f, 1.0f);
+            auto unrounded_image = params.optimization.calibration_correction ? rendered->output.image
+                                                                              : lfs::core::Tensor{};
             rendered->output.image = image_for_metrics(rendered->output.image, inputs.bit_depth);
 
             assert(inputs.gt_image.ndim() == 3);
@@ -1053,6 +1155,7 @@ namespace lfs::training {
                 .inputs = std::move(inputs),
                 .output = std::move(rendered->output),
                 .raw_image = std::move(rendered->raw_image),
+                .unrounded_image = std::move(unrounded_image),
                 .metric_mask = std::move(metric_mask),
                 .validity_mask = std::move(validity_mask),
                 .render_geometry = geometry,
@@ -1198,17 +1301,28 @@ namespace lfs::training {
     }
 
     // MetricsReporter Implementation
-    MetricsReporter::MetricsReporter(const std::filesystem::path& output_dir)
+    MetricsReporter::MetricsReporter(const std::filesystem::path& output_dir, const bool aligned_scores)
         : output_dir_(output_dir),
           csv_path_(output_dir_ / "metrics.csv"),
           txt_path_(output_dir_ / "metrics_report.txt"),
           per_image_path_(output_dir_ / "per_image_metrics.json") {
         // Create CSV header if file doesn't exist
-        if (!std::filesystem::exists(csv_path_)) {
+        if (!lfs::core::native_fs::exists(csv_path_)) {
             std::ofstream csv_file;
             if (lfs::core::open_file_for_write(csv_path_, csv_file)) {
-                csv_file << EvalMetrics{}.to_csv_header() << std::endl;
+                csv_file << EvalMetrics::to_csv_header(aligned_scores) << std::endl;
                 csv_file.close();
+            }
+            aligned_columns_ = aligned_scores;
+        } else {
+            // Rows appended to an existing file follow its header.
+            std::ifstream csv_file;
+            std::string header;
+            if (lfs::core::open_file_for_read(csv_path_, std::ios::in | std::ios::binary, csv_file) &&
+                std::getline(csv_file, header)) {
+                if (header.ends_with('\r'))
+                    header.pop_back();
+                aligned_columns_ = header == EvalMetrics::to_csv_header(true);
             }
         }
     }
@@ -1221,7 +1335,7 @@ namespace lfs::training {
     }
 
     nlohmann::json add_view_evaluation(nlohmann::json document, const ViewMetrics& view, const int step,
-                                       const std::string_view split) {
+                                       const std::string_view split, const bool pixel_sets) {
         if (!document.is_object())
             document = nlohmann::json::object();
         auto& record = document[view.image_name];
@@ -1231,21 +1345,40 @@ namespace lfs::training {
             record["width"] = view.width;
             record["height"] = view.height;
         }
+        const auto scores_of = [&view](const auto& set) {
+            nlohmann::json scores = {
+                {"psnr", json_metric(set.psnr)},
+                {"ssim", json_metric(set.ssim)},
+                {"lpips", json_metric(set.lpips)},
+                {"evaluated_pixel_fraction", set.evaluated_pixel_fraction},
+            };
+            if (view.flip || set.flip)
+                scores["flip"] = json_metric(set.flip);
+            if (set.psnr_aligned || set.ssim_aligned || set.lpips_aligned) {
+                scores["psnr_aligned"] = json_metric(set.psnr_aligned);
+                scores["ssim_aligned"] = json_metric(set.ssim_aligned);
+                scores["lpips_aligned"] = json_metric(set.lpips_aligned);
+            }
+            if (!set.skipped_reason.empty())
+                scores["skipped_reason"] = set.skipped_reason;
+            return scores;
+        };
         nlohmann::json entry = {
             {"step", step},
             {"split", split},
-            {"psnr", json_metric(view.psnr)},
-            {"ssim", json_metric(view.ssim)},
-            {"lpips", json_metric(view.lpips)},
-            {"masked", view.masked},
             {"bit_depth", view.bit_depth},
-            {"evaluated_pixel_fraction", view.evaluated_pixel_fraction},
             {"validity_mask_applied", view.validity_mask_applied},
         };
-        if (view.flip)
-            entry["flip"] = json_metric(view.flip);
-        if (!view.skipped_reason.empty())
+        if (!pixel_sets) {
+            entry.update(scores_of(view));
+            entry["masked"] = view.masked;
+        } else if (!view.skipped_reason.empty()) {
             entry["skipped_reason"] = view.skipped_reason;
+        } else {
+            for (const auto set : lfs::core::param::kEvalPixelSets)
+                if (const auto& scores = view.sets[set])
+                    entry[pixel_set_json_key(set)] = scores_of(*scores);
+        }
 
         std::vector<nlohmann::json> evaluations;
         if (const auto existing = record.find("evaluations");
@@ -1275,7 +1408,7 @@ namespace lfs::training {
         // Append to CSV immediately
         std::ofstream csv_file;
         if (lfs::core::open_file_for_write(csv_path_, std::ios::app, csv_file)) {
-            csv_file << metrics.to_csv_row() << std::endl;
+            csv_file << metrics.to_csv_row(aligned_columns_) << std::endl;
             csv_file.close();
         }
     }
@@ -1284,14 +1417,15 @@ namespace lfs::training {
         if (metrics.views.empty())
             return;
         auto document = read_json_object(per_image_path_);
+        const bool pixel_sets = metrics.sets.any();
         for (const auto& view : metrics.views)
-            document = add_view_evaluation(std::move(document), view, metrics.iteration, split);
+            document = add_view_evaluation(std::move(document), view, metrics.iteration, split, pixel_sets);
         write_json_file(per_image_path_, document);
     }
 
     void MetricsReporter::write_training_config(const lfs::core::param::TrainingParameters& params) const {
         std::error_code ec;
-        std::filesystem::create_directories(output_dir_, ec);
+        lfs::core::native_fs::create_directories(output_dir_, ec);
         if (const auto saved = lfs::core::param::save_training_parameters_to_json(
                 params, output_dir_ / "training_config.json");
             !saved) {
@@ -1311,6 +1445,7 @@ namespace lfs::training {
         report_file << "3D Gaussian Splatting Evaluation Report\n";
         report_file << "==============================================\n";
         report_file << "Output Directory: " << lfs::core::path_to_utf8(output_dir_) << "\n";
+        report_file << "JPEG Decoder: " << lfs::io::PipelinedImageLoader::jpeg_decoder(lfs::core::default_gpu_backend()) << "\n";
 
         // Get current time
         const auto now = std::chrono::system_clock::now();
@@ -1345,12 +1480,16 @@ namespace lfs::training {
             // Final metrics
             const auto& final = all_metrics_.back();
             report_file << "\nFinal Metrics (iteration " << final.iteration << "):\n";
+            if (final.sets.any())
+                report_file << "Headline set: " << lfs::core::param::eval_pixel_set_name(final.headline) << "\n";
             report_file << "PSNR:  " << final.psnr << "\n";
             report_file << "SSIM:  " << final.ssim << "\n";
             if (final.lpips && std::isfinite(*final.lpips))
                 report_file << "LPIPS: " << *final.lpips << "\n";
             if (final.flip && std::isfinite(*final.flip))
                 report_file << "FLIP:  " << *final.flip << "\n";
+            if (const auto aligned = final.aligned_scores(); !aligned.empty())
+                report_file << "Aligned " << aligned << "\n";
             report_file << "Time per image: " << final.elapsed_time << " seconds\n";
             report_file << "Number of Gaussians: " << final.num_gaussians << "\n";
             report_file << "Bias (raw):  (" << final.bias_r << ", " << final.bias_g << ", " << final.bias_b << ")\n";
@@ -1362,6 +1501,8 @@ namespace lfs::training {
             if (final.depth_absrel && std::isfinite(*final.depth_absrel)) {
                 report_file << "Depth AbsRel: " << *final.depth_absrel << "\n";
             }
+            for (const auto& line : final.mask_set_summaries())
+                report_file << line << "\n";
         }
 
         // Detailed results
@@ -1387,12 +1528,14 @@ namespace lfs::training {
             }
             report_file << std::setw(15) << m.elapsed_time
                         << std::setw(15) << m.num_gaussians << "\n";
+            if (!m.alignment_summary.empty())
+                report_file << m.alignment_summary << "\n";
         }
 
         report_file.close();
         std::cout << "Evaluation report saved to: " << lfs::core::path_to_utf8(txt_path_) << std::endl;
         std::cout << "Metrics CSV saved to: " << lfs::core::path_to_utf8(csv_path_) << std::endl;
-        if (std::filesystem::exists(per_image_path_))
+        if (lfs::core::native_fs::exists(per_image_path_))
             std::cout << "Per-image metrics JSON saved to: " << lfs::core::path_to_utf8(per_image_path_) << std::endl;
     }
 
@@ -1407,8 +1550,10 @@ namespace lfs::training {
         _psnr_metric = std::make_unique<PSNR>(1.0f);
         _ssim_metric = std::make_unique<SSIM>(true); // apply_valid_padding = true
 
-        // Initialize reporter
-        _reporter = std::make_unique<MetricsReporter>(params.dataset.output_path);
+        // Report files go to the output folder; without one, results are only returned.
+        if (!params.dataset.output_path.empty())
+            _reporter = std::make_unique<MetricsReporter>(params.dataset.output_path,
+                                                          params.optimization.calibration_correction);
     }
 
     void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) const {
@@ -1426,11 +1571,181 @@ namespace lfs::training {
                _params.optimization.eval_steps.cend();
     }
 
+    lfs::Result<bool> MetricsEvaluator::install_eval_mask_source(const std::array<float, 3>& training_origin) {
+        namespace param = lfs::core::param;
+        const auto& spec = _params.optimization.eval_mask;
+        if (const auto file = param::eval_mask_splat_file(spec)) {
+            auto splat = load_evaluation_splat(lfs::core::utf8_to_path(std::string(*file)), training_origin);
+            if (!splat)
+                return evaluation_error(std::format("Failed to load evaluation splat '{}': {}", *file,
+                                                    splat.error().detail()),
+                                        LFS_SOURCE_SITE_CURRENT());
+            LOG_INFO("Evaluation mask: {} splats from {} at opacity {}", splat->size(), *file,
+                     _params.optimization.eval_mask_opacity);
+            set_eval_splat(EvaluationSplat{.model = std::move(*splat), .opacity = _params.optimization.eval_mask_opacity});
+        } else if (const auto file = param::eval_mask_points_file(spec)) {
+            auto means = load_evaluation_points(lfs::core::utf8_to_path(std::string(*file)), training_origin);
+            if (!means)
+                return evaluation_error(std::format("Failed to load evaluation points '{}': {}", *file,
+                                                    means.error().detail()),
+                                        LFS_SOURCE_SITE_CURRENT());
+            LOG_INFO("Evaluation mask: {} points from {}", means->shape()[0], *file);
+            set_eval_points(EvaluationPoints{.means = std::move(*means)});
+        } else if (param::is_eval_mask_folder(spec)) {
+            const auto folder = lfs::core::utf8_to_path(std::string(param::eval_mask_folder(spec)));
+            std::error_code folder_error;
+            if (!lfs::core::native_fs::is_directory(folder, folder_error))
+                return evaluation_error(std::format("Evaluation mask folder '{}' does not exist",
+                                                    lfs::core::path_to_utf8(folder)),
+                                        LFS_SOURCE_SITE_CURRENT());
+            set_eval_mask_folder(std::make_shared<const lfs::io::MaskDirCache>(lfs::io::MaskDirCache::for_folder(folder)));
+            LOG_INFO("Evaluation mask: masks from {}", lfs::core::path_to_utf8(folder));
+        } else if (const auto box = param::parse_eval_mask_box(spec)) {
+            set_eval_mesh(make_evaluation_box(axis_aligned_box_corners(*box, training_origin), false));
+            LOG_INFO("Evaluation mask: {}", spec);
+        } else if (param::is_eval_mask_cropbox(spec) || param::is_eval_mask_points(spec) ||
+                   param::is_eval_mask_depth(spec)) {
+            return false;
+        } else {
+            auto mesh = load_evaluation_mesh(lfs::core::utf8_to_path(spec), training_origin);
+            if (!mesh)
+                return evaluation_error(std::format("Failed to load evaluation mesh '{}': {}", spec,
+                                                    mesh.error().detail()),
+                                        LFS_SOURCE_SITE_CURRENT());
+            LOG_INFO("Evaluation mask: {} triangles from {}", mesh->indices.shape()[0], spec);
+            set_eval_mesh(std::move(*mesh));
+        }
+        return true;
+    }
+
     EvalMetrics MetricsEvaluator::evaluate(const int iteration,
                                            const lfs::core::SplatData& splatData,
                                            std::shared_ptr<CameraDataset> val_dataset,
                                            lfs::core::Tensor& background,
-                                           lfs::io::PipelinedImageLoader* image_loader) {
+                                           lfs::io::PipelinedImageLoader* image_loader,
+                                           std::function<bool()> on_view_boundary) {
+        bool render_normal = false;
+        for (size_t image_idx = 0; image_idx < val_dataset->size(); ++image_idx) {
+            if (val_dataset->get_camera(image_idx)->has_normal()) {
+                render_normal = true;
+                break;
+            }
+        }
+        auto& splatData_mutable = const_cast<lfs::core::SplatData&>(splatData);
+        const size_t noise_rows = noise_infill_rows(splatData);
+        EvaluationViewSource source{.num_gaussians = static_cast<int>(splatData.size() - noise_rows)};
+        lfs::core::SplatData* rendered = &splatData_mutable;
+        source.render = [&](lfs::core::Camera&, lfs::core::Camera& render_camera, const float dilation_scale)
+            -> lfs::Result<EvaluationRenderResult> {
+            try {
+                RenderOutput output;
+                if (_params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT) {
+                    if (_gsplat_ops == nullptr) {
+                        _gsplat_ops = lfs::training::training_ops(lfs::core::default_gpu_backend()).gsplat;
+                    }
+                    if (_gsplat_ops == nullptr) {
+                        throw std::runtime_error(*lfs::training::unavailable_training_family(
+                            lfs::core::default_gpu_backend(), lfs::training::Family::Gsplat));
+                    }
+                    auto& saved = _gsplat_saved != nullptr ? *_gsplat_saved : _gsplat_owned;
+                    if (!saved.backend)
+                        saved.backend = _gsplat_ops->create();
+                    output = gsplat_infer(*_gsplat_ops, saved, render_camera, *rendered, background, 1.0f, _params.optimization.mip_filter,
+                                          render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D);
+                } else {
+                    if (_fast_ops == nullptr) {
+                        _fast_ops = lfs::training::training_ops(lfs::core::default_gpu_backend()).fast;
+                    }
+                    if (_fast_ops == nullptr) {
+                        throw std::runtime_error(*lfs::training::unavailable_training_family(
+                            lfs::core::default_gpu_backend(), lfs::training::Family::Fast));
+                    }
+                    lfs::gpu_ops::FastSaved& saved = _fast_saved != nullptr ? *_fast_saved : _fast_owned;
+                    if (!saved.backend) {
+                        saved.backend = _fast_ops->create();
+                    }
+                    output = lfs::training::fast_infer(
+                        *_fast_ops, saved, render_camera, *rendered, background,
+                        _params.optimization.mip_filter, {}, render_normal, dilation_scale);
+                }
+                auto raw_image = output.image;
+                if (appearance_ && output.image.is_valid())
+                    output.image = appearance_(output.image, render_camera);
+                return EvaluationRenderResult{
+                    .output = std::move(output),
+                    .raw_image = std::move(raw_image)};
+            } catch (const std::exception& e) {
+                // LFS-CENSUS-OK(empty-catch): converted into a typed evaluation error
+                return evaluation_error(e.what(), LFS_SOURCE_SITE_CURRENT());
+            }
+        };
+
+        // The noise infill only guides training: the metrics score the surface alone. A pause between views can save the
+        // project, so the model is back in its training state at every view boundary.
+        std::optional<RowOverride> hidden_noise;
+        const auto hide_noise = [&] { hidden_noise.emplace(splatData_mutable.opacity_raw(), 0, noise_rows, kHiddenOpacity); };
+        std::function<bool()> surface_view_boundary = on_view_boundary;
+        if (noise_rows > 0) {
+            hide_noise();
+            if (on_view_boundary) {
+                surface_view_boundary = [&] {
+                    hidden_noise.reset();
+                    const bool keep_going = on_view_boundary();
+                    hide_noise();
+                    return keep_going;
+                };
+            }
+        }
+        auto metrics = evaluate_views(iteration, val_dataset, source, background, image_loader, surface_view_boundary);
+        hidden_noise.reset();
+        if (!_params.optimization.eval_green_infill || metrics.cancelled)
+            return metrics;
+
+        // A second pass with green inside, the paper's starred metrics, on a copy: the model stays as it trains, whoever else
+        // reads it. Being optional, this pass never ends the run.
+        try {
+            std::unique_ptr<lfs::core::SplatData> with_infill;
+            size_t infill_rows = noise_rows;
+            if (infill_rows > 0) {
+                with_infill = std::make_unique<lfs::core::SplatData>(splatData.clone());
+            } else {
+                const auto mesh = lfs::core::param::eval_green_infill_mesh(_params.optimization);
+                assert(mesh);
+                auto noise = load_noise_infill(lfs::core::utf8_to_path(std::string(*mesh)), _training_origin);
+                if (!noise) {
+                    LOG_WARN("Eval: green infill not scored: {}", noise.error().user_message());
+                    return metrics;
+                }
+                infill_rows = static_cast<size_t>(noise->size());
+                with_infill = lfs::core::Scene::mergeSplatsWithTransforms({{&*noise, glm::mat4{1.0f}}, {&splatData, glm::mat4{1.0f}}});
+                if (!with_infill) {
+                    LOG_WARN("Eval: green infill not scored: the model could not take it");
+                    return metrics;
+                }
+            }
+            with_infill->opacity_raw().slice(0, 0, infill_rows).fill_(kShownNoiseOpacity);
+            auto infill_color = with_infill->sh0().slice(0, 0, infill_rows);
+            paint_noise_green(infill_color);
+            rendered = with_infill.get();
+            auto green_source = source;
+            green_source.report_scores = false;
+            green_source.image_dir = _params.dataset.output_path / std::format("eval_step_{}_green_infill", iteration);
+            green_source.image_labels[1] = "Render, infill green";
+            const auto green = evaluate_views(iteration, val_dataset, green_source, background, image_loader, on_view_boundary);
+            if (!green.cancelled)
+                report_green_infill(iteration, *with_infill, infill_rows, *val_dataset, green, on_view_boundary, _params);
+        } catch (const std::exception& e) {
+            LOG_WARN("Eval: green infill not scored: {}", e.what());
+        }
+        return metrics;
+    }
+
+    EvalMetrics MetricsEvaluator::evaluate_views(const int iteration,
+                                                 std::shared_ptr<CameraDataset> val_dataset,
+                                                 const EvaluationViewSource& source,
+                                                 const lfs::core::Tensor& background,
+                                                 lfs::io::PipelinedImageLoader* image_loader,
+                                                 std::function<bool()> on_view_boundary) {
         if (!_params.optimization.enable_eval) {
             throw std::runtime_error("Evaluation is not enabled");
         }
@@ -1447,7 +1762,7 @@ namespace lfs::training {
         }
 
         EvalMetrics result;
-        result.num_gaussians = static_cast<int>(splatData.size());
+        result.num_gaussians = source.num_gaussians;
         result.iteration = iteration;
 
         std::vector<float> psnr_values, ssim_values, lpips_values, flip_values, normal_values, depth_values;
@@ -1456,10 +1771,12 @@ namespace lfs::training {
         const auto start_time = std::chrono::steady_clock::now();
 
         // Create directory for evaluation images
-        const std::filesystem::path eval_dir = _params.dataset.output_path /
-                                               ("eval_step_" + std::to_string(iteration));
+        const std::filesystem::path eval_dir =
+            source.image_dir.empty() ? _params.dataset.output_path / ("eval_step_" + std::to_string(iteration))
+                                     : source.image_dir;
+        const auto flip_dir = eval_dir / "flip";
         if (_params.optimization.enable_save_eval_images) {
-            std::filesystem::create_directories(eval_dir);
+            lfs::core::native_fs::create_directories(_params.optimization.eval_flip ? flip_dir : eval_dir);
         }
 
         const size_t val_dataset_size = val_dataset->size();
@@ -1467,100 +1784,70 @@ namespace lfs::training {
                                                                               : std::vector<std::string>{};
         size_t skipped_images = 0;
         size_t evaluated_images = 0;
+        // With calibration correction, the headline pixels are also scored after aligning the render onto the
+        // photograph. Only those three scores see the aligned render; the green infill pass scores plain only.
+        const bool score_aligned = _params.optimization.calibration_correction && source.report_scores;
+        size_t aligned_images = 0;
+        std::vector<float> displacement_lengths;
+        std::vector<float> psnr_aligned_values, ssim_aligned_values, lpips_aligned_values;
         size_t saved_images = 0;
         std::optional<std::pair<int, int>> lpips_preflight_size;
         bool lpips_allocator_trimmed = false;
         double lpips_elapsed_ms = 0.0;
         std::size_t lpips_timed_images = 0;
+        using lfs::core::param::EvalPixelSet;
+        const auto listed_sets = lfs::core::param::parse_eval_pixel_sets(_params.optimization.eval_mask_report);
+        assert(listed_sets);
+        const auto report = listed_sets.value_or(std::vector<EvalPixelSet>{});
+        const EvalPixelSet headline = report.empty() ? EvalPixelSet::Mask : report.front();
+        struct MaskSetScores {
+            std::vector<float> psnr, ssim, lpips, flip, fraction;
+        };
+        std::array<MaskSetScores, lfs::core::param::kEvalPixelSets.size()> set_scores;
+        bool mask_sets_scored = false;
 
-        if (!_lpips_load_attempted && _lpips_weights_path) {
+        if (!_lpips_load_attempted && _lpips_weights_preparer) {
             _lpips_load_attempted = true;
-            const auto& weights_path = *_lpips_weights_path;
             try {
-                auto loaded = lfs::core::nn::models::Lpips::load(
-                    weights_path, lfs::core::Device::GPU, lfs::core::DataType::Float16,
-                    lfs::core::nn::models::InputScaling::Identity, kEvalLpipsActivationBudget);
-                if (loaded) {
-                    const auto backend = lfs::core::default_gpu_backend();
-                    const auto* lpips = training_ops(backend).lpips;
-                    if (!lpips)
-                        throw std::runtime_error(*unavailable_training_family(backend, Family::Lpips));
-                    loaded->set_dispatch(*lpips);
-                    _lpips_metric.emplace(std::move(*loaded));
-                } else {
-                    LOG_WARN("Eval: LPIPS unavailable at '{}' ({})",
-                             lfs::core::path_to_utf8(weights_path), loaded.error().detail());
+                if (auto weights = _lpips_weights_preparer()) {
+                    auto loaded = lfs::core::nn::models::Lpips::load(
+                        *weights, lfs::core::Device::GPU, lfs::core::DataType::Float16,
+                        lfs::core::nn::models::InputScaling::Identity, kEvalLpipsActivationBudget);
+                    if (loaded) {
+                        const auto backend = lfs::core::default_gpu_backend();
+                        const auto* ops = training_ops(backend).lpips;
+                        if (!ops)
+                            throw std::runtime_error(*unavailable_training_family(backend, Family::Lpips));
+                        loaded->set_dispatch(*ops);
+                        _lpips_metric.emplace(std::move(*loaded));
+                    } else {
+                        LOG_WARN("Eval: LPIPS unavailable ({})", loaded.error().detail());
+                    }
                 }
             } catch (const std::exception& e) {
-                LOG_WARN("Eval: LPIPS unavailable at '{}' ({})",
-                         lfs::core::path_to_utf8(weights_path), e.what());
+                LOG_WARN("Eval: LPIPS unavailable ({})", e.what());
             }
         }
-        bool render_normal = false;
-        for (size_t image_idx = 0; image_idx < val_dataset_size; ++image_idx) {
-            if (val_dataset->get_camera(image_idx)->has_normal()) {
-                render_normal = true;
-                break;
-            }
-        }
-
         result.views.reserve(val_dataset_size);
         for (size_t image_idx = 0; image_idx < val_dataset_size; ++image_idx) {
+            if (on_view_boundary && !on_view_boundary()) {
+                result.cancelled = true;
+                break;
+            }
             lfs::core::Camera* cam = val_dataset->get_camera(image_idx);
             auto& view = result.views.emplace_back();
             view.index = static_cast<int>(image_idx);
             view.image_name = cam->image_name();
-            auto& splatData_mutable = const_cast<lfs::core::SplatData&>(splatData);
             auto prepared = prepare_evaluation_view(
                 *cam, _params,
-                [&](lfs::core::Camera& render_camera, const float dilation_scale)
-                    -> lfs::Result<EvaluationRenderResult> {
-                    try {
-                        RenderOutput output;
-                        if (_params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT) {
-                            if (_gsplat_ops == nullptr) {
-                                _gsplat_ops = lfs::training::training_ops(lfs::core::default_gpu_backend()).gsplat;
-                            }
-                            if (_gsplat_ops == nullptr) {
-                                throw std::runtime_error(*lfs::training::unavailable_training_family(
-                                    lfs::core::default_gpu_backend(), lfs::training::Family::Gsplat));
-                            }
-                            auto& saved = _gsplat_saved != nullptr ? *_gsplat_saved : _gsplat_owned;
-                            if (!saved.backend)
-                                saved.backend = _gsplat_ops->create();
-                            output = gsplat_infer(*_gsplat_ops, saved, render_camera, splatData_mutable, background, 1.0f, false,
-                                                  render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D);
-                        } else {
-                            if (_fast_ops == nullptr) {
-                                _fast_ops = lfs::training::training_ops(lfs::core::default_gpu_backend()).fast;
-                            }
-                            if (_fast_ops == nullptr) {
-                                throw std::runtime_error(*lfs::training::unavailable_training_family(
-                                    lfs::core::default_gpu_backend(), lfs::training::Family::Fast));
-                            }
-                            lfs::gpu_ops::FastSaved& saved = _fast_saved != nullptr ? *_fast_saved : _fast_owned;
-                            if (!saved.backend) {
-                                saved.backend = _fast_ops->create();
-                            }
-                            output = lfs::training::fast_infer(
-                                *_fast_ops, saved, render_camera, splatData_mutable, background,
-                                _params.optimization.mip_filter, {}, render_normal, dilation_scale);
-                        }
-                        auto raw_image = output.image;
-                        if (appearance_ && output.image.is_valid())
-                            output.image = appearance_(output.image, render_camera);
-                        return EvaluationRenderResult{
-                            .output = std::move(output),
-                            .raw_image = std::move(raw_image)};
-                    } catch (const std::exception& e) {
-                        // LFS-CENSUS-OK(empty-catch): converted into a typed evaluation error
-                        return evaluation_error(e.what(), LFS_SOURCE_SITE_CURRENT());
-                    }
+                [&](lfs::core::Camera& render_camera, const float dilation_scale) {
+                    return source.render(*cam, render_camera, dilation_scale);
                 },
                 nullptr,
                 image_loader,
                 mask_sources(),
-                background);
+                background,
+                source.warp_supersample);
             // The next reference decodes on the host while this view is scored; its upload waits for its turn.
             if (image_idx + 1 < val_dataset_size) {
                 const auto* const next = val_dataset->get_camera(image_idx + 1);
@@ -1578,28 +1865,52 @@ namespace lfs::training {
             auto mask = prepared->metric_mask;
             auto r_output = std::move(prepared->output);
             auto render_raw = std::move(prepared->raw_image);
+            const auto unrounded_render = std::move(prepared->unrounded_image);
             const auto render_geometry = prepared->render_geometry;
             const bool erode_ssim_mask = prepared->erode_ssim_mask;
             const bool user_mask_applied = prepared->user_mask_applied;
             const auto prepared_validity = prepared->validity_mask;
             const bool distorted_coordinates =
                 _params.optimization.undistort && cam->is_undistort_prepared() &&
-                _params.optimization.eval_space == lfs::core::param::EvalSpace::Distorted;
+                score_distorted_grid(*cam, _params);
             view.height = static_cast<int>(gt_image.shape()[1]);
             view.width = static_cast<int>(gt_image.shape()[2]);
             view.validity_mask_applied = prepared->validity_mask_applied;
             view.bit_depth = prepared->inputs.bit_depth;
-            view.evaluated_pixel_fraction = mask.is_valid()
-                                                ? mask.to(lfs::core::DataType::Float32).mean().item<float>()
-                                                : 1.0f;
 
+            // The sets share the render, the reference and the full-image SSIM map; the headline set takes the
+            // place of the mask in every score below.
+            const bool score_mask_sets = user_mask_applied && !report.empty();
+            const auto pixels_of = [&](const EvalPixelSet set) {
+                if (set == EvalPixelSet::Unmasked)
+                    return prepared_validity;
+                if (set == EvalPixelSet::Mask)
+                    return mask;
+                const auto valid = prepared_validity.is_valid()
+                                       ? mask_as_float01(prepared_validity)
+                                       : lfs::core::Tensor::full(mask.shape(), 1.0f, mask.device());
+                return ((mask_as_float01(mask) * -1.0f + 1.0f) * valid)
+                    .gt(0.5f)
+                    .to(lfs::core::DataType::UInt8)
+                    .contiguous();
+            };
+            const auto erodes_ssim_windows = [&](const EvalPixelSet set) {
+                return set == EvalPixelSet::Unmasked ? prepared_validity.is_valid() : erode_ssim_mask;
+            };
+            const auto pixel_fraction = [](const lfs::core::Tensor& pixels) {
+                return pixels.is_valid() ? pixels.to(lfs::core::DataType::Float32).mean().item<float>() : 1.0f;
+            };
+            const auto headline_pixels = score_mask_sets ? pixels_of(headline) : mask;
+            view.evaluated_pixel_fraction = pixel_fraction(headline_pixels);
+
+            lfs::core::Tensor ssim_map;
             float psnr = 0.0f;
             float ssim = 0.0f;
+            const bool headline_erodes = score_mask_sets ? erodes_ssim_windows(headline) : erode_ssim_mask;
             try {
-                psnr = _psnr_metric->compute(r_output.image, gt_image, mask);
-                ssim = _ssim_metric->compute(
-                    r_output.image, gt_image,
-                    ssim_evaluation_mask(mask, erode_ssim_mask, cam->image_name()));
+                psnr = _psnr_metric->compute(r_output.image, gt_image, headline_pixels);
+                ssim = _ssim_metric->compute_evaluation(r_output.image, gt_image, headline_pixels, headline_erodes,
+                                                        cam->image_name(), score_mask_sets ? &ssim_map : nullptr);
             } catch (const std::exception& e) {
                 LOG_WARN("Eval: skipping camera '{}' (metric computation failed: {})", cam->image_name(), e.what());
                 view.skipped_reason = std::string("metric computation failed: ") + e.what();
@@ -1619,8 +1930,50 @@ namespace lfs::training {
             ssim_values.push_back(ssim);
             view.psnr = psnr;
             view.ssim = ssim;
-            view.masked = mask.is_valid();
+            view.masked = headline_pixels.is_valid();
             evaluated_images++;
+
+            struct MaskSet {
+                std::string_view name;
+                MaskSetMetrics& metrics;
+                lfs::core::Tensor pixels;
+                bool erode_ssim_mask;
+                MaskSetScores& scores;
+            };
+            std::vector<MaskSet> mask_sets;
+            if (score_mask_sets) {
+                mask_sets_scored = true;
+                for (const auto set : report | std::views::drop(1))
+                    mask_sets.push_back({lfs::core::param::eval_pixel_set_name(set), view.sets[set].emplace(),
+                                         pixels_of(set), erodes_ssim_windows(set),
+                                         set_scores[static_cast<size_t>(set)]});
+            }
+            for (auto& set : mask_sets) {
+                set.metrics.evaluated_pixel_fraction = pixel_fraction(set.pixels);
+                set.scores.fraction.push_back(set.metrics.evaluated_pixel_fraction);
+                if (set.metrics.evaluated_pixel_fraction <= 0.0f) {
+                    set.metrics.skipped_reason = "no pixel in this set";
+                    continue;
+                }
+                try {
+                    const float set_psnr = _psnr_metric->compute(r_output.image, gt_image, set.pixels);
+                    const float set_ssim = _ssim_metric->compute_evaluation(
+                        r_output.image, gt_image, set.pixels, set.erode_ssim_mask, cam->image_name(), &ssim_map);
+                    if (!std::isfinite(set_psnr) || !std::isfinite(set_ssim)) {
+                        set.metrics.skipped_reason = "non-finite metric values";
+                        continue;
+                    }
+                    set.metrics.psnr = set_psnr;
+                    set.metrics.ssim = set_ssim;
+                    set.scores.psnr.push_back(set_psnr);
+                    set.scores.ssim.push_back(set_ssim);
+                } catch (const std::exception& e) {
+                    LOG_WARN("Eval: {} pixels of camera '{}' not scored (metric computation failed: {})", set.name,
+                             cam->image_name(), e.what());
+                    set.metrics.skipped_reason = std::string("metric computation failed: ") + e.what();
+                }
+            }
+            ssim_map = {};
 
             auto gt_float = image_as_float01(gt_image);
             if (gt_image.dtype() != lfs::core::DataType::UInt8)
@@ -1639,17 +1992,21 @@ namespace lfs::training {
                     pending_lpips = std::async(std::launch::deferred, std::move(work));
                 }
             };
-            if (_lpips_metric) {
+            // With `paired` the second render is scored in the same call (forward_pair, into *paired_value): the
+            // reference goes through LPIPS's network once for both.
+            const auto score_lpips = [&](const lfs::core::Tensor& image, const lfs::core::Tensor& pixels,
+                                         const bool timed, const lfs::core::Tensor* paired = nullptr,
+                                         std::optional<float>* paired_value = nullptr) -> std::optional<float> {
                 try {
-                    const auto pred_lpips = mask_image(r_output.image, mask);
-                    const auto target_lpips = mask_image(
-                        gt_float.to(lfs::core::Device::GPU), mask);
+                    const auto pred_lpips = mask_image(image, pixels);
+                    const auto target_lpips = mask_image(gt_float.to(lfs::core::Device::GPU), pixels);
                     const int image_height = static_cast<int>(gt_image.shape()[1]);
                     const int image_width = static_cast<int>(gt_image.shape()[2]);
                     const std::pair<int, int> image_size{image_height, image_width};
                     const bool size_changed = !lpips_preflight_size || *lpips_preflight_size != image_size;
                     lpips_preflight_size = image_size;
-                    const auto required = _lpips_metric->estimated_peak_bytes(image_height, image_width, mask.is_valid());
+                    const auto required =
+                        _lpips_metric->estimated_peak_bytes(image_height, image_width, pixels.is_valid());
                     const std::size_t free_bytes =
                         lfs::core::gpu_backend_memory_info(lfs::core::default_gpu_backend()).free_bytes;
                     const bool lpips_preflight_ok = free_bytes >= required && free_bytes != 0;
@@ -1662,24 +2019,46 @@ namespace lfs::training {
                         LOG_DEBUG("Eval: LPIPS preflight passed; tile={} required={} free={} bytes",
                                   _lpips_metric->tile_size_for(image_height, image_width), required, free_bytes);
                     }
-                    if (lpips_preflight_ok) {
-                        if (!lpips_allocator_trimmed) {
-                            // PSNR/SSIM scalar readback has completed their GPU work.
-                            // Return their free blocks before the much larger LPIPS
-                            // workspace establishes the terminal evaluation peak.
-                            lfs::core::gpu_trim_cached_memory(
-                                lfs::core::default_gpu_backend());
-                            lpips_allocator_trimmed = true;
+                    if (!lpips_preflight_ok)
+                        return std::nullopt;
+                    if (!lpips_allocator_trimmed) {
+                        // PSNR/SSIM scalar readback has completed their GPU work.
+                        // Return their free blocks before the much larger LPIPS
+                        // workspace establishes the terminal evaluation peak.
+                        lfs::core::gpu_trim_cached_memory(lfs::core::default_gpu_backend());
+                        lpips_allocator_trimmed = true;
+                    }
+                    auto evaluate_lpips = [this, pred_lpips, target_lpips, pixels, timed, &lpips, &lpips_elapsed_ms,
+                                           &lpips_timed_images, cam, paired, paired_value]() -> std::optional<float> {
+                        lfs::core::TensorLabelScope lpips_label("eval.lpips");
+                        const auto lpips_wall_start = std::chrono::steady_clock::now();
+                        lfs::Result<float> value = 0.0f;
+                        if (paired) {
+                            const auto paired_lpips = mask_image(*paired, pixels);
+                            auto values = pixels.is_valid()
+                                              ? _lpips_metric->forward_pair(pred_lpips, paired_lpips, target_lpips, pixels,
+                                                                            lfs::core::nn::models::InputScaling::Identity)
+                                              : _lpips_metric->forward_pair(pred_lpips, paired_lpips, target_lpips,
+                                                                            lfs::core::nn::models::InputScaling::Identity);
+                            if (!values) {
+                                value = values.error();
+                            } else {
+                                value = (*values)[0];
+                                if (std::isfinite((*values)[1]))
+                                    *paired_value = (*values)[1];
+                                else
+                                    LOG_WARN("Eval: LPIPS produced a non-finite value for camera '{}'",
+                                             cam->image_name());
+                            }
+                        } else {
+                            value = pixels.is_valid()
+                                        ? _lpips_metric->forward(pred_lpips, target_lpips, pixels,
+                                                                 lfs::core::nn::models::InputScaling::Identity)
+                                        : _lpips_metric->forward(pred_lpips, target_lpips,
+                                                                 lfs::core::nn::models::InputScaling::Identity);
                         }
-                        auto evaluate_lpips = [&, pred_lpips, target_lpips] {
-                            lfs::core::TensorLabelScope lpips_label("eval.lpips");
-                            const auto lpips_wall_start = std::chrono::steady_clock::now();
-                            auto value = mask.is_valid()
-                                             ? _lpips_metric->forward(pred_lpips, target_lpips, mask,
-                                                                      lfs::core::nn::models::InputScaling::Identity)
-                                             : _lpips_metric->forward(pred_lpips, target_lpips,
-                                                                      lfs::core::nn::models::InputScaling::Identity);
-                            if (value && std::isfinite(*value)) {
+                        if (value && std::isfinite(*value)) {
+                            if (timed) {
                                 const auto elapsed_ms = std::chrono::duration<float, std::milli>(
                                                             std::chrono::steady_clock::now() - lpips_wall_start)
                                                             .count();
@@ -1688,55 +2067,151 @@ namespace lfs::training {
                                     lpips_timed_images++;
                                 }
                                 lpips = *value;
-                                lpips_values.push_back(*value);
-                            } else if (!value) {
-                                LOG_WARN("Eval: LPIPS failed for camera '{}' ({})", cam->image_name(),
-                                         value.error().detail());
-                            } else {
-                                LOG_WARN("Eval: LPIPS produced a non-finite value for camera '{}'",
-                                         cam->image_name());
                             }
-                        };
-                        if (_lpips_metric->prefers_independent_queue() &&
-                            render_normal && cam->has_normal()) {
-                            // Materialize on the producer queue before sharing with the worker.
-                            (void)pred_lpips.data_ptr();
-                            (void)target_lpips.data_ptr();
-                            deferred_lpips = [evaluate_lpips = std::move(evaluate_lpips),
-                                              backend = *lfs::core::gpu_backend_of(pred_lpips)] {
-                                const lfs::core::GpuBackendScope backend_scope(backend);
-                                lfs::core::TensorWorkQueue queue(backend);
-                                const lfs::core::TensorWorkQueue::Scope scope(queue);
-                                evaluate_lpips();
-                            };
-                        } else {
-                            evaluate_lpips();
+                            return *value;
                         }
+                        if (!value) {
+                            LOG_WARN("Eval: LPIPS failed for camera '{}' ({})", cam->image_name(),
+                                     value.error().detail());
+                        } else {
+                            LOG_WARN("Eval: LPIPS produced a non-finite value for camera '{}'",
+                                     cam->image_name());
+                        }
+                        return std::nullopt;
+                    };
+                    if (timed && !paired && _lpips_metric->prefers_independent_queue() && cam->has_normal()) {
+                        // Materialize on the producer queue before sharing with the worker.
+                        (void)pred_lpips.data_ptr();
+                        (void)target_lpips.data_ptr();
+                        deferred_lpips = [evaluate_lpips = std::move(evaluate_lpips),
+                                          backend = *lfs::core::gpu_backend_of(pred_lpips),
+                                          &lpips_values] {
+                            const lfs::core::GpuBackendScope backend_scope(backend);
+                            lfs::core::TensorWorkQueue queue(backend);
+                            const lfs::core::TensorWorkQueue::Scope scope(queue);
+                            if (const auto value = evaluate_lpips())
+                                lpips_values.push_back(*value);
+                        };
+                        return std::nullopt;
                     }
+                    return evaluate_lpips();
                 } catch (const std::exception& e) {
                     LOG_WARN("Eval: LPIPS failed for camera '{}' ({})", cam->image_name(), e.what());
                 }
+                return std::nullopt;
+            };
+            lfs::core::Tensor aligned, aligned_displacement;
+            const auto align = [&] {
+                // Aligned from the render as rendered and rounded onto the reference's grid once, like the plain one.
+                aligned = image_for_metrics(
+                    CalibrationCorrection::align_for_scoring(unrounded_render, image_as_float01(gt_image),
+                                                             headline_pixels, aligned_displacement),
+                    view.bit_depth);
+            };
+            // Paired, the aligned render is made before LPIPS scores the plain one and goes into the same LPIPS call,
+            // so that the reference goes through the network once for both. Where LPIPS would run on a worker queue
+            // the two calls stay apart and the aligned render is made after FLIP.
+            const bool pair_lpips = score_aligned && _lpips_metric &&
+                                    !(_lpips_metric->prefers_independent_queue() && cam->has_normal());
+            if (pair_lpips) {
+                try {
+                    align();
+                } catch (const std::exception& e) {
+                    LOG_WARN("Eval: camera '{}' has no aligned scores ({})", cam->image_name(), e.what());
+                }
             }
-            view.lpips = lpips;
-            lfs::core::Tensor flip_map;
-            if (_params.optimization.eval_flip) {
+            std::optional<float> paired_aligned_lpips;
+            if (_lpips_metric) {
+                view.lpips = aligned.is_valid()
+                                 ? score_lpips(r_output.image, headline_pixels, true, &aligned, &paired_aligned_lpips)
+                                 : score_lpips(r_output.image, headline_pixels, true);
+                if (view.lpips)
+                    lpips_values.push_back(*view.lpips);
+                for (auto& set : mask_sets) {
+                    if (!set.metrics.skipped_reason.empty())
+                        continue;
+                    set.metrics.lpips = score_lpips(r_output.image, set.pixels, false);
+                    if (set.metrics.lpips)
+                        set.scores.lpips.push_back(*set.metrics.lpips);
+                }
+            }
+
+            const auto score_flip = [&](const lfs::core::Tensor& pixels, lfs::core::Tensor& map) -> std::optional<float> {
                 try {
                     // Pixels outside the mask are blanked in both images first, so the filters cannot carry
                     // differences from there into the scored area.
-                    flip_map = mask.is_valid()
-                                   ? flip_error_map(mask_image(gt_float, mask), mask_image(r_output.image, mask)) *
-                                         mask_as_float01(mask)
-                                   : flip_error_map(gt_float, r_output.image);
-                    const float flip = mask.is_valid()
-                                           ? flip_map.sum().item<float>() / mask_as_float01(mask).sum().item<float>()
-                                           : flip_map.mean().item<float>();
-                    if (std::isfinite(flip)) {
-                        view.flip = flip;
-                        flip_values.push_back(flip);
-                    }
+                    map = pixels.is_valid()
+                              ? flip_error_map(mask_image(gt_float, pixels), mask_image(r_output.image, pixels)) *
+                                    mask_as_float01(pixels)
+                              : flip_error_map(gt_float, r_output.image);
+                    const float flip = pixels.is_valid()
+                                           ? map.sum().item<float>() / mask_as_float01(pixels).sum().item<float>()
+                                           : map.mean().item<float>();
+                    if (std::isfinite(flip))
+                        return flip;
                 } catch (const std::exception& e) {
                     LOG_WARN("Eval: FLIP failed for camera '{}' ({})", cam->image_name(), e.what());
                 }
+                return std::nullopt;
+            };
+            lfs::core::Tensor flip_map;
+            if (_params.optimization.eval_flip) {
+                view.flip = score_flip(headline_pixels, flip_map);
+                if (view.flip)
+                    flip_values.push_back(*view.flip);
+                for (auto& set : mask_sets) {
+                    if (!set.metrics.skipped_reason.empty())
+                        continue;
+                    lfs::core::Tensor set_map;
+                    set.metrics.flip = score_flip(set.pixels, set_map);
+                    if (set.metrics.flip)
+                        set.scores.flip.push_back(*set.metrics.flip);
+                }
+            }
+            // A paired alignment that failed has already logged its warning.
+            if (score_aligned && (!pair_lpips || aligned.is_valid())) {
+                try {
+                    if (!pair_lpips)
+                        align();
+                    const float aligned_psnr = _psnr_metric->compute(aligned, gt_image, headline_pixels);
+                    const float aligned_ssim = _ssim_metric->compute_evaluation(aligned, gt_image, headline_pixels,
+                                                                                headline_erodes, cam->image_name());
+                    if (std::isfinite(aligned_psnr) && std::isfinite(aligned_ssim)) {
+                        view.psnr_aligned = aligned_psnr;
+                        view.ssim_aligned = aligned_ssim;
+                        psnr_aligned_values.push_back(aligned_psnr);
+                        ssim_aligned_values.push_back(aligned_ssim);
+                    }
+                    if (_lpips_metric) {
+                        view.lpips_aligned = pair_lpips ? paired_aligned_lpips : score_lpips(aligned, headline_pixels, false);
+                        if (view.lpips_aligned)
+                            lpips_aligned_values.push_back(*view.lpips_aligned);
+                    }
+                    const auto offsets = aligned_displacement.to_vector();
+                    for (size_t i = 0; i < offsets.size(); i += 2)
+                        displacement_lengths.push_back(std::hypot(offsets[i], offsets[i + 1]));
+                    aligned_images++;
+                } catch (const std::exception& e) {
+                    LOG_WARN("Eval: camera '{}' has no aligned scores ({})", cam->image_name(), e.what());
+                }
+            }
+            if (score_mask_sets) {
+                view.sets[headline] = MaskSetMetrics{.psnr = view.psnr,
+                                                     .ssim = view.ssim,
+                                                     .lpips = view.lpips,
+                                                     .flip = view.flip,
+                                                     .evaluated_pixel_fraction = view.evaluated_pixel_fraction,
+                                                     .psnr_aligned = view.psnr_aligned,
+                                                     .ssim_aligned = view.ssim_aligned,
+                                                     .lpips_aligned = view.lpips_aligned};
+                auto& headline_scores = set_scores[static_cast<size_t>(headline)];
+                headline_scores.psnr.push_back(psnr);
+                headline_scores.ssim.push_back(ssim);
+                headline_scores.fraction.push_back(view.evaluated_pixel_fraction);
+                if (view.lpips)
+                    headline_scores.lpips.push_back(*view.lpips);
+                if (view.flip)
+                    headline_scores.flip.push_back(*view.flip);
             }
             auto accumulate_bias = [&](const lfs::core::Tensor& image,
                                        std::vector<float>& br,
@@ -1748,8 +2223,8 @@ namespace lfs::training {
                 }
                 const auto difference = image - gt_float;
                 const auto channel_mean =
-                    mask.is_valid()
-                        ? mask_image(difference, mask).sum({1, 2}) / mask_as_float01(mask).sum().item<float>()
+                    headline_pixels.is_valid()
+                        ? mask_image(difference, headline_pixels).sum({1, 2}) / mask_as_float01(headline_pixels).sum().item<float>()
                         : difference.mean({1, 2});
                 const auto channel_cpu = channel_mean.cpu().contiguous();
                 const float* const bias = channel_cpu.ptr<float>();
@@ -1760,7 +2235,7 @@ namespace lfs::training {
             accumulate_bias(render_raw, bias_r_values, bias_g_values, bias_b_values);
             accumulate_bias(r_output.image, bias_corr_r_values, bias_corr_g_values, bias_corr_b_values);
 
-            if (render_normal && cam->has_normal()) {
+            if (cam->has_normal()) {
                 try {
                     if (!r_output.normal.is_valid() || r_output.normal.numel() == 0) {
                         LOG_DEBUG("Eval: normal_angle_deg skipped for '{}': rendered normal is empty",
@@ -1910,6 +2385,22 @@ namespace lfs::training {
                 const auto metadata = lfs::core::provenance_to_json(stamp);
                 auto gt_vis = image_as_float01(gt_image);
                 auto render_vis = r_output.image;
+                const size_t C = gt_vis.shape()[0], H = gt_vis.shape()[1], W = gt_vis.shape()[2];
+                const int tile_width = static_cast<int>(W);
+                const int band_height = caption_band_height(static_cast<int>(H));
+                const auto gap_column = lfs::core::Tensor::full({C, H, 4}, 1.0f, gt_vis.device());
+                const auto captioned_row = [&](const lfs::core::Tensor& left, const lfs::core::Tensor& right,
+                                               const std::string_view pixels) {
+                    const auto caption = [pixels](const std::string& image) {
+                        return pixels.empty() ? image : std::format("{}, {}", image, pixels);
+                    };
+                    const std::array captions{ImageCaption{0, caption(source.image_labels[0])},
+                                              ImageCaption{tile_width + 4, caption(source.image_labels[1])}};
+                    return lfs::core::Tensor::cat({caption_band(captions, 2 * tile_width + 4, band_height),
+                                                   lfs::core::Tensor::cat({left, gap_column, right}, 2)},
+                                                  1);
+                };
+                lfs::core::Tensor grid;
                 if (user_mask_applied) {
                     // Rows: as rendered, with the mask applied, with the inverted mask applied inside the valid view.
                     assert(mask.is_valid() && mask.ndim() == 2);
@@ -1918,18 +2409,14 @@ namespace lfs::training {
                                                                     : lfs::core::Tensor::full(scored.shape(), 1.0f,
                                                                                               scored.device());
                     const auto left_out = (scored * -1.0f + 1.0f) * valid;
-                    const size_t C = gt_vis.shape()[0], H = gt_vis.shape()[1], W = gt_vis.shape()[2];
-                    const auto gap_column = lfs::core::Tensor::full({C, H, 4}, 1.0f, gt_vis.device());
                     const auto gap_row = lfs::core::Tensor::full({C, 4, 2 * W + 4}, 1.0f, gt_vis.device());
-                    const auto row = [&](const lfs::core::Tensor& weight) {
+                    const auto row = [&](const lfs::core::Tensor& weight, const std::string_view pixels) {
                         const auto w = weight.unsqueeze(0).expand({(int)C, (int)H, (int)W});
-                        return lfs::core::Tensor::cat({gt_vis * w, gap_column, render_vis * w}, 2);
+                        return captioned_row(gt_vis * w, render_vis * w, pixels);
                     };
-                    const auto as_rendered = lfs::core::Tensor::cat({gt_vis, gap_column, render_vis}, 2);
-                    lfs::core::image_io::save_image_async(
-                        eval_dir / (stem + ".png"),
-                        lfs::core::Tensor::cat({as_rendered, gap_row, row(scored), gap_row, row(left_out)}, 1).contiguous(),
-                        metadata);
+                    grid = lfs::core::Tensor::cat({captioned_row(gt_vis, render_vis, "Unmasked"), gap_row,
+                                                   row(scored, "Mask"), gap_row, row(left_out, "Inverted")},
+                                                  1);
                 } else {
                     if (mask.is_valid()) {
                         const auto mask_3d = mask_as_float01(mask).unsqueeze(0).expand(
@@ -1937,19 +2424,19 @@ namespace lfs::training {
                         gt_vis = gt_vis * mask_3d;
                         render_vis = render_vis * mask_3d;
                     }
-                    lfs::core::image_io::save_images_async(eval_dir / (stem + ".png"), {gt_vis.clone(), render_vis.clone()},
-                                                           true, // horizontal
-                                                           4,    // separator width
-                                                           metadata);
+                    grid = captioned_row(gt_vis, render_vis, "");
                 }
+                lfs::core::image_io::save_image_async(eval_dir / (stem + ".png"), grid.contiguous(), metadata);
                 if (flip_map.is_valid()) {
                     lfs::core::image_io::save_image_async(
-                        eval_dir / (stem + "_flip.png"),
+                        flip_dir / (stem + ".png"),
                         flip_error_image(flip_map).to(lfs::core::DataType::Float32).div(255.0f));
                 }
                 saved_images++;
             }
         }
+        if (!result.cancelled && on_view_boundary && !on_view_boundary())
+            result.cancelled = true;
 
         // Wait for queued eval PNGs before returning so callers can read them
         // without racing the BatchImageSaver workers.
@@ -1965,6 +2452,10 @@ namespace lfs::training {
         if (_lpips_metric) {
             _lpips_metric->release_activations();
             lfs::core::Tensor::trim_memory_pool();
+        }
+        if (result.cancelled) {
+            LOG_INFO("Evaluation stopped at iteration {} after {} views", iteration, result.views.size());
+            return result;
         }
         const auto end_time = std::chrono::steady_clock::now();
         const auto elapsed = std::chrono::duration<float>(end_time - start_time).count();
@@ -1990,19 +2481,59 @@ namespace lfs::training {
         }
         result.normal_angle_deg = mean_of_finite(normal_values);
         result.depth_absrel = mean_of_finite(depth_values);
+        const auto summarize = [](const MaskSetScores& scores) {
+            MaskSetMetrics summary;
+            if (!scores.psnr.empty()) {
+                summary.psnr = std::accumulate(scores.psnr.begin(), scores.psnr.end(), 0.0f) / scores.psnr.size();
+                summary.ssim = std::accumulate(scores.ssim.begin(), scores.ssim.end(), 0.0f) / scores.ssim.size();
+            }
+            summary.lpips = mean_of_finite(scores.lpips);
+            summary.flip = mean_of_finite(scores.flip);
+            summary.evaluated_pixel_fraction = mean_of_finite(scores.fraction).value_or(0.0f);
+            return summary;
+        };
+        if (mask_sets_scored) {
+            result.headline = headline;
+            for (const auto set : report)
+                result.sets[set] = summarize(set_scores[static_cast<size_t>(set)]);
+        } else if (!report.empty()) {
+            LOG_WARN("Eval: no evaluation mask was applied, so every pixel was scored and the pixel sets {} were not",
+                     _params.optimization.eval_mask_report);
+        }
         const size_t elapsed_denom = evaluated_images > 0 ? evaluated_images : std::max<size_t>(val_dataset_size, 1);
         result.elapsed_time = elapsed / static_cast<float>(elapsed_denom);
 
         if (skipped_images > 0) {
             LOG_WARN("Eval: skipped {} / {} images due to mask/metric failures", skipped_images, val_dataset_size);
         }
+        if (score_aligned) {
+            // Averaged like the plain PSNR and SSIM.
+            if (!psnr_aligned_values.empty()) {
+                const auto count = static_cast<float>(psnr_aligned_values.size());
+                result.psnr_aligned = std::accumulate(psnr_aligned_values.begin(), psnr_aligned_values.end(), 0.0f) / count;
+                result.ssim_aligned = std::accumulate(ssim_aligned_values.begin(), ssim_aligned_values.end(), 0.0f) / count;
+            }
+            result.lpips_aligned = mean_of_finite(lpips_aligned_values);
+            std::ranges::sort(displacement_lengths);
+            const auto n = displacement_lengths.size();
+            const float median = n ? .5f * (displacement_lengths[(n - 1) / 2] + displacement_lengths[n / 2]) : 0.f;
+            const auto scores = result.aligned_scores();
+            result.alignment_summary = std::format(
+                "Aligned {} views, displacement median {:.3f} px, maximum {:.3f} px{}", aligned_images, median,
+                n ? displacement_lengths.back() : 0.f, scores.empty() ? "" : "; aligned " + scores);
+            LOG_INFO("{}", result.alignment_summary);
+        }
         if (evaluated_images == 0) {
             LOG_WARN("Eval: no images were successfully evaluated at iteration {}", iteration);
-            _reporter->write_view_evaluations(result, evaluated_split());
+            if (_reporter && source.report_scores)
+                _reporter->write_view_evaluations(result, evaluated_split());
             return result;
         }
 
         result.valid = true;
+
+        if (!source.report_scores)
+            return result;
 
         // Emit evaluation completed event for GUI display and other subscribers.
         lfs::core::events::state::EvaluationCompleted{
@@ -2014,9 +2545,10 @@ namespace lfs::training {
             .num_gaussians = result.num_gaussians}
             .emit();
 
-        // Add metrics to reporter
-        _reporter->add_metrics(result);
-        _reporter->write_view_evaluations(result, evaluated_split());
+        if (_reporter) {
+            _reporter->add_metrics(result);
+            _reporter->write_view_evaluations(result, evaluated_split());
+        }
 
         if (_params.optimization.enable_save_eval_images) {
             std::cout << "Saved " << saved_images << " evaluation images to: " << lfs::core::path_to_utf8(eval_dir) << std::endl;

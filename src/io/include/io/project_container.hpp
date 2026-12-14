@@ -89,11 +89,13 @@ namespace lfs::io::project {
     inline constexpr Fourcc FOURCC_SPLT = make_fourcc('S', 'P', 'L', 'T');
     inline constexpr Fourcc FOURCC_PCLD = make_fourcc('P', 'C', 'L', 'D');
     inline constexpr Fourcc FOURCC_MESH = make_fourcc('M', 'E', 'S', 'H');
+    inline constexpr Fourcc FOURCC_COLV = make_fourcc('C', 'O', 'L', 'V');
     inline constexpr Fourcc FOURCC_CKPT = make_fourcc('C', 'K', 'P', 'T');
     inline constexpr Fourcc FOURCC_PPIS = make_fourcc('P', 'P', 'I', 'S');
     inline constexpr Fourcc FOURCC_GUIL = make_fourcc('G', 'U', 'I', 'L');
     inline constexpr Fourcc FOURCC_VIEW = make_fourcc('V', 'I', 'E', 'W');
     inline constexpr Fourcc FOURCC_EDTR = make_fourcc('E', 'D', 'T', 'R');
+    inline constexpr Fourcc FOURCC_SHDR = make_fourcc('S', 'H', 'D', 'R');
     inline constexpr Fourcc FOURCC_SEQR = make_fourcc('S', 'E', 'Q', 'R');
     inline constexpr Fourcc FOURCC_NODE = make_fourcc('N', 'O', 'D', 'E');
     inline constexpr Fourcc FOURCC_METR = make_fourcc('M', 'E', 'T', 'R');
@@ -152,6 +154,9 @@ namespace lfs::io::project {
         // Scene nodes reference an external 3D Tiles tileset (REFS, source kind
         // "tiles3d"); readers without it report an unsupported feature.
         TILESET_REFERENCES = 10,
+        COLLISION_VOLUMES_V1 = 11,
+        USER_SHADERS_V1 = 12,
+        CAMERA_MASK_ASSETS_V1 = 13,
     };
 
     [[nodiscard]] LFS_IO_API CapabilitySet supported_reader_capabilities();
@@ -411,6 +416,9 @@ namespace lfs::io::project {
         ProjectReader& operator=(const ProjectReader&) = delete;
         ~ProjectReader();
 
+        // Retain the already validated commit and native file handle; never reopen by path.
+        [[nodiscard]] ProjectReader share() const { return ProjectReader(impl_); }
+        [[nodiscard]] lfs::Result<void> validate_source_identity() const;
         [[nodiscard]] const std::filesystem::path& path() const noexcept;
         [[nodiscard]] std::uint64_t physical_file_size() const noexcept;
         [[nodiscard]] OpenState open_state() const noexcept;
@@ -530,6 +538,10 @@ namespace lfs::io::project {
         std::optional<std::filesystem::path> writer_lock_anchor = std::nullopt;
         std::optional<WriterLockLease> writer_lock_lease =
             std::nullopt;
+        lfs::core::Uuid expected_project_uuid = {};
+        lfs::core::Uuid expected_commit_uuid = {};
+        std::chrono::milliseconds writer_lock_wait{0};
+        ReaderOptions compatibility = {};
     };
 
     struct AppendOptions {
@@ -554,6 +566,71 @@ namespace lfs::io::project {
         std::optional<std::uint64_t> expected_stream_bytes = std::nullopt;
     };
 
+    // Payload bytes in fixed 64 MiB segments. Preparing a framed chunk from it
+    // frees each segment once no record still reads it, so the payload and
+    // its compressed form are never resident together.
+    class LFS_IO_API SegmentedPayload {
+    public:
+        // Equals the framed record size, so no record spans two segments.
+        static constexpr std::size_t SEGMENT_BYTES = 64ull * 1024 * 1024;
+
+        SegmentedPayload() = default;
+        SegmentedPayload(SegmentedPayload&&) noexcept = default;
+        SegmentedPayload& operator=(SegmentedPayload&&) noexcept = default;
+
+        // Zero-filled. Pages are committed when first written, so allocating
+        // does not touch the payload.
+        [[nodiscard]] static lfs::Result<SegmentedPayload> allocate(std::uint64_t bytes);
+
+        [[nodiscard]] std::size_t size() const noexcept { return size_; }
+        [[nodiscard]] std::size_t segment_count() const noexcept { return segments_.size(); }
+        [[nodiscard]] std::span<const std::byte> segment(std::size_t index) const noexcept;
+        // The contiguous bytes from offset to the end of its segment.
+        [[nodiscard]] std::span<std::byte> window(std::size_t offset) noexcept;
+        void read(std::size_t offset, std::span<std::byte> destination) const noexcept;
+        void release(std::size_t index) noexcept;
+
+    private:
+        struct Free {
+            void operator()(std::byte* bytes) const noexcept;
+        };
+        std::vector<std::unique_ptr<std::byte, Free>> segments_;
+        std::size_t size_ = 0;
+    };
+
+    // Compress once before choosing a publication strategy. The immutable stored
+    // representation is written without another compression or payload copy; a
+    // STORED payload is referenced, so it must outlive the prepared chunk.
+    class LFS_IO_API PreparedChunk {
+    public:
+        PreparedChunk(PreparedChunk&&) noexcept = default;
+        PreparedChunk& operator=(PreparedChunk&&) noexcept = default;
+        [[nodiscard]] std::uint64_t stored_bytes() const noexcept { return stored_bytes_; }
+        [[nodiscard]] std::uint64_t logical_bytes() const noexcept { return logical_bytes_; }
+        // The logical payload, decompressed and unshuffled.
+        [[nodiscard]] lfs::Result<std::vector<std::byte>> decode() const;
+        // Conservative layout estimate, including tensor alignment and CRC tables.
+        [[nodiscard]] std::uint64_t occupied_bytes() const noexcept {
+            const bool blocks = options_.block_crcs || stored_bytes() >= BLOCK_CRC_REQUIRED_AT;
+            return stored_bytes() + CHUNK_HEADER_BYTES +
+                   (options_.tensor_payload ? 2 * (TENSOR_PAYLOAD_ALIGNMENT - 1) : CHUNK_ALIGNMENT - 1) +
+                   (blocks ? BLOCK_CRC_HEADER_BYTES + ((stored_bytes() + BLOCK_CRC_BYTES - 1) / BLOCK_CRC_BYTES) * sizeof(std::uint32_t) : 0);
+        }
+
+    private:
+        friend class ProjectWriter;
+        PreparedChunk() = default;
+        // Stored bytes in file order: the framed header and table, then one
+        // piece per record.
+        std::vector<std::unique_ptr<std::byte[]>> bytes_;
+        std::vector<std::span<const std::byte>> stored_;
+        // Keeps referenced STORED segments alive.
+        std::shared_ptr<const void> stored_owner_;
+        std::uint64_t stored_bytes_ = 0;
+        std::uint64_t logical_bytes_ = 0;
+        ChunkWriteOptions options_;
+    };
+
     struct CommitOptions {
         CommitKind kind = CommitKind::Explicit;
         lfs::core::Uuid commit_uuid = {};
@@ -566,6 +643,7 @@ namespace lfs::io::project {
         Version min_safe_writer_version{1, 0};
         CapabilitySet extra_reader_capabilities;
         CapabilitySet extra_writer_capabilities;
+        bool recompute_shader_capabilities = false;
     };
 
     struct CompactionOptions {
@@ -634,6 +712,16 @@ namespace lfs::io::project {
         [[nodiscard]] lfs::Result<void>
         write_chunk(const ChunkKey& key, std::span<const std::byte> payload,
                     const ChunkWriteOptions& options = {});
+        [[nodiscard]] static lfs::Result<PreparedChunk>
+        prepare_chunk(std::span<const std::byte> payload,
+                      const ChunkWriteOptions& options = {});
+        // Consumes the payload: framed compression frees its segments as the
+        // records that read them finish. On failure the payload is gone.
+        [[nodiscard]] static lfs::Result<PreparedChunk>
+        prepare_chunk(SegmentedPayload&& payload,
+                      const ChunkWriteOptions& options = {});
+        [[nodiscard]] lfs::Result<void>
+        write_prepared_chunk(const ChunkKey& key, const PreparedChunk& payload);
         [[nodiscard]] lfs::Result<void>
         set_preview(std::span<const std::byte> png_bytes);
         [[nodiscard]] lfs::Result<std::ostream*>
@@ -667,6 +755,10 @@ namespace lfs::io::project {
     private:
         struct Impl;
         explicit ProjectWriter(std::unique_ptr<Impl> impl);
+        [[nodiscard]] lfs::Result<void> validate_chunk_write(const ChunkKey& key,
+                                                             const ChunkWriteOptions& options) const;
+        [[nodiscard]] lfs::Result<void> publish_placed_chunk(const ChunkKey& key,
+                                                             lfs::Result<ChunkInfo> placed);
         std::unique_ptr<Impl> impl_;
     };
 

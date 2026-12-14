@@ -50,11 +50,18 @@ namespace lfs::vis::gui {
         void prepareDirect(float w, float h);
         void syncDirectLayout(float w, float h);
         bool ensureContext();
+        SDL_Window* nativeWindow() const;
+        RmlUIManager* manager() const { return manager_; }
+        bool externalAllowed() const { return floating_ && manager_->externalWindowsAllowed(context_name_); }
+        bool restoredExternalBounds(float* bounds) const { return externalAllowed() && manager_->restoredExternalBounds(context_name_, bounds); }
+        bool configureExternal(float x, float y, float w, float h, bool desktop_coordinates);
+        GraphicsContext* nativeGraphics() const { return manager_->nativeGraphics(rml_context_); }
         bool ensureDocumentLoaded();
         bool reloadDocument();
         void releaseRendererResources();
 
         void setInput(const PanelInputState* input) { input_ = input; }
+        void suspendInput(bool keep_pointer_input = false);
         void setKeyboardHandler(std::function<bool(const FrameInputEvent&)> handler) { keyboard_handler_ = std::move(handler); }
         bool hasInput() const { return input_ != nullptr; }
         bool wantsKeyboard() const { return wants_keyboard_; }
@@ -72,13 +79,17 @@ namespace lfs::vis::gui {
         }
         void setForeground(bool fg) { foreground_ = fg; }
         void setFloating(bool floating);
+        void setPanelId(std::string id) { panel_id_ = std::move(id); }
+        void setWindowPresentation(std::optional<FloatingWindowState> state);
+        std::optional<PanelDrawBounds> titleControlsBounds() const;
         void setInputClipY(float y_min, float y_max) {
             clip_y_min_ = y_min;
             clip_y_max_ = y_max;
         }
         bool needsAnimationFrame() const {
-            return render_needed_ || content_dirty_ || animation_active_ || scheduledUpdateDue() || tooltip_.revealDue();
+            return nativeDragActive() || render_needed_ || content_dirty_ || animation_active_ || scheduledUpdateDue() || tooltip_.revealDue();
         }
+        bool nativeDragActive() const;
         [[nodiscard]] bool needsImmediateAnimationFrame() const {
             return content_height_settling_;
         }
@@ -93,6 +104,38 @@ namespace lfs::vis::gui {
 
     private:
         friend class lfs::vis::WindowInputDispatchTest;
+
+        // Registered after Python on_mount. Panel-specific close handlers run
+        // first; this listener does not stop the click.
+        class CloseButtonListener final : public Rml::EventListener {
+        public:
+            explicit CloseButtonListener(RmlPanelHost* host) : host_(host) {}
+            void ProcessEvent(Rml::Event& event) override;
+
+        private:
+            RmlPanelHost* host_;
+        };
+
+        void bindCloseButton();
+        void syncWindowControls();
+        FloatingWindowState windowState() const { return presentation_.value_or(FloatingWindowState::Normal); }
+        std::string_view panelId() const { return panel_id_.empty() ? std::string_view(context_name_) : std::string_view(panel_id_); }
+        class WindowControlListener final : public Rml::EventListener {
+        public:
+            explicit WindowControlListener(RmlPanelHost* host) : host_(host) {}
+            void ProcessEvent(Rml::Event& event) override;
+
+        private:
+            RmlPanelHost* host_;
+        };
+        WindowControlListener window_control_listener_{this};
+        Rml::Element* minimize_button_ = nullptr;
+        Rml::Element* pin_button_ = nullptr;
+        Rml::Element* maximize_button_ = nullptr;
+        // Last render request, not an independent window-state owner.
+        std::optional<FloatingWindowState> presentation_;
+        std::string panel_id_;
+        std::optional<float> window_scroll_top_;
         bool scheduledUpdateDue() const {
             return next_update_at_ && std::chrono::steady_clock::now() >= *next_update_at_;
         }
@@ -142,7 +185,8 @@ namespace lfs::vis::gui {
         bool content_dirty_ = true;
 
         std::string base_rcss_;
-        bool base_rcss_loaded_ = false;
+        std::string panel_theme_rcss_;
+        bool stylesheets_loaded_ = false;
         std::size_t last_theme_signature_ = 0;
         bool has_theme_signature_ = false;
         bool has_text_focus_ = false;
@@ -150,6 +194,8 @@ namespace lfs::vis::gui {
 
         bool foreground_ = false;
         bool floating_ = false;
+        bool desktop_requested_ = false;
+        float desktop_bounds_[4]{};
         float clip_y_min_ = -1.0f;
         float clip_y_max_ = -1.0f;
         const PanelInputState* input_ = nullptr;
@@ -179,8 +225,14 @@ namespace lfs::vis::gui {
         // Per-button capture so scrollbar drags continue when the cursor
         // leaves the panel and the matching Up always reaches RmlUI.
         bool mouse_captured_[3] = {false, false, false};
+        // Element that received the button press. RmlUi sends mouseup only to
+        // the current hover, which is empty once the cursor leaves the panel.
+        Rml::ObserverPtr<Rml::Element> pointer_press_target_[3];
         std::string resize_cursor_override_;
         Rml::Element* live_inspector_resize_target_ = nullptr;
+        CloseButtonListener close_listener_{this};
+        Rml::Element* close_button_ = nullptr;
+        bool close_button_bound_ = false;
         float live_inspector_resize_start_y_ = 0.0f;
         float live_inspector_resize_start_height_ = 0.0f;
         RmlTooltipController tooltip_;

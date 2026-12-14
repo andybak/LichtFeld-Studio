@@ -377,25 +377,19 @@ namespace lfs::vis {
                 in_flight = active;
             }
 
-            const auto stale = std::max_element(
-                gt_comparison_image_cache_.begin(), gt_comparison_image_cache_.end(),
-                [&source_key](const auto& lhs, const auto& rhs) {
-                    const auto rank = [&source_key](const auto& entry) {
-                        if (!entry.image || !entry.image->is_valid()) {
-                            return 0;
-                        }
-                        return entry.camera_uid == source_key.camera_uid &&
-                                       entry.image_path == source_key.image_path
-                                   ? 2
-                                   : 1;
-                    };
-                    const int lhs_rank = rank(lhs);
-                    const int rhs_rank = rank(rhs);
-                    return lhs_rank != rhs_rank ? lhs_rank < rhs_rank
-                                                : lhs.last_used < rhs.last_used;
-                });
-            if (stale != gt_comparison_image_cache_.end() && stale->image &&
-                stale->image->is_valid()) {
+            // Only an earlier image of the SAME camera, at any resolution, may stand in
+            // while the request is in flight: another camera's ground truth beside this
+            // camera's render reads as a misaligned frame.
+            const GTComparisonImageCacheEntry* stale = nullptr;
+            for (const auto& entry : gt_comparison_image_cache_) {
+                if (entry.image && entry.image->is_valid() &&
+                    entry.camera_uid == source_key.camera_uid &&
+                    entry.image_path == source_key.image_path &&
+                    (!stale || stale->last_used < entry.last_used)) {
+                    stale = &entry;
+                }
+            }
+            if (stale) {
                 result.stale_image = stale->image;
             }
             result.grace_elapsed =
@@ -1166,7 +1160,7 @@ namespace lfs::vis {
                     std::get<GTComparisonPreviewRequest>(request);
                 try {
                     lfs::core::Tensor gt_tensor;
-                    if (preview.mode == GTComparisonMode::RGB) {
+                    if (gtComparisonUsesRGBReference(preview.mode)) {
                         std::shared_ptr<lfs::core::Tensor> retained;
                         {
                             std::lock_guard lock(gt_comparison_image_mutex_);
@@ -1202,7 +1196,7 @@ namespace lfs::vis {
                             }
                         }
                     }
-                    if (preview.mode == GTComparisonMode::RGB) {
+                    if (gtComparisonUsesRGBReference(preview.mode)) {
                         if (gt_tensor.is_valid() && gt_tensor.ndim() == 3) {
                             const auto gt_layout = lfs::rendering::detectImageLayout(gt_tensor);
                             if (gt_layout != lfs::rendering::ImageLayout::Unknown) {
@@ -1284,7 +1278,7 @@ namespace lfs::vis {
                     image = gt_comparison_detail::convertDisplayTensorToUInt8(image);
                     if (!image || !image->is_valid()) {
                         image.reset();
-                        error = preview.mode == GTComparisonMode::RGB
+                        error = gtComparisonUsesRGBReference(preview.mode)
                                     ? "RGB GT comparison could not load the source image"
                                 : preview.mode == GTComparisonMode::Depth
                                     ? "Depth GT comparison could not load the camera depth map"

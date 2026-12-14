@@ -120,13 +120,42 @@ namespace lfs::core::tensor_ops {
         launch_masked_fill_impl(data, mask, val, n, s);
     }
 
-    template <typename T>
+    template <typename T, typename ScanT>
     __global__ void masked_scatter_compact_kernel(T* data, const unsigned char* mask,
-                                                  const T* src, const int* scan, size_t n) {
-        size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                                  const T* src, const ScanT* scan, size_t n) {
+        // 64-bit: blockIdx.x * blockDim.x in 32 bits wraps at 2^32 threads.
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (idx < n && mask[idx]) {
             data[idx] = src[scan[idx]];
         }
+    }
+
+    namespace {
+        // Reads a mask byte as a 64-bit count. CUB's scan accumulates in the type of its input and initial value,
+        // and two bytes sum as int, so a 64-bit output alone would still count in int.
+        struct mask_byte_as_int64 {
+            __host__ __device__ std::int64_t operator()(unsigned char selected) const {
+                return static_cast<std::int64_t>(selected);
+            }
+        };
+    } // namespace
+
+    template <typename T, typename ScanT, typename CountIt>
+    void masked_scatter_with_scan(T* data, const unsigned char* mask, CountIt counts, const T* src, size_t n,
+                                  cudaStream_t stream) {
+        ScopedDeviceBuffer scan_result(
+            n * sizeof(ScanT), stream, "tensor.masked_scatter_scan");
+        run_cub_operation(
+            "cub::DeviceScan::ExclusiveSum", stream,
+            [&](void* workspace, size_t& workspace_bytes) {
+                return cub::DeviceScan::ExclusiveSum(
+                    workspace, workspace_bytes, counts, scan_result.as<ScanT>(), n, stream);
+            });
+
+        const size_t blocks = (n + 255) / 256;
+        masked_scatter_compact_kernel<T, ScanT><<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+            data, mask, src, scan_result.as<ScanT>(), n);
+        LFS_CUDA_LAUNCH_CHECK(stream, "tensor.masking.masked_scatter_compact");
     }
 
     template <typename T>
@@ -134,20 +163,14 @@ namespace lfs::core::tensor_ops {
                                     const T* src, size_t n, size_t src_size, cudaStream_t stream) {
         if (n == 0 || src_size == 0)
             return;
-
-        ScopedDeviceBuffer scan_result(
-            n * sizeof(int), stream, "tensor.masked_scatter_scan");
-        run_cub_operation(
-            "cub::DeviceScan::ExclusiveSum", stream,
-            [&](void* workspace, size_t& workspace_bytes) {
-                return cub::DeviceScan::ExclusiveSum(
-                    workspace, workspace_bytes, mask, scan_result.as<int>(), n, stream);
-            });
-
-        int blocks = (n + 255) / 256;
-        masked_scatter_compact_kernel<T><<<blocks, 256, 0, stream>>>(
-            data, mask, src, scan_result.as<int>(), n);
-        LFS_CUDA_LAUNCH_CHECK(stream, "tensor.masking.masked_scatter_compact");
+        // The scan counts the selected elements before each one. An int holds the count of any mask of at most
+        // INT32_MAX elements, which scans as before; a longer mask scans in 64 bits.
+        if (n <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+            masked_scatter_with_scan<T, int>(data, mask, mask, src, n, stream);
+        } else {
+            masked_scatter_with_scan<T, std::int64_t>(
+                data, mask, thrust::make_transform_iterator(mask, mask_byte_as_int64{}), src, n, stream);
+        }
     }
 
     void launch_masked_scatter(float* data, const unsigned char* mask,
@@ -413,11 +436,18 @@ namespace lfs::core::tensor_ops {
         *out_trap = device_fault_trap_after_record_for_launch();
     }
 
-    __global__ void index_cast_kernel(const int64_t* input, int* output, size_t count, size_t extent,
+    __global__ void index_cast_kernel(const int64_t* input, int* output, size_t count, size_t extent, int boundary_mode,
                                       DeviceFaultRecord* fault, uint32_t op_id, bool trap) {
         for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
              i < count; i += size_t(gridDim.x) * blockDim.x) {
-            const int64_t index = input[i];
+            int64_t index = input[i];
+            if (boundary_mode == 1)
+                index = index < 0 ? 0 : (uint64_t(index) >= extent ? int64_t(extent - 1) : index);
+            else if (boundary_mode == 2) {
+                index %= int64_t(extent);
+                if (index < 0)
+                    index += int64_t(extent);
+            }
             if (index < 0 || uint64_t(index) >= extent) {
                 device_fault_try_record_first(fault, op_id, index, extent, i, trap);
                 output[i] = -1;
@@ -428,15 +458,16 @@ namespace lfs::core::tensor_ops {
     }
 
     void launch_index_cast(const int64_t* input, int* output, size_t count, size_t extent,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, int boundary_mode) {
         if (count == 0)
             return;
-        DeviceFaultRecord* fault;
-        uint32_t op_id;
-        bool trap;
-        prepare_index_device_fault(0, stream, "tensor.masking.index_cast", &fault, &op_id, &trap);
+        DeviceFaultRecord* fault = nullptr;
+        uint32_t op_id = 0;
+        bool trap = false;
+        if (boundary_mode == 0)
+            prepare_index_device_fault(0, stream, "tensor.masking.index_cast", &fault, &op_id, &trap);
         const size_t blocks = std::min((count + 255) / 256, size_t{65535});
-        index_cast_kernel<<<blocks, 256, 0, stream>>>(input, output, count, extent, fault, op_id, trap);
+        index_cast_kernel<<<blocks, 256, 0, stream>>>(input, output, count, extent, boundary_mode, fault, op_id, trap);
         LFS_CUDA_LAUNCH_CHECK(stream, "tensor.masking.index_cast");
     }
 
@@ -591,7 +622,7 @@ namespace lfs::core::tensor_ops {
                                   const size_t* in_shape, const size_t* idx_shape,
                                   size_t in_rank, size_t idx_rank, int dim, size_t total, int boundary,
                                   DeviceFaultRecord* fault, uint32_t op_id, bool trap_after_record) {
-        size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (tid >= total)
             return;
 
@@ -868,6 +899,37 @@ namespace lfs::core::tensor_ops {
         launch_scatter<T>(dst, idx, src, shape, in_shape, rank, dim, n_idx, 1, stream);
     }
 
+    template <typename T, typename IndexT>
+    __global__ void index_put_rows_kernel(T* __restrict__ data, const IndexT* __restrict__ idx,
+                                          const T* __restrict__ vals, const size_t row_size,
+                                          const int64_t num_rows, const size_t total) {
+        for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < total;
+             i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+            const size_t k = i / row_size;
+            int64_t row = static_cast<int64_t>(idx[k]);
+            if (row < 0) {
+                row += num_rows;
+            }
+            if (row >= 0 && row < num_rows) {
+                data[static_cast<size_t>(row) * row_size + i % row_size] = vals[i];
+            }
+        }
+    }
+
+    template <typename T, typename IndexT>
+    void launch_index_put_rows(T* data, const IndexT* idx, const T* vals, const size_t row_size,
+                               const size_t num_rows, const size_t idx_size, cudaStream_t stream) {
+        const size_t total = idx_size * row_size;
+        if (total == 0) {
+            return;
+        }
+        constexpr unsigned threads = 256;
+        const auto blocks = static_cast<unsigned>(std::min<size_t>((total + threads - 1) / threads, 65535u * 16u));
+        index_put_rows_kernel<T, IndexT><<<blocks, threads, 0, stream>>>(
+            data, idx, vals, row_size, static_cast<int64_t>(num_rows), total);
+        LFS_CUDA_LAUNCH_CHECK(stream, "tensor.index_put_rows");
+    }
+
     void launch_index_put(float* data, const int* idx, const float* vals,
                           size_t data_size, size_t idx_size, cudaStream_t stream) {
         auto data_ptr = thrust::device_pointer_cast(data);
@@ -903,5 +965,17 @@ namespace lfs::core::tensor_ops {
     template LFS_CORE_API void launch_index_fill<float>(float*, const int*, float, const size_t*, size_t, int, size_t, cudaStream_t);
     template LFS_CORE_API void launch_index_fill<int>(int*, const int*, int, const size_t*, size_t, int, size_t, cudaStream_t);
     template LFS_CORE_API void launch_index_fill<uint8_t>(uint8_t*, const int*, uint8_t, const size_t*, size_t, int, size_t, cudaStream_t);
+
+#define LFS_INDEX_PUT_ROWS(T, I) \
+    template LFS_CORE_API void launch_index_put_rows<T, I>(T*, const I*, const T*, size_t, size_t, size_t, cudaStream_t);
+    LFS_INDEX_PUT_ROWS(float, int)
+    LFS_INDEX_PUT_ROWS(float, int64_t)
+    LFS_INDEX_PUT_ROWS(unsigned char, int)
+    LFS_INDEX_PUT_ROWS(unsigned char, int64_t)
+    LFS_INDEX_PUT_ROWS(int, int)
+    LFS_INDEX_PUT_ROWS(int, int64_t)
+    LFS_INDEX_PUT_ROWS(int64_t, int)
+    LFS_INDEX_PUT_ROWS(int64_t, int64_t)
+#undef LFS_INDEX_PUT_ROWS
 
 } // namespace lfs::core::tensor_ops

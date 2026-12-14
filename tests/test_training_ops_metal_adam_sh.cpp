@@ -18,6 +18,7 @@
 #include "core/tensor_execution.hpp"
 #include "lfs/training/idle_arena_scratch.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
+#include "lfs/training/morton_contraction.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
@@ -519,20 +520,20 @@ namespace {
 
     TEST_P(PortableAdamShMorton, AdamStepShFloatMatchesCpu) { run_step_sh(*adam, false, 0.25f); }
 
+    TEST_P(PortableAdamShMorton, AdamStepShFloatWithSkippedRowsMatchesCpu) { run_step_sh(*adam, false, 0.f); }
+
     TEST_P(PortableAdamShMorton, AdamStepShQ16WithSkippedRowsMatchesCpu) { run_step_sh(*adam, true, 0.f); }
 
     // joint_encode_zero_{rows,shN}_cu on random codes and bounds.
-    void run_encode_zero(const ops::AdamOps& adam, ops::JointLayout layout, int bits) {
-        constexpr size_t n = 700;
+    void run_encode_zero(const ops::AdamOps& adam, ops::JointLayout layout, int bits,
+                         size_t n, uint32_t width, const std::vector<int64_t>& indices) {
         const bool swizzled = layout == ops::JointLayout::SwizzledSH;
-        const uint32_t width = swizzled ? 3 : 4;
         const size_t cells = swizzled ? lfs::core::sh_swizzled_padded_n(n) * width * 4 : n * width;
         std::mt19937 rng(bits * 7 + width);
         std::vector<uint8_t> packed(cells * joint::bytes_per_cell(bits));
         for (auto& byte : packed)
             byte = static_cast<uint8_t>(rng() % 101);
         std::vector<float> bounds = pattern(joint::n_bounds_for_prims(n) * 4, 0.5f, 64);
-        const std::vector<int64_t> indices{0, 5, 5, 255, 256, 300, 511, 512, 699, 3, -1, 700};
         Tensor packed_gpu = upload(packed, {packed.size()}, DataType::UInt8);
         Tensor bounds_gpu = upload(bounds, {bounds.size() / 4, 4}, DataType::Float32);
         adam.encode_zero(packed_gpu, bounds_gpu, upload(indices, {indices.size()}, DataType::Int64),
@@ -569,6 +570,25 @@ namespace {
         }
         expect_equal(host<uint8_t>(packed_gpu), expected.bytes, "encode_zero packed");
         expect_equal(host<float>(bounds_gpu), bounds, "encode_zero bounds");
+    }
+
+    void run_encode_zero(const ops::AdamOps& adam, ops::JointLayout layout, int bits) {
+        run_encode_zero(adam, layout, bits, 700, layout == ops::JointLayout::SwizzledSH ? 3 : 4,
+                        {0, 5, 5, 255, 256, 300, 511, 512, 699, 3, -1, 700});
+    }
+
+    TEST_P(PortableAdamShMorton, EncodeZeroAppendedRowsAcrossPartialBlocksMatchesCpu) {
+        // Reproduce the first MCMC growth from the llvmpipe crash, including
+        // a live partial block and the final partial block (block 80).
+        constexpr size_t old_n = 19555, new_n = 20532;
+        std::vector<int64_t> indices(new_n - old_n);
+        std::iota(indices.begin(), indices.end(), int64_t{old_n});
+        for (const auto layout : {ops::JointLayout::Rows, ops::JointLayout::SwizzledSH}) {
+            for (const int bits : {8, 16}) {
+                SCOPED_TRACE(::testing::Message() << "layout=" << static_cast<int>(layout) << " bits=" << bits);
+                run_encode_zero(*adam, layout, bits, new_n, 3, indices);
+            }
+        }
     }
 
     TEST_P(PortableAdamShMorton, EncodeZeroRows16MatchesCpu) { run_encode_zero(*adam, ops::JointLayout::Rows, 16); }
@@ -932,22 +952,32 @@ namespace {
         return x;
     }
 
-    // launch_morton_permutation: bbox, 10-bit axes, stable sort by code.
+    // launch_morton_permutation: the contracted code space of lfs/training/morton_contraction.hpp (frame from the
+    // strided sample, 10-bit axes over [-2, 2]^3), stable sort by code.
     std::vector<int64_t> host_morton(const std::vector<float>& xyz) {
+        namespace morton = lfs::training::morton;
         const size_t n = xyz.size() / 3;
-        std::array<float, 3> lo{INFINITY, INFINITY, INFINITY}, hi{-INFINITY, -INFINITY, -INFINITY};
-        for (size_t i = 0; i < n; ++i)
-            for (int a = 0; a < 3; ++a) {
-                lo[a] = std::min(lo[a], xyz[i * 3 + a]);
-                hi[a] = std::max(hi[a], xyz[i * 3 + a]);
-            }
+        const size_t stride = morton::contraction_sample_stride(n);
+        std::vector<float> sample;
+        for (size_t i = 0; i < n; i += stride)
+            sample.insert(sample.end(), xyz.begin() + static_cast<std::ptrdiff_t>(i * 3),
+                          xyz.begin() + static_cast<std::ptrdiff_t>(i * 3 + 3));
+        const morton::ContractionFrame frame = morton::contraction_frame(sample);
+        const float inv_radius = 1.0f / frame.radius;
+        constexpr float origin = -morton::kContractedHalfExtent;
+        constexpr float mul = 1024.0f / (2.0f * morton::kContractedHalfExtent);
         std::vector<uint32_t> codes(n);
         for (size_t i = 0; i < n; ++i) {
+            std::array<float, 3> p{};
+            for (int a = 0; a < 3; ++a)
+                p[a] = (xyz[i * 3 + a] - frame.centre[a]) * inv_radius;
+            const float r = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+            if (r > 1.0f)
+                for (float& v : p)
+                    v *= (2.0f - 1.0f / r) / r;
             std::array<uint32_t, 3> q{};
             for (int a = 0; a < 3; ++a) {
-                const float length = hi[a] - lo[a];
-                const float mul = length == 0.f ? 0.f : 1024.f / length;
-                const float t = (xyz[i * 3 + a] - lo[a]) * mul;
+                const float t = (p[a] - origin) * mul;
                 q[a] = t > 0.f ? std::min(1023u, static_cast<uint32_t>(t)) : 0u;
             }
             codes[i] = (part1by2(q[2]) << 2) + (part1by2(q[1]) << 1) + part1by2(q[0]);
@@ -978,6 +1008,47 @@ namespace {
             ASSERT_EQ(permutation.dtype(), DataType::Int64);
             expect_equal(host<int64_t>(permutation), host_morton(*xyz), "morton permutation " + std::to_string(n));
         }
+    }
+
+    // MortonReorderTest.DistantOutliersKeepTheNearPointsSpreadOverManyCells (test_morton_reorder.cpp, which only CUDA
+    // builds) on this backend: a few splats far outside the scene must not stretch the grid until the rest shares a
+    // handful of cells, or neighbouring rows would sit far apart in space.
+    TEST_P(PortableAdamShMorton, DistantOutliersKeepTheNearPointsSpreadOverManyCells) {
+        constexpr size_t kNear = 32768;
+        constexpr size_t kFar = 8;
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+        std::vector<float> means;
+        means.reserve((kNear + kFar) * 3);
+        for (size_t i = 0; i < kNear * 3; ++i)
+            means.push_back(unit(rng));
+        for (size_t i = 0; i < kFar; ++i) {
+            const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+            means.insert(means.end(), {sign * 1e5f, sign * 2e5f * static_cast<float>(i + 1), -sign * 5e4f});
+        }
+        const size_t n = kNear + kFar;
+        const Tensor permutation = morton->permutation(Tensor::from_vector(means, {n, 3}, Device::GPU));
+        ASSERT_EQ(permutation.dtype(), DataType::Int64);
+        const std::vector<int64_t> order = host<int64_t>(permutation);
+        ASSERT_EQ(order.size(), n);
+        double step_sum = 0.0;
+        size_t steps = 0;
+        int64_t previous = -1;
+        for (const int64_t row : order) {
+            if (row >= static_cast<int64_t>(kNear))
+                continue;
+            if (previous >= 0) {
+                const float* a = means.data() + previous * 3;
+                const float* b = means.data() + row * 3;
+                step_sum += std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) +
+                                      (a[2] - b[2]) * (a[2] - b[2]));
+                ++steps;
+            }
+            previous = row;
+        }
+        ASSERT_EQ(steps, kNear - 1);
+        // Unsorted, consecutive near points lie about 0.66 apart; sorted over a fine grid a few hundredths.
+        EXPECT_LT(step_sum / static_cast<double>(steps), 0.1);
     }
 
     // joint_permute_{contiguous,shN}_{bounds,encode}_cu
@@ -1042,8 +1113,9 @@ namespace {
             Tensor permuted_bounds = Tensor::zeros({bounds.size()}, Device::GPU);
             morton->permute_joint(packed_gpu, bounds_gpu, perm_gpu, permuted, permuted_bounds, codec);
             const auto one_shot = host<uint8_t>(permuted);
-            // CUDA and the portable backend must produce identical codes. The CPU
-            // oracle can straddle a half-code boundary by one float ULP.
+            // Check CUDA independently against the same CPU oracle. Different
+            // devices can straddle a half-code boundary by one float ULP; only
+            // the two adjacent codes are allowed at that boundary.
             if (lfs::core::gpu_backend_available(GpuBackend::CUDA)) {
                 lfs::test::DefaultGpuBackendForTesting cuda_backend(GpuBackend::CUDA);
                 auto cuda_packed = upload(packed, {packed.size()}, DataType::UInt8);
@@ -1052,7 +1124,7 @@ namespace {
                 auto cuda_out = Tensor::zeros({packed.size()}, Device::GPU, DataType::UInt8);
                 auto cuda_out_bounds = Tensor::zeros({bounds.size()}, Device::GPU);
                 lfs::training::training_ops(GpuBackend::CUDA).morton->permute_joint(cuda_packed, cuda_bounds, cuda_perm, cuda_out, cuda_out_bounds, codec);
-                expect_equal(one_shot, host<uint8_t>(cuda_out), name + " CUDA packed");
+                expect_codes(host<uint8_t>(cuda_out), expected, std::nullopt, name + " CUDA packed");
                 expect_equal(host<float>(cuda_out_bounds), expected_bounds, name + " CUDA bounds");
             }
             expect_codes(one_shot, expected, std::nullopt, name + " packed");
@@ -1131,7 +1203,7 @@ namespace {
                 for (uint32_t c = 0; c < cells; ++c)
                     q16_encode(expected_codes, slot_index(p, c, cells), values[p * cells + c], lo, hi);
         }
-        expect_equal(host<uint8_t>(q16.shN()), expected_codes.bytes, "sh q16 codes");
+        expect_codes(host<uint8_t>(q16.shN()), expected_codes, std::nullopt, "sh q16 codes");
         expect_equal(host<float>(q16.shN_value_bounds()), expected_bounds, "sh q16 bounds");
 
         const auto gradient = pattern(lfs::core::sh_swizzled_float_count(n, rest), 0.2f, 3);

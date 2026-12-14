@@ -6,6 +6,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
+#include "git_version.h"
 #include "gui/gui_focus_state.hpp"
 #include "gui/panel_registry.hpp"
 #include "gui/rmlui/rml_document_utils.hpp"
@@ -363,6 +364,8 @@ namespace lfs::vis::gui {
                 el->SetInnerRML(LOC(key));
         };
 
+        if (auto* version = document_->GetElementById("version-text"))
+            version->SetInnerRML(GIT_TAGGED_VERSION);
         set_text("supported-text", lichtfeld::Strings::Startup::SUPPORTED_BY);
         set_text("lang-label", lichtfeld::Strings::Preferences::LANGUAGE);
         set_text("discord-link", lichtfeld::Strings::Startup::DISCORD);
@@ -425,46 +428,29 @@ namespace lfs::vis::gui {
         }
 
         row->SetProperty("display", "flex");
+        row->SetClass("is-complete", plugin_load_complete_);
         if (plugin_load_complete_) {
-            track->SetProperty("display", "block");
-            track->SetProperty("width", "360dp");
-            track->SetProperty("height", "18dp");
-            track->SetProperty("background-color", "transparent");
-            track->SetProperty("border-color", "transparent");
-            fill->SetProperty("display", "none");
-            percent->SetProperty("display", "none");
-            row->SetProperty("height", "18dp");
-            row->SetProperty("margin-top", "14dp");
             std::size_t current_count = 0;
             std::size_t total_count = 0;
-            if (extractProgressCounts(current.stage, current_count, total_count)) {
+            if (current.stage.starts_with("Plugin issue|")) {
+                const auto separator = current.stage.find('|', 13);
+                if (separator != std::string::npos) {
+                    const auto reason = current.stage.substr(13, separator - 13);
+                    const auto name = current.stage.substr(separator + 1);
+                    const char* key = reason == "manifest"
+                                          ? lichtfeld::Strings::Startup::PLUGIN_INVALID_MANIFEST
+                                      : reason == "api"
+                                          ? lichtfeld::Strings::Startup::PLUGIN_INCOMPATIBLE_API
+                                          : lichtfeld::Strings::Startup::PLUGIN_LOAD_FAILED;
+                    stage->SetInnerRML(formatRuntime(LOC(key), escapeRmlText(name)));
+                }
+            } else if (extractProgressCounts(current.stage, current_count, total_count)) {
                 stage->SetInnerRML(
                     formatRuntime(LOC(lichtfeld::Strings::Startup::LOADED_PLUGINS), current_count, total_count));
             } else {
                 stage->SetInnerRML(escapeRmlText(current.stage));
             }
-            stage->SetProperty("width", "360dp");
-            stage->SetProperty("height", "18dp");
-            stage->SetProperty("margin-left", "0");
-            stage->SetProperty("margin-top", "0");
-            stage->SetProperty("line-height", "18dp");
-            stage->SetProperty("text-align", "center");
         } else {
-            track->SetProperty("display", "block");
-            track->SetProperty("width", "300dp");
-            track->SetProperty("height", "14dp");
-            track->SetProperty("background-color", "rgba(255, 255, 255, 0.06)");
-            track->SetProperty("border-color", "rgba(255, 255, 255, 0.15)");
-            fill->SetProperty("display", "block");
-            percent->SetProperty("display", "block");
-            row->SetProperty("height", "16dp");
-            row->SetProperty("margin-top", "14dp");
-            stage->SetProperty("width", "286dp");
-            stage->SetProperty("height", "14dp");
-            stage->SetProperty("margin-left", "7dp");
-            stage->SetProperty("margin-top", "-14dp");
-            stage->SetProperty("line-height", "14dp");
-            stage->SetProperty("text-align", "center");
             stage->SetInnerRML(escapeRmlText(current.stage));
         }
         percent->SetInnerRML(std::format("{:.0f}%", current.progress * 100.0f));

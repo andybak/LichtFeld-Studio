@@ -11,15 +11,23 @@
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "io/video/video_export_options.hpp"
+#include "sequencer/timeline.hpp"
+#include "shaders/shader_service.hpp"
 #include <expected>
 #include <glm/glm.hpp>
 #include <memory>
 #include <optional>
 #include <vector>
 
+namespace lfs::rendering {
+    struct PointCloudFilterState;
+}
+
 namespace lfs::vis {
     class SceneManager;
-}
+    struct RenderSettings;
+    struct SceneRenderState;
+} // namespace lfs::vis
 
 namespace lfs::vis::gui {
 
@@ -51,6 +59,14 @@ namespace lfs::vis::gui {
         glm::mat4 world_transform{1.0f};
     };
 
+    struct VideoExportCropPolygonSnapshot {
+        lfs::core::NodeId node_id = lfs::core::NULL_NODE;
+        lfs::core::NodeId parent_splat_id = lfs::core::NULL_NODE;
+        int parent_node_index = -1;
+        lfs::core::CropPolygonData data;
+        glm::mat4 world_transform{1.0f};
+    };
+
     struct VideoExportSceneSnapshot {
         std::shared_ptr<lfs::core::SplatData> combined_model;
         // Valid only during the viewer-thread render that captured it.
@@ -60,6 +76,7 @@ namespace lfs::vis::gui {
         glm::mat4 point_cloud_transform{1.0f};
         std::vector<VideoExportMeshSnapshot> meshes;
         std::vector<glm::mat4> model_transforms;
+        shaders::EffectScene effect_scene; // of the model slots
         std::vector<int> node_active_sh_degrees;
         std::shared_ptr<lfs::core::Tensor> transform_indices;
         std::shared_ptr<lfs::core::Tensor> selection_mask;
@@ -68,6 +85,9 @@ namespace lfs::vis::gui {
         std::vector<VideoExportCropBoxSnapshot> cropboxes;
         int selected_cropbox_index = -1;
         std::optional<VideoExportEllipsoidSnapshot> active_ellipsoid;
+        // Every crop polygon filters its own splat; point clouds take the selected one, else the only enabled one.
+        std::vector<VideoExportCropPolygonSnapshot> crop_polygons;
+        int selected_crop_polygon_index = -1;
 
         [[nodiscard]] bool hasRenderableContent() const {
             return (gaussianModel() && gaussianModel()->size() > 0) ||
@@ -89,6 +109,19 @@ namespace lfs::vis::gui {
     LFS_VIS_API std::expected<VideoExportSceneSnapshot, std::string> captureVideoExportSceneSnapshot(
         const lfs::vis::SceneManager& scene_manager,
         VideoExportCapture capture = VideoExportCapture::Owned);
+
+    // The crop volume of exported point-cloud frames: the selected or only enabled crop box, else the
+    // active ellipsoid, else the selected or only enabled crop polygon.
+    LFS_VIS_API void applyVideoExportPointCloudFilters(lfs::rendering::PointCloudFilterState& filters,
+                                                       const VideoExportSceneSnapshot& snapshot,
+                                                       const lfs::vis::RenderSettings& render_settings);
+
+    // The scene state exported splat frames render with at timeline `time`, crop volumes included, with
+    // the reveal of `reveal_clip` and the custom effect of `shader_snapshot` placed in the scene of the
+    // snapshot. It points into the snapshot.
+    LFS_VIS_API lfs::vis::SceneRenderState makeVideoExportGaussianSceneState(
+        const VideoExportSceneSnapshot& snapshot, const std::optional<lfs::sequencer::RevealClip>& reveal_clip,
+        const shaders::ShaderFrameSnapshot* shader_snapshot, float time);
 
     LFS_VIS_API std::expected<lfs::io::video::VideoExportOptions, std::string> validateVideoExportOptions(
         lfs::io::video::VideoExportOptions options);

@@ -10,15 +10,15 @@ __lfs_menu_classes__ = ["ViewMenu"]
 _STREAMING_PANEL = "lfs.tiles3d"
 
 
-def _toggle_streaming_settings():
-    lf.ui.set_panel_enabled(_STREAMING_PANEL, not lf.ui.is_panel_enabled(_STREAMING_PANEL))
-
-
 def _tr_fallback(key: str, fallback: str) -> str:
     result = lf.ui.tr(key)
     if result and result != key:
         return result
     return fallback
+
+
+def _toggle_streaming_settings():
+    lf.ui.set_panel_enabled(_STREAMING_PANEL, not lf.ui.is_panel_enabled(_STREAMING_PANEL))
 
 
 @register_menu
@@ -146,6 +146,26 @@ class ViewMenu:
                 )
             )
 
+        pinned_windows = []
+        for panel_id in lf.ui.get_panel_names():
+            pinned = lf.ui.get_panel_always_on_top(panel_id)
+            if pinned is None:
+                continue
+            panel = lf.ui.get_panel(panel_id)
+            if panel is not None:
+                pinned_windows.append(menu_toggle(
+                    panel.label,
+                    lambda panel_id=panel_id, pinned=pinned: lf.ui.set_panel_always_on_top(panel_id, not pinned),
+                    pinned,
+                ))
+
+        vr = lf.ui.get_vr_state()
+        vr_enterable = vr["active"] or vr["available"]
+        # Offered while VR support is on and no headset was found: one may have
+        # been connected since startup. Finding it makes Enter VR available.
+        detect_vr = [] if vr_enterable or not lf.ui.get_vr_preferences()["enabled"] else [
+            menu_action(tr("menu.view.detect_vr"), lf.detect_vr),
+        ]
         return [
             menu_submenu(f"{tr('menu.view.theme')} · {active_theme_label}", theme_items),
             menu_submenu(tr("menu.view.ui_scale"), scale_items),
@@ -164,8 +184,38 @@ class ViewMenu:
                 lf.ui.is_panel_enabled(_STREAMING_PANEL),
                 enabled=lf.get_tiles_mode() == "stream",
             ),
-            menu_action(_tr_fallback("image_preview.reset_view", "Reset View"), lf.reset_camera),
+            menu_action(tr("menu.view.home_view"), lf.go_home,
+                        shortcut=keymap_shortcut(lf.keymap.Action.CAMERA_RESET_HOME)),
+            menu_action(tr("input_settings.action.camera_set_home"), lf.set_home,
+                        shortcut=keymap_shortcut(lf.keymap.Action.CAMERA_SET_HOME)),
+            menu_action(tr("toolbar.reset_home"), lf.reset_home,
+                        shortcut=keymap_shortcut(lf.keymap.Action.CAMERA_RESTORE_HOME)),
+            menu_separator(),
+            menu_action(tr("input_settings.action.toggle_left_dock"), lambda: lf.toggle_side_dock("left"),
+                        shortcut=keymap_shortcut(lf.keymap.Action.TOGGLE_LEFT_DOCK)),
+            menu_action(tr("input_settings.action.toggle_right_dock"), lambda: lf.toggle_side_dock("right"),
+                        shortcut=keymap_shortcut(lf.keymap.Action.TOGGLE_RIGHT_DOCK)),
+            # Disabled with the runtime status as tooltip where VR cannot run (no OpenXR runtime or headset,
+            # or a viewer without Vulkan VR support).
+            menu_action(
+                tr("input_settings.action.exit_vr") if vr["active"] else tr("menu.view.enter_vr"),
+                lambda active=vr["active"]: lf.set_vr_active(not active),
+                shortcut=keymap_shortcut(lf.keymap.Action.EXIT_VR, lf.keymap.ToolMode.VR) if vr["active"] else "",
+                enabled=vr_enterable,
+                tooltip="" if vr_enterable else vr["status"],
+            ),
+            *detect_vr,
+            menu_action(tr("input_settings.action.vr_recenter"), lf.recenter_vr,
+                        shortcut=keymap_shortcut(lf.keymap.Action.VR_RECENTER, lf.keymap.ToolMode.VR),
+                        enabled=vr["active"]),
+            menu_separator(),
             menu_action(_tr_fallback("main_panel.console", "Console"), lf.ui.toggle_system_console),
+            menu_toggle(
+                tr("scene.logging"),
+                lambda: lf.ui.set_panel_enabled("lfs.logging", not lf.ui.is_panel_enabled("lfs.logging")),
+                lf.ui.is_panel_enabled("lfs.logging"),
+            ),
+            *([menu_submenu(tr("ui.always_on_top"), pinned_windows)] if pinned_windows else []),
         ]
 
 

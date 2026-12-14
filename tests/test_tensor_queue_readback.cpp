@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <numeric>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -124,7 +125,7 @@ namespace {
         EXPECT_THROW(destination.record_stream(other), std::invalid_argument);
         EXPECT_THROW(upload.enqueue(destination, source, other), std::invalid_argument);
         EXPECT_THROW(readback.enqueue(destination, other), std::invalid_argument);
-        EXPECT_THROW(timer.mark(0, other), std::invalid_argument);
+        EXPECT_THROW((void)timer.mark(0, other), std::invalid_argument);
     }
 
     TEST(TensorQueueContract, UnavailableConstructorsRejectExplicitly) {
@@ -188,7 +189,7 @@ namespace {
         std::array<float, 6> output{};
         readback.wait(std::as_writable_bytes(std::span(output)));
         EXPECT_EQ(output, (std::array<float, 6>{1, 4, 2, 5, 3, 6}));
-        EXPECT_THROW(queue.ready(), std::runtime_error);
+        EXPECT_THROW((void)queue.ready(), std::runtime_error);
         EXPECT_THROW(queue.wait(), std::runtime_error);
         EXPECT_THROW(queue.enqueue_host_callback([](void*) {}, nullptr), std::runtime_error);
         EXPECT_THROW(queue.set_consumer_timeline(nullptr, {}), std::runtime_error);
@@ -250,6 +251,30 @@ namespace {
         consumer.wait();
         EXPECT_EQ(filled.to_vector(), std::vector<float>(4, 9.f));
         EXPECT_TRUE(fence.ready());
+    }
+
+    // A synchronous upload owes the caller only its source back (CopyRequest::synchronous): into storage that queued
+    // GPU work still uses, it returns while that work runs, and later reads see the uploaded bytes.
+    TEST(TensorQueueContract, VulkanSynchronousUploadIntoStorageInUseReturnsBeforeTheGpuFinishes) {
+        if (!gpu_backend_available(GpuBackend::Vulkan))
+            GTEST_SKIP();
+        const GpuBackendScope scope(GpuBackend::Vulkan);
+        constexpr size_t n = 2048;
+        Tensor product = Tensor::ones({n, n}, Device::GPU);
+        const Tensor identity = Tensor::eye(n, Device::GPU);
+        for (int i = 0; i < 40; ++i)
+            product = product.mm(identity);
+        Tensor destination = Tensor::empty({n}, Device::GPU);
+        destination.copy_from(product.slice(0, 0, 1).reshape({n})); // the queued work's last use of the destination
+        TensorFence queued(GpuBackend::Vulkan);
+        queued.record(TensorExecutionTarget::current());
+        if (queued.ready())
+            GTEST_SKIP() << "the GPU finished the queued work before the upload";
+        std::vector<float> values(n);
+        std::iota(values.begin(), values.end(), 0.0f);
+        destination.copy_from(Tensor::from_vector(values, {n}, Device::CPU));
+        EXPECT_FALSE(queued.ready()) << "the upload waited for the GPU";
+        EXPECT_EQ(destination.cpu().to_vector(), values);
     }
 
     TEST(TensorQueueContract, VulkanHostPathsOrderCopiesCallbacksAndTimestamps) {
@@ -476,7 +501,7 @@ namespace {
         EXPECT_THROW(destination.set_stream(other), std::invalid_argument);
         EXPECT_THROW(upload.enqueue(destination, source, other), std::invalid_argument);
         EXPECT_THROW(readback.enqueue(destination, other), std::invalid_argument);
-        EXPECT_THROW(timer.mark(0, other), std::invalid_argument);
+        EXPECT_THROW((void)timer.mark(0, other), std::invalid_argument);
         EXPECT_THROW((void)timer.mark(0, reinterpret_cast<void*>(~uintptr_t{0})), std::invalid_argument);
     }
 

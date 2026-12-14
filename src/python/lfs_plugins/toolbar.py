@@ -3,7 +3,7 @@
 """Viewport toolbars rendered from a retained RmlUI data model."""
 
 import math
-from pathlib import Path
+from _lfs_path_io import Path
 from urllib.parse import quote
 
 from .depth_view_controls import DepthViewControlsController
@@ -29,6 +29,7 @@ _OVERLAY_DOC_KEY_ATTR = "data-viewport-toolbar-doc-key"
 _toolbar_controller = None
 _MISSING = object()
 _CROP_ROI_DEFAULT = 0.1
+_CROP_ROI_GROWTH_DEFAULT = 0.0
 _SEQUENCER_PANEL_ID = "native.sequencer"
 _HISTOGRAM_PANEL_ID = "lfs.histogram"
 
@@ -204,25 +205,28 @@ def _toggle_editor_panel(panel_id, visible, set_visible):
 
 
 def _crop_roi_param_state():
-    """Return (available, LR scale, loss weight) from the live parameter owner."""
+    """Return (available, LR scale, loss weight, growth inside, crop at end) from the live parameter owner."""
     try:
         import lichtfeld as lf
 
         getter = getattr(lf, "optimization_params", None)
         params = getter() if callable(getter) else None
+        unavailable = (False, _CROP_ROI_DEFAULT, _CROP_ROI_DEFAULT, _CROP_ROI_GROWTH_DEFAULT, False)
         if params is None:
-            return False, _CROP_ROI_DEFAULT, _CROP_ROI_DEFAULT
+            return unavailable
         has_params = getattr(params, "has_params", None)
         if callable(has_params) and not has_params():
-            return False, _CROP_ROI_DEFAULT, _CROP_ROI_DEFAULT
+            return unavailable
 
         lr_scale = float(params.cropbox_lr_scale)
         loss_weight = float(params.cropbox_loss_weight)
-        if not math.isfinite(lr_scale) or not math.isfinite(loss_weight):
-            return False, _CROP_ROI_DEFAULT, _CROP_ROI_DEFAULT
-        return True, lr_scale, loss_weight
+        growth_inside = float(params.cropbox_growth_inside)
+        crop_at_end = bool(params.get("crop_to_cropbox"))
+        if not all(math.isfinite(value) for value in (lr_scale, loss_weight, growth_inside)):
+            return unavailable
+        return True, lr_scale, loss_weight, growth_inside, crop_at_end
     except (AttributeError, TypeError, ValueError, RuntimeError):
-        return False, _CROP_ROI_DEFAULT, _CROP_ROI_DEFAULT
+        return False, _CROP_ROI_DEFAULT, _CROP_ROI_DEFAULT, _CROP_ROI_GROWTH_DEFAULT, False
 
 
 def _button_record(button_id, action, value, icon_src, *,
@@ -256,6 +260,7 @@ class _GizmoToolbarController:
         "builtin.mirror": "toolbar.mirror",
         "builtin.cropbox": "toolbar.crop_box",
         "builtin.align": "toolbar.align_3point",
+        "builtin.scale_distance": "toolbar.scale_distance",
     }
 
     _TOOL_ACTIONS = {
@@ -265,6 +270,7 @@ class _GizmoToolbarController:
         "builtin.scale": "TOOL_SCALE",
         "builtin.mirror": "TOOL_MIRROR",
         "builtin.align": "TOOL_ALIGN",
+        "builtin.scale_distance": "TOOL_SCALE_DISTANCE",
     }
 
     _SUBMODE_LOCALE_KEYS = {
@@ -312,12 +318,15 @@ class _GizmoToolbarController:
     _TRANSFORM_TOOL_IDS = {"builtin.translate", "builtin.rotate", "builtin.scale"}
     _MIRROR_TOOL_ID = "builtin.mirror"
     _ALIGN_TOOL_ID = "builtin.align"
+    _SCALE_DISTANCE_TOOL_ID = "builtin.scale_distance"
     _CROP_TOOL_ID = "builtin.cropbox"
-    _HORIZONTAL_TOOL_IDS = {"builtin.select", _MIRROR_TOOL_ID, _ALIGN_TOOL_ID, _CROP_TOOL_ID, *_TRANSFORM_TOOL_IDS}
+    _HORIZONTAL_TOOL_IDS = {"builtin.select", _MIRROR_TOOL_ID, _ALIGN_TOOL_ID, _SCALE_DISTANCE_TOOL_ID, _CROP_TOOL_ID, *_TRANSFORM_TOOL_IDS}
     _TRANSFORM_SPACE_IDS = {"local": 0, "world": 1}
     _MULTI_TRANSFORM_MODE_IDS = {"selection": 0, "individual": 1}
     _PIVOT_IDS = {"origin": 0, "bounds": 1}
-    _CROP_OBJECT_SHAPES = ("box", "ellipsoid")
+    _CROP_OBJECT_SHAPES = ("box", "ellipsoid", "polygon")
+    _CROP_SHAPE_NODE_TYPES = {"box": "CROPBOX", "ellipsoid": "ELLIPSOID", "polygon": "CROP_POLYGON"}
+    _CROP_ROI_ACCESSORS = {"CROPBOX": "cropbox", "CROP_POLYGON": "crop_polygon"}
     _CROP_TRANSFORM_GIZMOS = ("translate", "rotate", "scale")
     _SELECTION_VOLUME_MODES = {"box", "sphere"}
 
@@ -343,7 +352,7 @@ class _GizmoToolbarController:
             and self._active_selection_submode() in self._SELECTION_VOLUME_MODES
         )
 
-    def snapshot(self, crop_roi_settings_open=False):
+    def snapshot(self, crop_roi_settings_open=False, numeric_overlay_available=True):
         import lichtfeld as lf
         from .op_context import get_context
 
@@ -367,6 +376,8 @@ class _GizmoToolbarController:
                 "show_transform_toolbar": False,
                 "show_mirror_toolbar": False,
                 "show_align_toolbar": False,
+                "show_scale_distance_toolbar": False,
+                "show_crop_numeric_controls": False,
                 "show_crop_toolbar": bool(crop_enable_buttons),
                 "show_crop_edit_controls": False,
                 "show_crop_enable_separator": False,
@@ -449,12 +460,14 @@ class _GizmoToolbarController:
         mirror_group_buttons = self._build_mirror_records(mirror_tool_def, active_tool_id, context)
         crop_group_buttons = self._build_crop_group_records(crop_tool_def, active_tool_id, context)
         crop_tool_active = active_tool_id == self._CROP_TOOL_ID
+        crop_numeric_visible = numeric_overlay_available and crop_tool_active and self._crop_numeric_controls_visible(selected_nodes)
         selection_volume_active = self._selection_volume_active(active_tool_id)
         crop_object_buttons = self._build_crop_object_records(active_tool_id) if crop_tool_active else []
         crop_transform_buttons = self._build_crop_transform_records(active_tool_id) if crop_tool_active else []
         crop_action_buttons = self._build_crop_action_records(active_tool_id) if crop_tool_active else []
         align_tool_active = active_tool_id == self._ALIGN_TOOL_ID
         align_action_buttons = self._build_align_action_records(active_tool_id) if align_tool_active else []
+        scale_distance_tool_active = active_tool_id == self._SCALE_DISTANCE_TOOL_ID
         selection_volume_gizmo_buttons = self._build_selection_volume_gizmo_records(active_tool_id)
         multi_transform_selection = active_tool_id in self._TRANSFORM_TOOL_IDS and len(selected_nodes) > 1
         submode_buttons = self._build_submode_records(active_tool_id, tool_def, multi_transform_selection)
@@ -469,9 +482,11 @@ class _GizmoToolbarController:
             ),
             "show_mirror_toolbar": active_tool_id == self._MIRROR_TOOL_ID and bool(submode_buttons),
             "show_align_toolbar": align_tool_active and bool(align_action_buttons),
-            "show_crop_toolbar": bool(crop_enable_buttons) or (crop_tool_active and bool(crop_object_buttons)),
-            "show_crop_edit_controls": crop_tool_active and bool(crop_object_buttons),
-            "show_crop_enable_separator": bool(crop_enable_buttons) and crop_tool_active,
+            "show_scale_distance_toolbar": scale_distance_tool_active,
+            "show_crop_numeric_controls": crop_numeric_visible,
+            "show_crop_toolbar": not crop_numeric_visible and (bool(crop_enable_buttons) or (crop_tool_active and bool(crop_object_buttons))),
+            "show_crop_edit_controls": crop_tool_active and not crop_numeric_visible and bool(crop_object_buttons),
+            "show_crop_enable_separator": bool(crop_enable_buttons) and crop_tool_active and not crop_numeric_visible,
             "show_selection_volume_gizmos": selection_volume_active and bool(selection_volume_gizmo_buttons),
             "show_transform_space_controls": active_tool_id in self._TRANSFORM_TOOL_IDS and bool(submode_buttons),
             "show_transform_pivot_controls": active_tool_id in self._TRANSFORM_TOOL_IDS and bool(pivot_buttons),
@@ -531,7 +546,7 @@ class _GizmoToolbarController:
             active_submode = tool_def.submodes[0].id
             set_selection_mode = getattr(lf.ui, "set_selection_mode", None)
             if callable(set_selection_mode):
-                set_selection_mode(active_submode)
+                set_selection_mode(active_submode, mark_session_dirty=False)
 
         mode_buttons = []
         for mode in tool_def.submodes:
@@ -547,6 +562,20 @@ class _GizmoToolbarController:
                     tooltip_text=mode.label,
                     action_id=self._SELECTION_MODE_ACTIONS.get(mode.id, ""),
                     selected=selected,
+                    enabled=enabled,
+                )
+            )
+
+        if histogram_mode_available(context):
+            mode_buttons.append(
+                _button_record(
+                    "selection-histogram",
+                    "toggle_histogram",
+                    _HISTOGRAM_PANEL_ID,
+                    _icon_src("histogram.png"),
+                    tooltip_key="toolbar.histogram",
+                    tooltip_text="Histogram",
+                    selected=_panel_enabled(_HISTOGRAM_PANEL_ID),
                     enabled=enabled,
                 )
             )
@@ -621,6 +650,17 @@ class _GizmoToolbarController:
             )
         ]
 
+    def _crop_numeric_controls_visible(self, selected_nodes):
+        import lichtfeld as lf
+
+        if len(selected_nodes) != 1:
+            return False
+        get_scene = getattr(lf, "get_scene", None)
+        scene = get_scene() if callable(get_scene) else None
+        node = scene.get_node(selected_nodes[0]) if scene else None
+        expected_type = self._CROP_SHAPE_NODE_TYPES.get(self._active_crop_shape(), "CROPBOX")
+        return node is not None and self._node_type_name(node) == expected_type
+
     def _build_crop_object_records(self, active_tool_id):
         active = active_tool_id == self._CROP_TOOL_ID
         active_shape = self._active_crop_shape() if active else "box"
@@ -643,6 +683,16 @@ class _GizmoToolbarController:
                 tooltip_key="toolbar.ellipsoid",
                 tooltip_text="Ellipsoid",
                 selected=active and active_shape == "ellipsoid",
+                enabled=active,
+            ),
+            _button_record(
+                "crop-object-polygon",
+                "crop_object",
+                "polygon",
+                _icon_src("polygon"),
+                tooltip_key="toolbar.crop_polygon",
+                tooltip_text="Crop Polygon",
+                selected=active and active_shape == "polygon",
                 enabled=active,
             ),
         ]
@@ -721,11 +771,13 @@ class _GizmoToolbarController:
                         return None
                     visited.add(node_id)
 
-                if self._node_type_name(node) == "CROPBOX":
-                    get_cropbox = getattr(node, "cropbox", None)
-                    cropbox = get_cropbox() if callable(get_cropbox) else None
-                    if cropbox is not None:
-                        return node, cropbox
+                # The training region is the model's crop box or crop polygon.
+                accessor = self._CROP_ROI_ACCESSORS.get(self._node_type_name(node))
+                if accessor:
+                    get_volume = getattr(node, accessor, None)
+                    volume = get_volume() if callable(get_volume) else None
+                    if volume is not None:
+                        return node, volume
 
                 for child_id in getattr(node, "children", []) or []:
                     child = self._scene_node_by_id(scene, child_id)
@@ -753,15 +805,16 @@ class _GizmoToolbarController:
         resolved = self._resolve_selected_cropbox()
         if resolved is None:
             return []
-        _node, cropbox = resolved
+        node, cropbox = resolved
+        polygon = self._node_type_name(node) == "CROP_POLYGON"
         return [
             _button_record(
                 "crop-enabled",
                 "crop_toggle_enabled",
                 "",
                 _icon_src("scene/visible"),
-                tooltip_key="toolbar.enable_crop_box",
-                tooltip_text="Enable Crop Box",
+                tooltip_key="toolbar.enable_crop_polygon" if polygon else "toolbar.enable_crop_box",
+                tooltip_text="Enable Crop Polygon" if polygon else "Enable Crop Box",
                 selected=bool(cropbox.enabled),
             )
         ]
@@ -838,6 +891,8 @@ class _GizmoToolbarController:
         ]
 
     def _build_crop_action_records(self, active_tool_id):
+        import lichtfeld as lf
+
         active = active_tool_id == self._CROP_TOOL_ID
         apply_blocked = active and _crop_targets_streamed()
         apply_record = _button_record(
@@ -853,6 +908,8 @@ class _GizmoToolbarController:
         if apply_blocked:
             _with_blocked_reason(apply_record, "toolbar.streamed_crop_apply_blocked",
                                  "Streamed model is read-only.")
+        get_inverse = getattr(lf.ui, "get_crop_tool_inverse", None)
+        inverse = get_inverse() if active and callable(get_inverse) else None
         return [
             _button_record(
                 "crop-fit",
@@ -880,6 +937,16 @@ class _GizmoToolbarController:
                 tooltip_key="scene.reset_crop",
                 tooltip_text="Reset",
                 enabled=active,
+            ),
+            _button_record(
+                "crop-invert",
+                "crop_toggle_inverse",
+                "",
+                _icon_src("select-invert"),
+                tooltip_key="toolbar.invert_crop",
+                tooltip_text="Invert Crop",
+                selected=bool(inverse),
+                enabled=inverse is not None,
             ),
             apply_record,
             _button_record(
@@ -931,6 +998,8 @@ class _GizmoToolbarController:
                     return "ellipsoid"
                 if type_name == "CROPBOX":
                     return "box"
+                if type_name == "CROP_POLYGON":
+                    return "polygon"
                 for child_id in getattr(node, "children", []) or []:
                     child = self._scene_node_by_id(scene, child_id)
                     if child is None:
@@ -983,6 +1052,11 @@ class _GizmoToolbarController:
             add_ellipsoid = getattr(lf.ui, "add_ellipsoid", None)
             if callable(add_ellipsoid):
                 add_ellipsoid(selected[0])
+        elif shape == "polygon" and selected:
+            # Edits the selected splat's or point cloud's polygon, or starts drawing one.
+            start_crop_polygon = getattr(lf.ui, "start_crop_polygon", None)
+            if callable(start_crop_polygon):
+                start_crop_polygon()
 
         lf.ui.set_active_operator(self._CROP_TOOL_ID, gizmo_type)
 
@@ -1031,7 +1105,7 @@ class _GizmoToolbarController:
 
         if not active_submode and not is_transform_tool and not is_mirror_tool:
             active_submode = tool_def.submodes[0].id
-            lf.ui.set_selection_mode(active_submode)
+            lf.ui.set_selection_mode(active_submode, mark_session_dirty=False)
 
         records = []
         for mode in tool_def.submodes:
@@ -1088,6 +1162,7 @@ class _GizmoToolbarController:
             tool_def = ToolRegistry.get("builtin.select")
             if tool_def is None or not tool_def.can_activate(get_context()):
                 return
+            lf.set_render_mode_controls_open(False)
             if lf.ui.get_active_tool() != "builtin.select":
                 ToolRegistry.set_active("builtin.select")
             set_selection_mode = getattr(lf.ui, "set_selection_mode", None)
@@ -1095,12 +1170,30 @@ class _GizmoToolbarController:
                 set_selection_mode(value)
             return
 
+        if action == "toggle_histogram":
+            if not histogram_mode_available(lf.ui.context()):
+                lf.ui.set_panel_enabled(_HISTOGRAM_PANEL_ID, False)
+                return
+            if not _panel_enabled(_HISTOGRAM_PANEL_ID):
+                select_tool = ToolRegistry.get("builtin.select")
+                if select_tool is not None and select_tool.can_activate(get_context()):
+                    ToolRegistry.set_active("builtin.select")
+            _toggle_editor_panel(
+                _HISTOGRAM_PANEL_ID,
+                _panel_enabled(_HISTOGRAM_PANEL_ID),
+                lambda visible: lf.ui.set_panel_enabled(_HISTOGRAM_PANEL_ID, visible),
+            )
+            return
+
         if action == "tool":
             tool_def = ToolRegistry.get(value)
             if tool_def is None or not tool_def.can_activate(get_context()):
                 return
+            selector_was_open = lf.get_render_mode_controls_open()
+            lf.set_render_mode_controls_open(False)
             if lf.ui.get_active_tool() == value:
-                ToolRegistry.clear_active()
+                if not selector_was_open:
+                    ToolRegistry.clear_active()
             else:
                 if value == self._CROP_TOOL_ID:
                     self._activate_crop_tool("translate")
@@ -1171,6 +1264,12 @@ class _GizmoToolbarController:
             lf.ui.set_align_edge_to_axis(not lf.ui.get_align_edge_to_axis())
             return
 
+        if action == "crop_toggle_inverse":
+            toggle_inverse = getattr(lf.ui, "toggle_crop_tool_inverse", None)
+            if callable(toggle_inverse):
+                toggle_inverse()
+            return
+
         if action == "crop_delete":
             delete_crop_tool = getattr(lf.ui, "delete_crop_tool_volume", None)
             if callable(delete_crop_tool):
@@ -1182,8 +1281,9 @@ class _GizmoToolbarController:
             if resolved is None:
                 return
             node, cropbox = resolved
+            polygon = self._node_type_name(node) == "CROP_POLYGON"
             lf.ui.ops.invoke(
-                "crop_box.set",
+                "crop_polygon.set" if polygon else "crop_box.set",
                 node=str(node.name),
                 enabled=not bool(cropbox.enabled),
             )
@@ -1245,13 +1345,13 @@ class _GizmoToolbarController:
 
 class _UtilityToolbarController:
     _ASSET_MANAGER_PANEL_ID = "lfs.asset_manager"
-    _PREFERENCES_PANEL_ID = "lfs.preferences"
     _PLUGIN_MARKETPLACE_PANEL_ID = "lfs.plugin_marketplace"
     _CAMERA_MODE_SPECS = (
         ("camera-orbit", "orbit", "toolbar.orbit_camera", "Orbit Camera"),
         ("world", "trackball", "toolbar.free_orbit_camera", "Free Orbit Camera"),
         ("camera-fpv", "fpv", "toolbar.fly_camera", "Fly Camera"),
         ("drone", "drone", "toolbar.drone_camera", "Drone Camera"),
+        ("walk", "walk", "collision.walk", "Walk"),
     )
 
     def __init__(self, viewport_export_visible=None):
@@ -1293,19 +1393,19 @@ class _UtilityToolbarController:
                 tooltip_key=tooltip_key,
                 tooltip_text=label,
                 selected=camera_mode == mode_id,
+                enabled=mode_id != "walk" or lf.get_collision_state()["has_collision"],
             )
             for icon_name, mode_id, tooltip_key, label in self._CAMERA_MODE_SPECS
         ]
         utility_extra_buttons = [
             _button_record(
-                "util-preferences",
+                "util-asset-manager",
                 "toggle_panel",
-                self._PREFERENCES_PANEL_ID,
-                _icon_src("settings"),
-                tooltip_key="window.preferences",
-                tooltip_text="Preferences",
-                action_id="OPEN_PREFERENCES",
-                selected=_panel_enabled(self._PREFERENCES_PANEL_ID),
+                self._ASSET_MANAGER_PANEL_ID,
+                _icon_src("archive"),
+                tooltip_key="toolbar.asset_manager",
+                tooltip_text="Projects",
+                selected=_panel_enabled(self._ASSET_MANAGER_PANEL_ID),
             ),
             _button_record(
                 "util-viewport-export",
@@ -1316,24 +1416,6 @@ class _UtilityToolbarController:
                 tooltip_text="Viewport Export",
                 selected=self._is_viewport_export_visible(),
             ),
-            _button_record(
-                "util-asset-manager",
-                "toggle_panel",
-                self._ASSET_MANAGER_PANEL_ID,
-                _icon_src("archive"),
-                tooltip_key="toolbar.asset_manager",
-                tooltip_text="Asset Manager",
-                selected=_panel_enabled(self._ASSET_MANAGER_PANEL_ID),
-            ),
-            _button_record(
-                "util-plugin-marketplace",
-                "toggle_panel",
-                self._PLUGIN_MARKETPLACE_PANEL_ID,
-                _icon_src("puzzle"),
-                tooltip_key="menu.tools.plugin_marketplace",
-                tooltip_text="Plugin Marketplace",
-                selected=_panel_enabled(self._PLUGIN_MARKETPLACE_PANEL_ID),
-            )
         ]
         utility_bottom_buttons = []
         if has_render_manager:
@@ -1356,20 +1438,17 @@ class _UtilityToolbarController:
                 )
             )
 
-        if histogram_mode_available(lf.ui.context()):
-            utility_bottom_buttons.append(
-                _button_record(
-                    "util-histogram",
-                    "toggle_panel",
-                    _HISTOGRAM_PANEL_ID,
-                    _icon_src("histogram.png"),
-                    tooltip_key="toolbar.histogram",
-                    tooltip_text="Histogram",
-                    selected=_editor_panel_selected(
-                        _HISTOGRAM_PANEL_ID, _panel_enabled(_HISTOGRAM_PANEL_ID)
-                    ),
-                )
+        utility_extra_buttons.append(
+            _button_record(
+                "util-plugin-marketplace",
+                "toggle_panel",
+                self._PLUGIN_MARKETPLACE_PANEL_ID,
+                _icon_src("puzzle"),
+                tooltip_key="menu.tools.plugin_marketplace",
+                tooltip_text="Plugin Marketplace",
+                selected=_panel_enabled(self._PLUGIN_MARKETPLACE_PANEL_ID),
             )
+        )
 
         return {
             "camera_mode_buttons": camera_mode_buttons,
@@ -1381,7 +1460,12 @@ class _UtilityToolbarController:
         import lichtfeld as lf
 
         if action == "set_camera_navigation_mode":
-            lf.set_camera_navigation_mode(value)
+            try:
+                lf.set_camera_navigation_mode(value)
+            except RuntimeError:
+                # Native entry already published the rejection and left the camera unchanged.
+                if value != "walk" or not lf.get_collision_state().get("walk_error"):
+                    raise
             return
         if action == "home":
             lf.reset_camera()
@@ -1418,8 +1502,12 @@ class _ViewportToolbarController:
         "show_transform_toolbar",
         "show_mirror_toolbar",
         "show_align_toolbar",
+        "show_scale_distance_toolbar",
+        "scale_distance_can_apply",
+        "scale_distance_can_reset",
         "show_crop_toolbar",
         "show_crop_edit_controls",
+        "show_crop_numeric_controls",
         "show_crop_enable_separator",
         "crop_roi_settings_open",
         "crop_roi_params_available",
@@ -1471,13 +1559,23 @@ class _ViewportToolbarController:
         self._show_transform_toolbar = False
         self._show_mirror_toolbar = False
         self._show_align_toolbar = False
+        self._show_scale_distance_toolbar = False
+        self._scale_distance_can_apply = False
+        self._scale_distance_can_reset = False
+        self._scale_distance_measured = 0.0
+        self._scale_distance_points = 0
+        self._scale_distance_target_str = ""
+        self._scale_distance_target_manually_edited = False
         self._show_crop_toolbar = False
         self._show_crop_edit_controls = False
+        self._show_crop_numeric_controls = False
         self._show_crop_enable_separator = False
         self._crop_roi_settings_open = False
         self._crop_roi_params_available = False
         self._cropbox_lr_scale = _CROP_ROI_DEFAULT
         self._cropbox_loss_weight = _CROP_ROI_DEFAULT
+        self._cropbox_growth_inside = _CROP_ROI_GROWTH_DEFAULT
+        self._crop_to_cropbox = False
         self._show_selection_volume_gizmos = False
         self._show_transform_space_controls = False
         self._show_transform_pivot_controls = False
@@ -1509,6 +1607,18 @@ class _ViewportToolbarController:
                 "toolbar.outside_roi_loss_weight", "Outside ROI loss weight"
             ),
         )
+        model.bind_func(
+            "label_cropbox_growth_inside",
+            lambda: _ui_label("toolbar.roi_growth_inside", "ROI growth inside"),
+        )
+        model.bind_func(
+            "cropbox_growth_inside_percent",
+            lambda: (
+                f"{round(self._cropbox_growth_inside * 100.0):.0f}%"
+                if self._cropbox_growth_inside > 0.0
+                else _ui_label("toolbar.roi_growth_auto", "Auto")
+            ),
+        )
         model.bind(
             "cropbox_lr_scale",
             lambda: f"{self._cropbox_lr_scale:.3f}",
@@ -1518,6 +1628,27 @@ class _ViewportToolbarController:
             "cropbox_loss_weight",
             lambda: f"{self._cropbox_loss_weight:.3f}",
             lambda value: self._set_crop_roi_param("cropbox_loss_weight", value),
+        )
+        model.bind(
+            "cropbox_growth_inside",
+            lambda: f"{self._cropbox_growth_inside:.2f}",
+            lambda value: self._set_crop_roi_param("cropbox_growth_inside", value),
+        )
+        model.bind_func(
+            "label_crop_to_cropbox",
+            lambda: _ui_label("toolbar.crop_to_roi_at_end", "Crop to ROI at end"),
+        )
+        model.bind(
+            "crop_to_cropbox",
+            lambda: self._crop_to_cropbox,
+            self._set_crop_to_cropbox,
+        )
+        measured_lambda = lambda: f"{self._scale_distance_measured:.4f}" if self._scale_distance_points >= 2 else "—"
+        model.bind_func("scale_distance_measured_str", measured_lambda)
+        model.bind(
+            "scale_distance_target_str",
+            lambda: self._scale_distance_target_str,
+            self._set_scale_distance_target,
         )
         model.bind_event("toolbar_action", self._on_toolbar_action)
         self._gt_compare_controls.bind_model(model)
@@ -1552,6 +1683,7 @@ class _ViewportToolbarController:
             self._last_toolbar_signature = None
             self._selection_controls.mount(doc)
             self._transform_controls.mount(doc)
+            self._mount_scale_distance(doc)
             dirty_sources.append("mount")
 
         if self._sync_toolbar_state(doc):
@@ -1571,11 +1703,12 @@ class _ViewportToolbarController:
                 self._hide_tool_overlay(doc, "depth-view-block")
                 self._hide_tool_overlay(doc, "selection-block")
                 self._hide_tool_overlay(doc, "transform-block")
-            elif self._gt_compare_controls.visible:
-                self._hide_tool_overlay(doc, "depth-view-block")
+            elif self._depth_view_controls.visible:
+                self._hide_tool_overlay(doc, "gt-compare-mode-block")
                 self._hide_tool_overlay(doc, "selection-block")
                 self._hide_tool_overlay(doc, "transform-block")
-            elif self._depth_view_controls.visible:
+            elif self._gt_compare_controls.visible:
+                self._hide_tool_overlay(doc, "depth-view-block")
                 self._hide_tool_overlay(doc, "selection-block")
                 self._hide_tool_overlay(doc, "transform-block")
             else:
@@ -1605,13 +1738,17 @@ class _ViewportToolbarController:
             self._hide_tool_overlay(doc, "depth-view-block")
             self._hide_tool_overlay(doc, "selection-block")
             self._hide_tool_overlay(doc, "transform-block")
+        elif self._depth_view_controls.visible:
+            self._hide_tool_overlay(doc, "gt-compare-mode-block")
+            self._hide_tool_overlay(doc, "selection-block")
+            self._hide_tool_overlay(doc, "transform-block")
         elif self._gt_compare_controls.visible:
             self._hide_tool_overlay(doc, "depth-view-block")
             self._hide_tool_overlay(doc, "selection-block")
             self._hide_tool_overlay(doc, "transform-block")
-        elif self._depth_view_controls.visible:
-            self._hide_tool_overlay(doc, "selection-block")
-            self._hide_tool_overlay(doc, "transform-block")
+        else:
+            self._selection_controls.update(doc)
+            self._transform_controls.update(doc)
 
         try:
             import lichtfeld as lf
@@ -1652,17 +1789,28 @@ class _ViewportToolbarController:
         self._last_toolbar_signature = signature
 
         utility_state = self._utility.snapshot()
-        gizmo_state = self._gizmo.snapshot(self._crop_roi_settings_open)
+        gt_compare_active = self._gt_compare_controls._gt_compare_active()
+        gizmo_state = self._gizmo.snapshot(
+            self._crop_roi_settings_open,
+            numeric_overlay_available=not (
+                self._viewport_export_controls.visible
+                or gt_compare_active
+                or self._depth_view_controls._render_mode_selector_open()
+            ),
+        )
 
         dirty = False
-        if not gizmo_state["crop_settings_buttons"]:
+        if not gizmo_state["crop_settings_buttons"] or gt_compare_active:
             dirty |= self._sync_flag("crop_roi_settings_open", False)
         dirty |= self._sync_crop_roi_params(cropbox_toolbar_signature)
         dirty |= self._sync_flag("show_transform_toolbar", gizmo_state["show_transform_toolbar"])
         dirty |= self._sync_flag("show_mirror_toolbar", gizmo_state["show_mirror_toolbar"])
         dirty |= self._sync_flag("show_align_toolbar", gizmo_state["show_align_toolbar"])
-        dirty |= self._sync_flag("show_crop_toolbar", gizmo_state["show_crop_toolbar"])
+        dirty |= self._sync_flag("show_scale_distance_toolbar", gizmo_state["show_scale_distance_toolbar"])
+        dirty |= self._sync_scale_distance()
+        dirty |= self._sync_flag("show_crop_toolbar", gizmo_state["show_crop_toolbar"] and not gt_compare_active)
         dirty |= self._sync_flag("show_crop_edit_controls", gizmo_state["show_crop_edit_controls"])
+        dirty |= self._sync_flag("show_crop_numeric_controls", gizmo_state["show_crop_numeric_controls"])
         dirty |= self._sync_flag("show_crop_enable_separator", gizmo_state["show_crop_enable_separator"])
         dirty |= self._sync_flag("show_selection_volume_gizmos", gizmo_state["show_selection_volume_gizmos"])
         dirty |= self._sync_flag("show_transform_space_controls", gizmo_state["show_transform_space_controls"])
@@ -1697,10 +1845,100 @@ class _ViewportToolbarController:
             # even while hidden. Do not replace live values with UI defaults when
             # training initialization clears selection or detaches the owner.
             return dirty
-        _node_name, _enabled, _available, lr_scale, loss_weight = cropbox_toolbar_signature
+        _node_name, _enabled, _available, lr_scale, loss_weight, growth_inside, crop_at_end = cropbox_toolbar_signature
 
         dirty |= self._sync_value("cropbox_lr_scale", float(lr_scale))
         dirty |= self._sync_value("cropbox_loss_weight", float(loss_weight))
+        if self._sync_value("cropbox_growth_inside", float(growth_inside)):
+            dirty = True
+            if self._handle:
+                self._handle.dirty("cropbox_growth_inside_percent")
+        dirty |= self._sync_value("crop_to_cropbox", bool(crop_at_end))
+        return dirty
+
+    def _mount_scale_distance(self, doc):
+        for input_id in (
+            "primary-scale-distance-target",
+            "secondary-scale-distance-target",
+        ):
+            el = doc.get_element_by_id(input_id)
+            if el:
+                el.add_event_listener("change", self._on_scale_distance_input_change)
+                el.add_event_listener("submit", self._on_scale_distance_input_change)
+
+    def _on_scale_distance_input_change(self, event):
+        if event.type() == "submit" or event.get_bool_parameter("linebreak", False):
+            self._apply_scale_distance()
+            event.stop_propagation()
+
+    def _set_scale_distance_target(self, value):
+        self._scale_distance_target_str = str(value)
+        if self._scale_distance_points >= 2:
+            self._scale_distance_target_manually_edited = True
+
+    def _apply_scale_distance(self):
+        import lichtfeld as lf
+        apply_fn = getattr(lf.ui, "apply_scale_distance", None)
+        if callable(apply_fn):
+            try:
+                target_val = float(self._scale_distance_target_str)
+            except (ValueError, TypeError):
+                target_val = 0.0
+            if target_val > 0.0:
+                if apply_fn(target_val):
+                    self._scale_distance_measured = 0.0
+                    self._scale_distance_points = 0
+                    self._scale_distance_target_str = ""
+                    self._scale_distance_target_manually_edited = False
+                    if self._handle:
+                        self._handle.dirty("scale_distance_target_str")
+                        self._handle.dirty("scale_distance_measured_str")
+
+    def _reset_scale_distance(self):
+        import lichtfeld as lf
+        clear_fn = getattr(lf.ui, "clear_scale_distance", None)
+        if callable(clear_fn):
+            clear_fn()
+        self._scale_distance_measured = 0.0
+        self._scale_distance_points = 0
+        self._scale_distance_target_str = ""
+        self._scale_distance_target_manually_edited = False
+        if self._handle:
+            self._handle.dirty("scale_distance_target_str")
+            self._handle.dirty("scale_distance_measured_str")
+
+    def _sync_scale_distance(self):
+        import lichtfeld as lf
+        dirty = False
+        can_apply = bool(getattr(lf.ui, "can_apply_scale_distance", lambda: False)())
+        measured = float(getattr(lf.ui, "get_scale_distance_measured", lambda: 0.0)())
+        pts = getattr(lf.ui, "get_scale_distance_points", lambda: [])()
+        num_pts = len(pts) if pts is not None else 0
+
+        dirty |= self._sync_flag("scale_distance_can_apply", can_apply)
+        dirty |= self._sync_flag("scale_distance_can_reset", num_pts > 0)
+
+        measured_dirty = self._sync_value("scale_distance_measured", measured)
+        points_dirty = self._sync_value("scale_distance_points", num_pts)
+
+        if (measured_dirty or points_dirty) and self._handle:
+            self._handle.dirty("scale_distance_measured_str")
+            dirty = True
+
+        if num_pts < 2:
+            self._scale_distance_target_manually_edited = False
+            if self._scale_distance_target_str != "":
+                self._scale_distance_target_str = ""
+                if self._handle:
+                    self._handle.dirty("scale_distance_target_str")
+                dirty = True
+        elif not self._scale_distance_target_manually_edited:
+            new_target = f"{measured:.4f}" if can_apply else ""
+            if new_target != self._scale_distance_target_str:
+                self._scale_distance_target_str = new_target
+                if self._handle:
+                    self._handle.dirty("scale_distance_target_str")
+                dirty = True
         return dirty
 
     def _sync_flag(self, name, value):
@@ -1720,6 +1958,30 @@ class _ViewportToolbarController:
         if self._handle:
             self._handle.dirty(name)
         return True
+
+    def _set_crop_to_cropbox(self, value):
+        signature = self._gizmo.cropbox_toolbar_signature()
+        if signature is None or not signature[2]:
+            return
+        enabled = value if isinstance(value, bool) else str(value).lower() in ("1", "true", "on")
+        try:
+            import lichtfeld as lf
+
+            params = lf.optimization_params()
+            if params is None:
+                return
+            has_params = getattr(params, "has_params", None)
+            if callable(has_params) and not has_params():
+                return
+            params.set("crop_to_cropbox", enabled)
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return
+        self._sync_value("crop_to_cropbox", enabled)
+        self._last_toolbar_signature = None
+        if self._handle:
+            request_update = getattr(self._handle, "request_update", None)
+            if callable(request_update):
+                request_update()
 
     def _set_crop_roi_param(self, name, value):
         # Recheck live selection: an event may arrive before the next toolbar
@@ -1749,6 +2011,8 @@ class _ViewportToolbarController:
             return
 
         self._sync_value(name, parsed)
+        if name == "cropbox_growth_inside" and self._handle:
+            self._handle.dirty("cropbox_growth_inside_percent")
         self._last_toolbar_signature = None
         if self._handle:
             request_update = getattr(self._handle, "request_update", None)
@@ -1841,6 +2105,9 @@ class _ViewportToolbarController:
         gizmo_type = call("", getattr(lf.ui, "get_gizmo_type", None))
         crop_shape = call("box", getattr(lf.ui, "get_crop_tool_shape", None))
         crop_operation = call("translate", getattr(lf.ui, "get_crop_tool_operation", None))
+        crop_inverse = None
+        if active_tool == _GizmoToolbarController._CROP_TOOL_ID:
+            crop_inverse = call(None, getattr(lf.ui, "get_crop_tool_inverse", None))
         transform_space = _native_store_value("transform_space", _MISSING)
         if transform_space is _MISSING:
             transform_space = call(1, getattr(lf.ui, "get_transform_space", None))
@@ -1871,13 +2138,6 @@ class _ViewportToolbarController:
         can_transform_selection = bool(
             call(False, getattr(lf, "can_transform_selection", None))
         )
-        preferences_enabled = bool(
-            call(
-                False,
-                getattr(lf.ui, "is_panel_enabled", None),
-                _UtilityToolbarController._PREFERENCES_PANEL_ID,
-            )
-        )
         asset_manager_enabled = bool(
             call(
                 False,
@@ -1902,6 +2162,30 @@ class _ViewportToolbarController:
             align_axis_snap = True
             align_edge_to_axis = False
             align_preview = False
+
+        if active_tool == "builtin.scale_distance":
+            scale_distance_can_apply = bool(
+                call(
+                    False,
+                    getattr(lf.ui, "can_apply_scale_distance", None),
+                )
+            )
+            scale_distance_measured = float(
+                call(
+                    0.0,
+                    getattr(lf.ui, "get_scale_distance_measured", None),
+                )
+            )
+            scale_distance_points = len(
+                call(
+                    [],
+                    getattr(lf.ui, "get_scale_distance_points", None),
+                )
+            )
+        else:
+            scale_distance_can_apply = False
+            scale_distance_measured = 0.0
+            scale_distance_points = 0
         return (
             language_generation,
             trainer_state,
@@ -1910,6 +2194,7 @@ class _ViewportToolbarController:
             gizmo_type,
             crop_shape,
             crop_operation,
+            crop_inverse,
             transform_space,
             pivot_mode,
             multi_transform_mode,
@@ -1924,14 +2209,19 @@ class _ViewportToolbarController:
             tool_ids,
             str(call("orbit", lf.get_camera_navigation_mode)).lower() if hasattr(lf, "get_camera_navigation_mode") else "orbit",
             self._viewport_export_controls.visible,
+            self._gt_compare_controls._gt_compare_active(),
+            self._depth_view_controls._render_mode_selector_open(),
             bool(call(False, getattr(lf.ui, "is_sequencer_visible", None))),
             _panel_space(_SEQUENCER_PANEL_ID),
             _editor_area_open(_SEQUENCER_PANEL_ID),
             bool(histogram_mode_available(ui_context)) if ui_context is not None else False,
-            preferences_enabled,
             asset_manager_enabled,
             plugin_marketplace_enabled,
             bool(call(False, getattr(lf.ui, "is_panel_enabled", None), "lfs.histogram")),
+            scale_distance_can_apply,
+            scale_distance_measured,
+            scale_distance_points,
+            self._scale_distance_target_str,
             align_preview,
             align_can_apply,
             align_axis_snap,
@@ -1965,6 +2255,20 @@ class _ViewportToolbarController:
             self._sync_toolbar_state()
             self._sync_tool_overlays_now()
             return
+        if action == "scale_distance_apply":
+            self._viewport_export_controls.close(notify=False)
+            self._apply_scale_distance()
+            self._last_toolbar_signature = None
+            self._sync_toolbar_state()
+            self._sync_tool_overlays_now()
+            return
+        if action == "scale_distance_reset":
+            self._viewport_export_controls.close(notify=False)
+            self._reset_scale_distance()
+            self._last_toolbar_signature = None
+            self._sync_toolbar_state()
+            self._sync_tool_overlays_now()
+            return
         if action in {
             "tool",
             "submode",
@@ -1975,6 +2279,7 @@ class _ViewportToolbarController:
             "crop_fit",
             "crop_trim",
             "crop_reset",
+            "crop_toggle_inverse",
             "crop_apply",
             "crop_delete",
             "crop_toggle_enabled",

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Getting Started panel with tutorial videos and documentation links."""
+from _lfs_path_io import native_path, open
 
 import os
 import threading
@@ -43,9 +44,9 @@ def _extract_video_id(url):
 
 
 def _download_thumbnail(video_id, on_done):
-    os.makedirs(_CACHE_DIR, exist_ok=True)
+    os.makedirs(native_path(_CACHE_DIR), exist_ok=True)
     path = os.path.join(_CACHE_DIR, f"{video_id}.jpg")
-    if os.path.exists(path):
+    if os.path.exists(native_path(path)):
         on_done(video_id, path)
         return
     try:
@@ -61,8 +62,10 @@ def _download_thumbnail(video_id, on_done):
 class GettingStartedPanel(Panel):
     """Floating panel displaying tutorial videos and documentation."""
 
+    SECTIONS = ("editing", "highlights", "training", "datasets")
+
     def __init__(self):
-        self._section = "highlights"
+        self._section = "editing"
         self._handle = None
         self._ready_lock = threading.Lock()
         self._ready_queue = []
@@ -77,7 +80,7 @@ class GettingStartedPanel(Panel):
             return
 
         model.bind_func("panel_label", lambda: lf.ui.tr("getting_started.title"))
-        for section in ("highlights", "training", "datasets"):
+        for section in self.SECTIONS:
             binding_name = f"show_{section}"
             model.bind_func(binding_name,
                             lambda section=section: self._section == section)
@@ -91,8 +94,8 @@ class GettingStartedPanel(Panel):
             return
         self._section = section
         if self._handle:
-            for name in ("show_highlights", "show_training", "show_datasets"):
-                self._handle.dirty(name)
+            for section in self.SECTIONS:
+                self._handle.dirty(f"show_{section}")
 
     def on_mount(self, doc):
         super().on_mount(doc)

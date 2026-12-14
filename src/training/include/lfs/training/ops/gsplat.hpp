@@ -23,6 +23,8 @@ namespace lfs::gpu_ops {
         GsplatRenderMode render_mode = GsplatRenderMode::RGB;
         float scaling_modifier = 1.f;
         bool antialiased = false;
+        // Also fill GsplatSaved::camera_rays ([H,W,3] camera-space rays) without geometry outputs.
+        bool camera_rays = false;
     };
 
     // Resolve each gradient at its existing accumulation point. In particular,
@@ -56,5 +58,7 @@ namespace lfs::gpu_ops {
             In gt_tile, In bg_tile, In error_map);
         // Drops cached camera and output tensors. True when every cache is gone.
         bool (*release_caches)(GsplatSaved&) noexcept;
+        // FastRasterOps::pop_scores for a live RGB forward frame.
+        void (*pop_scores)(const GsplatSaved&, In bg_color, In bg_image, Out scores) = nullptr;
     };
 } // namespace lfs::gpu_ops

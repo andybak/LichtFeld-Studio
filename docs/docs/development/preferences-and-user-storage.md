@@ -14,16 +14,117 @@ the user's application preferences or desktop window placement.
 The Preferences panel currently exposes:
 
 - language;
+- downloaded models for masking (SAM 2.1), depth (MoGe-2), and quality evaluation (LPIPS);
 - project location for new projects and the Asset Manager Default folder;
 - application theme and UI scale;
-- status bar progress bar style (`status_bar_progress_style`: `classic` or `miner`);
+- status bar progress bar style (`status_bar_progress_style`: `classic`, `miner`, or `tessle`);
 - viewport control style (`viewport_chrome_style`: `solid`, `translucent`, or `frosted`);
 - left viewport toolbar position (`viewport_toolbar_position`: `top`, `centered`, or `free`);
 - viewport scene reconstruction backend and backend-specific preset;
 - camera navigation mode and axis/view snap;
 - per-setting remember options;
 - MCP server enablement, bind scope, port, and opt-in request logging;
-- interface, layout, and window reset actions.
+- interface, layout, and window reset actions;
+- experimental native floating windows (restart required).
+
+Standard floating windows provide minimize, maximize, and restore controls in
+their title bar. Embedded windows maximize within the application work area,
+leaving the top commands and status bar accessible. Minimized windows remain
+open as a single row of title bars at the bottom of the viewport, outside the
+docked sidebars. The bars shorten as space decreases; scroll over them to reach
+additional windows when their controls would no longer fit. Status-bar popups
+and tooltips appear above these bars. Click a minimized title, or open the panel
+again from its menu, to restore it. Restore returns to the previous presentation and keeps
+the normal window geometry. Minimized windows suppress hover hints and hidden
+content animation. These presentation states are session-local;
+project layouts retain the normal geometry. Popups, viewport overlays, and
+self-managed windows do not acquire these controls.
+
+External floating panels are opt-in and disabled by default. Enable the
+experimental setting in Preferences > Interface and restart to allow dragging
+Preferences, Plugin Marketplace, or Video Extractor outside the main application
+window. An explicit allowlist keeps other floating panels, including Asset
+Manager, Histogram, and third-party plugin panels, embedded until arbitrary
+panel-owned textures can migrate safely between Vulkan devices. Opening or
+preloading a panel keeps it embedded and does not allocate an SDL desktop
+surface or an auxiliary GPU device. The host is created only at the boundary
+crossing, or when restoring a saved position outside the main window.
+`LFS_NATIVE_FLOATING_WINDOWS=0` disables the feature for one run. Both
+`--safe-mode` and `LFS_SAFE_MODE` always keep panels embedded, even with an
+explicit feature override. Initialization failures also fall back to embedded
+rendering. With no external hosts, the native rendering pass returns before
+reading preferences or parsing geometry; geometry is parsed only when saving
+changed external rectangles. Moves and resizes update an in-memory rectangle;
+a durable write is deferred until input is released and geometry has been quiet
+for 250 ms. Hiding/closing the panel and application shutdown flush the final
+rectangle immediately. Failed host initialization disables further external
+host creation for the session, with one warning; existing panel state remains
+available in embedded mode.
+
+Desktop rectangles are stored in the user-global `floating_window_geometry`
+object, keyed by RmlUi context name, and never in a project's workspace. Both
+Reset Layout and Reset Window State clear these rectangles, including the
+in-memory reopen positions of closed panels, and center live
+windows inside the main application window. Panels without saved positions also
+start inside the application, fitting their initial size to its available area.
+Reset Interface disables the experiment; Reset Appearance preserves its
+current setting. Preferences stays open.
+Missing-monitor recovery is applied at creation, reopening, and display topology,
+resolution, usable-area, and scale changes. It uses the remaining monitor's full
+usable bounds, retains the saved size when it fits, and shrinks oversized panels.
+The panel's RmlUi title must remain accessible, including between offset monitors.
+Recovered rectangles replace the unavailable positions in global preferences;
+reconnecting a monitor does not automatically move panels back to it.
+
+The desktop host is borderless and transparent: the panel keeps its RmlUi title,
+window controls, theme and original dimensions. Its RmlUi title bar moves the
+window and its edges resize it. Minimize and maximize use the operating system's
+window states; reopening an already minimized panel raises and restores its
+existing window. Normal desktop geometry is preserved separately from minimized
+and maximized bounds. Confirmation and input popups remain embedded.
+Closing a panel window disables that panel without exiting the
+application and destroys its desktop surface, UI renderer, and auxiliary GPU
+device. Reopening recreates the host from the saved rectangle while retaining
+the panel instance and its state. This experiment covers only the three allowed
+floating panels; docked panels are not yet detachable. Native window integration has been validated on Windows;
+the Linux and macOS paths still require platform testing.
+Main-window focus loss preserves the focused text field and its uncommitted
+value, including when external windows are disabled. Focus cleanup for an
+auxiliary window affects only that window.
+The shared host updates monitor DPI before drawing both Python and C++ panels,
+including Video Extractor. Runtime checks compared its rendered title with
+Preferences on Windows monitors at 96 and 144 DPI.
+
+`render.capture_window` accepts an optional `panel_id` to capture a visible native
+panel. Opt-in Windows regression checks live in
+`tests/python/test_native_floating_windows_runtime.py`; they require an isolated
+running GUI selected by `LFS_NATIVE_WINDOWS_TEST_ENDPOINT` and the matching
+`LFS_NATIVE_WINDOWS_TEST_PROFILE` (the application's `LFS_HOME`).
+
+One-panel cost was measured on Windows with an NVIDIA RTX 5060 Ti, Vulkan,
+Release build, an empty scene, and a fresh isolated profile. For a 1170×633
+panel at the current monitor scale, medians of three WDDM GPU Process Memory
+samples were 270.41 MiB dedicated with Preferences embedded, 395.07 MiB
+detached, 279.21 MiB after close, and 397.76 MiB after reopen. Closing returned
+115.86 MiB dedicated and 66.22 MiB shared in this run. First embedded open took
+78.1 ms, native initialization 209.9 ms, and recreated-host initialization
+245.7 ms. MCP drag-to-visible took 629.2 ms, including the test's 100 ms press
+interval and RPC/frame scheduling. These are single-run observations, not
+latency or zero-retention guarantees. Although the SDL surface, renderer,
+RmlUi render manager and auxiliary graphics device are destroyed, process-wide
+WDDM totals retain some memory. An instrumented ten-cycle run kept live main
+UI allocations around 46 MiB while WDDM dedicated totals rose by about 35 MiB;
+that residual is not fully attributed. Subsequent controls in a remote Windows
+session (one 2560x1600 display at 120 DPI) did not reproduce progressive growth:
+20 close/reopen cycles without captures, 20 main-window captures, repeated cycles
+with captures and a larger main window, and 30 cycles at application UI scale
+1.5 all had stable post-close WDDM totals within each series. Ten additional
+cycles with the VRAM profiler kept Viewer ownership constant after close.
+The earlier local 144-DPI observation remains open; remote-session stability
+does not establish its cause or prove it fixed. Sampled profiler process totals
+can also lag behind host retirement. Other process/driver caches and reserved
+allocator blocks are included in those counters. No additional desktop host or
+GPU device is created merely by opening embedded panels.
 
 The panel can be opened from the Edit menu or with the default `Ctrl+,`
 shortcut. The shortcut is a regular keymap action and can be rebound in Input
@@ -61,6 +162,11 @@ id when available. Request parameters, tool names, payloads, free-form messages,
 and error details are deliberately not recorded. Because network addresses can
 identify devices and interfaces, request logging remains an explicit opt-in.
 
+When the properties editor's tabs overflow its header, inactive tabs keep
+their labels and a dropdown at the end of the strip lists every panel.
+Choosing one activates that panel. The open list supports arrow keys, and
+plugins do not change their registration.
+
 Application preferences are stored in `config/preferences.json`. User-global
 UI details that are not project layout, such as HUD state, are written to
 `config/ui_preferences.json`. Preferences, UI state, window state, lifecycle
@@ -91,6 +197,46 @@ Scene reconstruction preferences are user-global rather than `.licht` project
 state. They affect viewport presentation only and do not alter training or
 stored splat data. See [Scene reconstruction](scene-reconstruction) for the
 backend, preset, lazy-loading, and fallback contracts.
+
+## Downloaded models
+
+Preferences > Models shows the managed SAM 2.1, MoGe-2, LPIPS and LLMDet Tiny weight files.
+Download / repair prepares a missing model or verifies an existing file
+and downloads a replacement if its pinned SHA-256 does not match. Verify integrity
+checks the local file without downloading, migration or replacement. Downloaded
+means the file is present;
+verification runs explicitly or when the feature acquires its weights, not during
+UI refreshes.
+
+LLMDet Tiny downloads its native archive from the official LichtFeld Studio model
+release, just like the other managed models. The cache retains only the ready
+archive, verified against the catalog's pinned SHA-256; no runtime conversion or
+source checkpoint is required.
+
+The on-demand download remains available from each feature. Preferences uses the
+same acquisition, hashing and atomic publication code. Concurrent acquisitions
+of the same archive serialize through the shared cache-operation lock in
+`lfs_core`, including callers linked into different Windows DLLs. Cancel applies
+to the Preferences operation; other callers retain their own cancellation and
+can continue acquiring the model. Closing Preferences leaves its operation
+running; application shutdown cancels and joins it.
+Download and SHA-256 verification report progress through the job registry. Cards
+show a percentage for the current phase when its byte total is known; waiting or
+unknown-size transfers do not show an estimated percentage.
+
+Remove requires confirmation and affects only the selected managed cache file.
+It is refused during preparation. Acquisition opens the verified archive before
+releasing its cache lock, so removal cannot invalidate the handoff to a loader.
+Loaded models own their tensors and no longer reserve the cached file. LPIPS
+acquires its archive at the first evaluation rather than retaining a path from
+training startup. Removing cached weights does not edit
+projects, masks or arbitrary custom weight files; the next on-demand request can
+download the model again. Reset settings does not remove model files.
+
+These native `.lfw` weights retain the historical cache location
+`~/.lichtfeld/onnx` (`%USERPROFILE%/.lichtfeld/onnx` on Windows). Despite the directory
+name, inference does not use ONNX here. This model cache currently follows the OS
+home directory, independently of `LFS_HOME` and portable preference roots.
 
 ## User storage roots
 
@@ -152,12 +298,20 @@ directory containing a `.licht` project is retained. Legacy keys are then
 removed. The migration does not perform a write probe.
 
 Untitled crash files and untitled training snapshots live in
-`<root>/tmp/<session-uuid>.licht`, not under `dataset.output_path`.
+`<project location>/.lichtfeld-tmp/<session-uuid>.licht` when a custom project
+location is set and passes the write probe, otherwise in
+`<root>/tmp/<session-uuid>.licht`; never under `dataset.output_path`. The probe
+runs on a worker when an untitled session starts, so a slow or disconnected share
+never blocks the UI; a session whose first autosave comes before the probe answers
+stays in `<root>/tmp`. A running session keeps its folder when the preference
+changes. `.lichtfeld-tmp` is marked hidden on Windows. Startup recovery and
+cleanup scan both folders, and the cleanup runs on a worker.
 An explicit CLI `-o` / `--output-path` is different: training binds a titled
 `<output_path>/project.licht` instead of the untitled temp file. The temp
 directory is created lazily on first scratch write. The project location
 applies to newly created projects; a live project keeps its existing path.
-Cache, logs, plugins, the venv, and ONNX models stay on the unified root.
+Cache, logs, plugins, and the venv stay on the unified root. The native model
+cache described above retains its historical OS-home location.
 
 The legacy `<root>/recovery` directory is no longer created up front. Startup
 still scans it, if it exists and differs from `<root>/tmp`, so
@@ -172,6 +326,13 @@ strategy, max cap, init path, and the rest of the LoadFile fields) are kept.
 Adding a splat or mesh onto an existing SplatFiles scene does not start a new
 session. Machine paths (`scene.load_dataset`, `lf.load_dataset`, CLI `-d`)
 do not take this reset.
+
+`sidebar_defaults` in `preferences.json` is the settings object an older
+build used for a fixed right sidebar. Preferences > Interface still clears
+that object on reset, without null tombstones and without dropping unknown
+children. The editor-area layout does not read or save those three numbers,
+and Preferences does not show a control for them. The Project Manager retains
+its own independent preferences.
 
 `config/layout.json` is a legacy, import-only layout source. New project
 workspace state is not written there.

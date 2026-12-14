@@ -4,10 +4,12 @@
 
 #include "py_scene.hpp"
 #include "core/camera.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
+#include "core/transform_utils.hpp"
 #include "io/loader.hpp"
 #include "py_error.hpp"
 #include "py_viewer_dispatch.hpp"
@@ -15,21 +17,65 @@
 #include "rendering/selection_ops.hpp"
 #include "visualizer/core/training_manager.hpp"
 #include "visualizer/core/training_state.hpp"
+#include "visualizer/gui/async_task_manager.hpp"
+#include "visualizer/gui/gui_manager.hpp"
 #include "visualizer/gui_capabilities.hpp"
+#include "visualizer/input/input_controller.hpp"
 #include "visualizer/operation/undo_entry.hpp"
 #include "visualizer/operation/undo_history.hpp"
+#include "visualizer/post_work_utils.hpp"
 #include "visualizer/rendering/graphics_external_tensor.hpp"
 #include "visualizer/scene/scene_manager.hpp"
+#include "visualizer/visualizer_impl.hpp"
 #include <algorithm>
 #include <cmath>
 #include <glm/gtc/type_ptr.hpp>
+#include <limits>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <stdexcept>
+#include <type_traits>
+#include <unordered_set>
+#include <utility>
 
 namespace lfs::python {
 
     namespace {
+        template <typename F>
+        auto point_cloud_access(core::Scene* scene, F&& access) -> std::invoke_result_t<F> {
+            using T = std::invoke_result_t<F>;
+            if (scene)
+                reject_viewer_work_in_node_execute();
+            auto* viewer = scene ? get_visualizer() : nullptr;
+            if (!viewer || viewer->isOnViewerThread())
+                return access();
+            const core::TaskContext context{
+                .name = "python.point_cloud.access",
+                .domain = lfs::ErrorDomain::Python,
+                .operation_id = lfs::OperationId::generate(),
+                .site = LFS_SOURCE_SITE_CURRENT(),
+            };
+            const auto cancelled = lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Cancelled,
+                .domain = lfs::ErrorDomain::Python,
+                .severity = lfs::Severity::Warning,
+                .detail = "Viewer is shutting down",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+            nb::gil_scoped_release release;
+            return unwrap(vis::post_guarded_and_wait<T>(
+                *viewer, context,
+                [&access]() -> lfs::Result<T> {
+                    if constexpr (std::is_void_v<T>) {
+                        access();
+                        return {};
+                    } else {
+                        return access();
+                    }
+                },
+                cancelled));
+        }
+
         void register_scene_node_properties() {
             using namespace lfs::core::prop;
             PropertyGroupBuilder<core::SceneNode>("scene_node", "Scene Node")
@@ -83,6 +129,25 @@ namespace lfs::python {
                 .build();
         }
 
+        void register_crop_polygon_properties() {
+            using namespace lfs::core::prop;
+            PropertyGroupBuilder<core::CropPolygonData>("crop_polygon", "Crop Polygon")
+                .float_prop(&core::CropPolygonData::half_depth, "half_depth", "Half Depth", 1.0f,
+                            core::crop_polygon::kMinHalfDepth, 1.0e6f,
+                            "Half the extrusion depth along the local z axis")
+                .bool_prop(&core::CropPolygonData::inverse, "inverse", "Invert", false,
+                           "Invert crop logic")
+                .bool_prop(&core::CropPolygonData::enabled, "enabled", "Enabled", true,
+                           "Enable crop filtering")
+                .color3_prop(&core::CropPolygonData::color, "color", "Color", glm::vec3(1.0f, 1.0f, 0.0f),
+                             "Visualization color")
+                .float_prop(&core::CropPolygonData::line_width, "line_width", "Line Width", 2.0f, 0.1f,
+                            10.0f, "Border line width")
+                .float_prop(&core::CropPolygonData::flash_intensity, "flash_intensity", "Flash", 0.0f,
+                            0.0f, 1.0f, "Flash effect intensity")
+                .build();
+        }
+
     } // namespace
 
     // Helper to convert glm::mat4 to nb::tuple (row-major for NumPy compatibility)
@@ -108,6 +173,17 @@ namespace lfs::python {
             }
         }
         return m;
+    }
+
+    static void validate_preview_transform(const glm::mat4& transform) {
+        for (int col = 0; col < 4; ++col)
+            for (int row = 0; row < 4; ++row)
+                if (!std::isfinite(transform[col][row]) || std::abs(transform[col][row]) > 1e10f)
+                    throw nb::value_error("Invalid external preview transform");
+        if (glm::abs(transform[0][3]) > 1e-7f || glm::abs(transform[1][3]) > 1e-7f ||
+            glm::abs(transform[2][3]) > 1e-7f || glm::abs(transform[3][3] - 1.0f) > 1e-7f ||
+            !core::finiteLocalTransform(transform, glm::mat4(1.0f)))
+            throw nb::value_error("External preview transform must be invertible and affine");
     }
 
     void apply_node_transform_with_undo(const std::string& name,
@@ -194,18 +270,19 @@ namespace lfs::python {
 
     std::optional<PySplatData> PySceneNode::splat_data() {
         auto& live = node();
-        if (live.type != core::NodeType::SPLAT || !live.model) {
+        if (live.type != core::NodeType::SPLAT || !live.model || live.isExternalPreview()) {
             return std::nullopt;
         }
-        return PySplatData(live.model.get());
+        return PySplatData(live.model.get(), scene_);
     }
 
     std::optional<PyPointCloud> PySceneNode::point_cloud() {
-        auto& live = node();
-        if (live.type != core::NodeType::POINTCLOUD || !live.point_cloud) {
-            return std::nullopt;
-        }
-        return PyPointCloud(live.point_cloud.get(), false, &live, scene_);
+        return point_cloud_access(scene_, [&]() -> std::optional<PyPointCloud> {
+            auto& live = node();
+            if (live.type != core::NodeType::POINTCLOUD || !live.point_cloud)
+                return std::nullopt;
+            return PyPointCloud(&live, scene_);
+        });
     }
 
     std::optional<PyMeshInfo> PySceneNode::mesh() {
@@ -216,16 +293,13 @@ namespace lfs::python {
         return PyMeshInfo(live.mesh);
     }
 
-    PyPointCloud::PyPointCloud(core::PointCloud* pc, const bool owns,
-                               core::SceneNode* node, core::Scene* scene)
-        : pc_(pc), owns_(owns), node_(node), scene_(scene) {
-        assert(pc_ != nullptr);
-        if (node && scene) {
-            payload_keep_alive_ = node->point_cloud;
-            const auto epoch = scene->pointCloudUpdateEpoch();
-            update_target_ = {scene, epoch->load(), node->uuid, node->point_cloud_revision,
-                              node->point_cloud_revision->load(std::memory_order_acquire), 0, epoch};
-        }
+    PyPointCloud::PyPointCloud(core::SceneNode* node, core::Scene* scene)
+        : node_uuid_(node->uuid), scene_(scene) {
+        assert(node->point_cloud != nullptr);
+        assert(scene_ != nullptr);
+        const auto epoch = scene->pointCloudUpdateEpoch();
+        update_target_ = {scene, epoch->load(), node->uuid, node->point_cloud_revision,
+                          node->point_cloud_revision->load(std::memory_order_acquire), 0, epoch};
     }
 
     std::shared_ptr<vis::PointCloudUpdateTicket> PyPointCloud::set_data_async(
@@ -274,117 +348,247 @@ namespace lfs::python {
         return manager->submit(std::move(target), std::move(input));
     }
 
-    int64_t PyPointCloud::filter(const PyTensor& keep_mask) {
-        if (update_target_.revision)
-            update_target_.revision->fetch_add(1, std::memory_order_release);
-        const auto& mask = keep_mask.tensor();
-        assert(mask.dtype() == core::DataType::Bool && "Mask must be boolean");
-        assert(mask.shape().rank() == 1 && "Mask must be 1D");
-        assert(static_cast<size_t>(mask.shape()[0]) == static_cast<size_t>(pc_->size()) && "Mask size must match point count");
-
-        // Ensure mask is on same device as data
-        const auto device = pc_->means.device();
-        const auto mask_dev = mask.device() == device ? mask : mask.to(device);
-
-        const int64_t old_size = pc_->size();
-        pc_->means = pc_->means.is_valid() ? pc_->means[mask_dev] : pc_->means;
-        pc_->colors = pc_->colors.is_valid() ? pc_->colors[mask_dev] : pc_->colors;
-        pc_->normals = pc_->normals.is_valid() ? pc_->normals[mask_dev] : pc_->normals;
-        pc_->sh0 = pc_->sh0.is_valid() ? pc_->sh0[mask_dev] : pc_->sh0;
-        pc_->shN = pc_->shN.is_valid() ? pc_->shN[mask_dev] : pc_->shN;
-        pc_->opacity = pc_->opacity.is_valid() ? pc_->opacity[mask_dev] : pc_->opacity;
-        pc_->scaling = pc_->scaling.is_valid() ? pc_->scaling[mask_dev] : pc_->scaling;
-        pc_->rotation = pc_->rotation.is_valid() ? pc_->rotation[mask_dev] : pc_->rotation;
-
-        if (scene_) {
-            scene_->setPointCloudModified(true);
-            scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+    core::SceneNode& PyPointCloud::resolve_node() const {
+        // A scene-backed handle follows node UUID identity, never a freed node pointer.
+        if (scene_ && get_application_scene() == scene_) {
+            if (auto* node = scene_->getNodeByUuid(node_uuid_);
+                node && node->type == core::NodeType::POINTCLOUD && node->point_cloud) {
+                return *node;
+            }
         }
-        return old_size - pc_->size();
+        throw std::runtime_error("PointCloud source node has been deleted or is no longer available");
+    }
+
+    std::shared_ptr<core::PointCloud> PyPointCloud::retain_data() const {
+        return point_cloud_access(scene_, [&] {
+            return owner_ ? owner_ : resolve_node().point_cloud;
+        });
+    }
+
+    PyTensor PyPointCloud::means() const {
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            return PyTensor(pc->means, false);
+        });
+    }
+
+    PyTensor PyPointCloud::colors() const {
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            return PyTensor(pc->colors, false);
+        });
+    }
+
+    std::optional<PyTensor> PyPointCloud::normals() const {
+        return point_cloud_access(scene_, [&]() -> std::optional<PyTensor> {
+            const auto pc = retain_data();
+            if (!pc->normals.is_valid())
+                return std::nullopt;
+            return PyTensor(pc->normals, false);
+        });
+    }
+
+    std::optional<PyTensor> PyPointCloud::sh0() const {
+        return point_cloud_access(scene_, [&]() -> std::optional<PyTensor> {
+            const auto pc = retain_data();
+            if (!pc->sh0.is_valid())
+                return std::nullopt;
+            return PyTensor(pc->sh0, false);
+        });
+    }
+
+    std::optional<PyTensor> PyPointCloud::shN() const {
+        return point_cloud_access(scene_, [&]() -> std::optional<PyTensor> {
+            const auto pc = retain_data();
+            if (!pc->shN.is_valid())
+                return std::nullopt;
+            return PyTensor(pc->shN, false);
+        });
+    }
+
+    std::optional<PyTensor> PyPointCloud::opacity() const {
+        return point_cloud_access(scene_, [&]() -> std::optional<PyTensor> {
+            const auto pc = retain_data();
+            if (!pc->opacity.is_valid())
+                return std::nullopt;
+            return PyTensor(pc->opacity, false);
+        });
+    }
+
+    std::optional<PyTensor> PyPointCloud::scaling() const {
+        return point_cloud_access(scene_, [&]() -> std::optional<PyTensor> {
+            const auto pc = retain_data();
+            if (!pc->scaling.is_valid())
+                return std::nullopt;
+            return PyTensor(pc->scaling, false);
+        });
+    }
+
+    std::optional<PyTensor> PyPointCloud::rotation() const {
+        return point_cloud_access(scene_, [&]() -> std::optional<PyTensor> {
+            const auto pc = retain_data();
+            if (!pc->rotation.is_valid())
+                return std::nullopt;
+            return PyTensor(pc->rotation, false);
+        });
+    }
+
+    int64_t PyPointCloud::size() const {
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            return pc->size();
+        });
+    }
+
+    bool PyPointCloud::is_gaussian() const {
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            return pc->is_gaussian();
+        });
+    }
+
+    std::vector<std::string> PyPointCloud::attribute_names() const {
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            return pc->attribute_names;
+        });
+    }
+
+    void PyPointCloud::normalize_colors() {
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            return pc->normalize_colors();
+        });
+    }
+
+    int64_t PyPointCloud::filter(const PyTensor& keep_mask) {
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            if (scene_)
+                resolve_node().point_cloud_revision->fetch_add(1, std::memory_order_release);
+            const auto& mask = keep_mask.tensor();
+            assert(mask.dtype() == core::DataType::Bool && "Mask must be boolean");
+            assert(mask.shape().rank() == 1 && "Mask must be 1D");
+            assert(static_cast<size_t>(mask.shape()[0]) == static_cast<size_t>(pc->size()) && "Mask size must match point count");
+
+            // Ensure mask is on same device as data
+            const auto device = pc->means.device();
+            const auto mask_dev = mask.device() == device ? mask : mask.to(device);
+
+            const int64_t old_size = pc->size();
+            pc->means = pc->means.is_valid() ? pc->means[mask_dev] : pc->means;
+            pc->colors = pc->colors.is_valid() ? pc->colors[mask_dev] : pc->colors;
+            pc->normals = pc->normals.is_valid() ? pc->normals[mask_dev] : pc->normals;
+            pc->sh0 = pc->sh0.is_valid() ? pc->sh0[mask_dev] : pc->sh0;
+            pc->shN = pc->shN.is_valid() ? pc->shN[mask_dev] : pc->shN;
+            pc->opacity = pc->opacity.is_valid() ? pc->opacity[mask_dev] : pc->opacity;
+            pc->scaling = pc->scaling.is_valid() ? pc->scaling[mask_dev] : pc->scaling;
+            pc->rotation = pc->rotation.is_valid() ? pc->rotation[mask_dev] : pc->rotation;
+
+            if (scene_) {
+                scene_->setPointCloudModified(true);
+                scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+            }
+            return old_size - pc->size();
+        });
     }
 
     int64_t PyPointCloud::filter_indices(const PyTensor& indices) {
-        if (update_target_.revision)
-            update_target_.revision->fetch_add(1, std::memory_order_release);
-        const auto& idx = indices.tensor();
-        assert(idx.shape().rank() == 1 && "Indices must be 1D");
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            if (scene_)
+                resolve_node().point_cloud_revision->fetch_add(1, std::memory_order_release);
+            const auto& idx = indices.tensor();
+            assert(idx.shape().rank() == 1 && "Indices must be 1D");
 
-        const auto device = pc_->means.device();
-        const auto idx_dev = idx.device() == device ? idx : idx.to(device);
+            const auto device = pc->means.device();
+            const auto idx_dev = idx.device() == device ? idx : idx.to(device);
 
-        const int64_t old_size = pc_->size();
-        pc_->means = pc_->means.is_valid() ? pc_->means[idx_dev] : pc_->means;
-        pc_->colors = pc_->colors.is_valid() ? pc_->colors[idx_dev] : pc_->colors;
-        pc_->normals = pc_->normals.is_valid() ? pc_->normals[idx_dev] : pc_->normals;
-        pc_->sh0 = pc_->sh0.is_valid() ? pc_->sh0[idx_dev] : pc_->sh0;
-        pc_->shN = pc_->shN.is_valid() ? pc_->shN[idx_dev] : pc_->shN;
-        pc_->opacity = pc_->opacity.is_valid() ? pc_->opacity[idx_dev] : pc_->opacity;
-        pc_->scaling = pc_->scaling.is_valid() ? pc_->scaling[idx_dev] : pc_->scaling;
-        pc_->rotation = pc_->rotation.is_valid() ? pc_->rotation[idx_dev] : pc_->rotation;
+            const int64_t old_size = pc->size();
+            pc->means = pc->means.is_valid() ? pc->means[idx_dev] : pc->means;
+            pc->colors = pc->colors.is_valid() ? pc->colors[idx_dev] : pc->colors;
+            pc->normals = pc->normals.is_valid() ? pc->normals[idx_dev] : pc->normals;
+            pc->sh0 = pc->sh0.is_valid() ? pc->sh0[idx_dev] : pc->sh0;
+            pc->shN = pc->shN.is_valid() ? pc->shN[idx_dev] : pc->shN;
+            pc->opacity = pc->opacity.is_valid() ? pc->opacity[idx_dev] : pc->opacity;
+            pc->scaling = pc->scaling.is_valid() ? pc->scaling[idx_dev] : pc->scaling;
+            pc->rotation = pc->rotation.is_valid() ? pc->rotation[idx_dev] : pc->rotation;
 
-        if (scene_) {
-            scene_->setPointCloudModified(true);
-            scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
-        }
-        return old_size - pc_->size();
+            if (scene_) {
+                scene_->setPointCloudModified(true);
+                scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+            }
+            return old_size - pc->size();
+        });
     }
 
     void PyPointCloud::set_data(const PyTensor& points, const PyTensor& colors) {
-        if (update_target_.revision)
-            update_target_.revision->fetch_add(1, std::memory_order_release);
-        const auto& pts = points.tensor();
-        const auto& cols = colors.tensor();
-        assert(pts.shape().rank() == 2 && pts.shape()[1] == 3);
-        assert(cols.shape().rank() == 2 && cols.shape()[1] == 3);
-        assert(pts.shape()[0] == cols.shape()[0]);
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            if (scene_)
+                resolve_node().point_cloud_revision->fetch_add(1, std::memory_order_release);
+            auto* const node = scene_ ? &resolve_node() : nullptr;
+            const auto& pts = points.tensor();
+            const auto& cols = colors.tensor();
+            assert(pts.shape().rank() == 2 && pts.shape()[1] == 3);
+            assert(cols.shape().rank() == 2 && cols.shape()[1] == 3);
+            assert(pts.shape()[0] == cols.shape()[0]);
 
-        pc_->means = pts.to(core::Device::GPU);
-        pc_->colors = cols.to(core::Device::GPU);
+            pc->means = pts.to(core::Device::GPU);
+            pc->colors = cols.to(core::Device::GPU);
 
-        const int64_t n = pc_->size();
-        if (node_) {
-            node_->gaussian_count.store(static_cast<size_t>(n), std::memory_order_release);
-            if (n > 0) {
-                auto centroid = pc_->means.mean(0).cpu();
-                auto acc = centroid.accessor<float, 1>();
-                node_->centroid = glm::vec3(acc(0), acc(1), acc(2));
+            const int64_t n = pc->size();
+            if (node) {
+                node->gaussian_count.store(static_cast<size_t>(n), std::memory_order_release);
+                if (n > 0) {
+                    auto centroid = pc->means.mean(0).cpu();
+                    auto acc = centroid.accessor<float, 1>();
+                    node->centroid = glm::vec3(acc(0), acc(1), acc(2));
+                }
             }
-        }
-        if (scene_) {
-            scene_->setPointCloudModified(true);
-            scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
-        }
+            if (scene_) {
+                scene_->setPointCloudModified(true);
+                scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+            }
+        });
     }
 
     void PyPointCloud::set_colors(const PyTensor& colors) {
-        if (update_target_.revision)
-            update_target_.revision->fetch_add(1, std::memory_order_release);
-        const auto& cols = colors.tensor();
-        assert(cols.shape().rank() == 2 && cols.shape()[1] == 3);
-        assert(cols.shape()[0] == pc_->size());
-        pc_->colors = cols.to(pc_->means.device());
-        if (scene_) {
-            scene_->setPointCloudModified(true);
-            scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
-        }
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            if (scene_)
+                resolve_node().point_cloud_revision->fetch_add(1, std::memory_order_release);
+            const auto& cols = colors.tensor();
+            assert(cols.shape().rank() == 2 && cols.shape()[1] == 3);
+            assert(cols.shape()[0] == pc->size());
+            pc->colors = cols.to(pc->means.device());
+            if (scene_) {
+                scene_->setPointCloudModified(true);
+                scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+            }
+        });
     }
 
     void PyPointCloud::set_means(const PyTensor& points) {
-        if (update_target_.revision)
-            update_target_.revision->fetch_add(1, std::memory_order_release);
-        const auto& pts = points.tensor();
-        assert(pts.shape().rank() == 2 && pts.shape()[1] == 3);
-        assert(pts.shape()[0] == pc_->size());
-        pc_->means = pts.to(pc_->colors.device());
-        if (node_ && pc_->size() > 0) {
-            auto centroid = pc_->means.mean(0).cpu();
-            auto acc = centroid.accessor<float, 1>();
-            node_->centroid = glm::vec3(acc(0), acc(1), acc(2));
-        }
-        if (scene_) {
-            scene_->setPointCloudModified(true);
-            scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
-        }
+        return point_cloud_access(scene_, [&] {
+            const auto pc = retain_data();
+            if (scene_)
+                resolve_node().point_cloud_revision->fetch_add(1, std::memory_order_release);
+            auto* const node = scene_ ? &resolve_node() : nullptr;
+            const auto& pts = points.tensor();
+            assert(pts.shape().rank() == 2 && pts.shape()[1] == 3);
+            assert(pts.shape()[0] == pc->size());
+            pc->means = pts.to(pc->colors.device());
+            if (node && pc->size() > 0) {
+                auto centroid = pc->means.mean(0).cpu();
+                auto acc = centroid.accessor<float, 1>();
+                node->centroid = glm::vec3(acc(0), acc(1), acc(2));
+            }
+            if (scene_) {
+                scene_->setPointCloudModified(true);
+                scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+            }
+        });
     }
 
     std::optional<PyCropBox> PySceneNode::cropbox() {
@@ -401,6 +605,14 @@ namespace lfs::python {
             return std::nullopt;
         }
         return PyEllipsoid(live.ellipsoid.get());
+    }
+
+    std::optional<PyCropPolygon> PySceneNode::crop_polygon() {
+        auto& live = node();
+        if (live.type != core::NodeType::CROP_POLYGON || !live.crop_polygon) {
+            return std::nullopt;
+        }
+        return PyCropPolygon(live.crop_polygon.get());
     }
 
     std::optional<PyKeyframeData> PySceneNode::keyframe_data() {
@@ -460,16 +672,10 @@ namespace lfs::python {
         return scene_->addGroup(name, parent);
     }
 
-    int32_t PyScene::add_splat(const std::string& name,
-                               const PyTensor& means,
-                               const PyTensor& sh0,
-                               const PyTensor& shN,
-                               const PyTensor& scaling,
-                               const PyTensor& rotation,
-                               const PyTensor& opacity,
-                               const int sh_degree,
-                               const float scene_scale,
-                               const int32_t parent) {
+    static std::unique_ptr<core::SplatData> prepare_scene_splat(
+        const PyTensor& means, const PyTensor& sh0, const PyTensor& shN,
+        const PyTensor& scaling, const PyTensor& rotation, const PyTensor& opacity,
+        const int sh_degree, const float scene_scale) {
         const auto require_float32 = [](const char* field, const PyTensor& tensor) {
             const auto dtype = tensor.tensor().dtype();
             if (dtype != core::DataType::Float32) {
@@ -484,12 +690,30 @@ namespace lfs::python {
         require_float32("rotation", rotation);
         require_float32("opacity", opacity);
 
-        std::optional<vis::op::SceneGraphStateSnapshot> history_before;
-        if (auto* const scene_manager = get_scene_manager()) {
-            history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
-        }
+        // Every input holds one row per Gaussian; a mismatch would only surface later, inside rendering or export.
+        const auto require_shape = [](const char* field, const PyTensor& tensor, const size_t rows,
+                                      std::initializer_list<int> trailing, const char* expected) {
+            const auto& shape = tensor.tensor().shape();
+            bool matches = shape.rank() == trailing.size() + 1 && shape[0] == rows;
+            for (size_t i = 0; const int size : trailing) {
+                ++i;
+                matches = matches && (size < 0 || shape[i] == static_cast<size_t>(size));
+            }
+            if (!matches) {
+                throw std::runtime_error(std::string("add_splat: ") + field + " must have shape " + expected +
+                                         " with N = " + std::to_string(rows) + ", got " + shape.str());
+            }
+        };
+        const auto& means_shape = means.tensor().shape();
+        const size_t rows = means_shape.rank() > 0 ? means_shape[0] : 0;
+        require_shape("means", means, rows, {3}, "[N, 3]");
+        require_shape("sh0", sh0, rows, {1, 3}, "[N, 1, 3]");
+        require_shape("shN", shN, rows, {-1, 3}, "[N, K, 3]");
+        require_shape("scaling", scaling, rows, {3}, "[N, 3]");
+        require_shape("rotation", rotation, rows, {4}, "[N, 4]");
+        require_shape("opacity", opacity, rows, {1}, "[N, 1]");
 
-        auto splat = std::make_unique<core::SplatData>(
+        return std::make_unique<core::SplatData>(
             sh_degree,
             means.tensor().clone(),
             sh0.tensor().clone(),
@@ -498,6 +722,26 @@ namespace lfs::python {
             rotation.tensor().clone(),
             opacity.tensor().clone(),
             scene_scale);
+    }
+
+    int32_t PyScene::add_splat(const std::string& name,
+                               const PyTensor& means,
+                               const PyTensor& sh0,
+                               const PyTensor& shN,
+                               const PyTensor& scaling,
+                               const PyTensor& rotation,
+                               const PyTensor& opacity,
+                               const int sh_degree,
+                               const float scene_scale,
+                               const int32_t parent,
+                               const bool transient) {
+        auto splat = prepare_scene_splat(means, sh0, shN, scaling, rotation, opacity, sh_degree, scene_scale);
+        // A transient node is not part of the document: it is never saved, and
+        // adding it leaves nothing to undo.
+        std::optional<vis::op::SceneGraphStateSnapshot> history_before;
+        if (auto* const scene_manager = get_scene_manager(); scene_manager && !transient) {
+            history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
+        }
 
         if (auto allocator = vis::makeViewerSplatTensorAllocator()) {
             if (auto migrated = io::migrateSplatTensorsToAllocator(*splat, allocator); !migrated) {
@@ -512,9 +756,12 @@ namespace lfs::python {
         if (node_id == core::NULL_NODE) {
             return core::NULL_NODE;
         }
-        const auto* const added = scene_->getNodeById(node_id);
+        auto* const added = scene_->getNodeById(node_id);
         assert(added);
         const std::string added_name = added ? added->name : name;
+        if (added) {
+            added->transient = transient;
+        }
 
         lfs::core::events::state::PLYAdded{
             .name = added_name,
@@ -529,11 +776,13 @@ namespace lfs::python {
 
         if (auto* const scene_manager = get_scene_manager()) {
             ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
-            vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
-                *scene_manager,
-                "Add Splat",
-                std::move(*history_before),
-                vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+            if (history_before) {
+                vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
+                    *scene_manager,
+                    "Add Splat",
+                    std::move(*history_before),
+                    vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+            }
         }
 
         return node_id;
@@ -576,58 +825,181 @@ namespace lfs::python {
         return node_id;
     }
 
+    namespace {
+
+        bool mesh_needs_tangents(const core::MeshData& mesh) {
+            if (mesh.has_tangents() || !mesh.has_texcoords())
+                return false;
+            return std::any_of(mesh.materials.begin(), mesh.materials.end(),
+                               [](const core::Material& mat) { return mat.has_normal_texture(); });
+        }
+
+        int32_t commit_added_mesh(core::Scene* scene,
+                                  const std::string& name,
+                                  std::shared_ptr<core::MeshData> mesh,
+                                  const int32_t parent) {
+            std::optional<vis::op::SceneGraphStateSnapshot> history_before;
+            if (auto* const scene_manager = get_scene_manager()) {
+                history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
+            }
+
+            const int32_t node_id = scene->addMesh(name, std::move(mesh), parent);
+            if (node_id == core::NULL_NODE) {
+                return core::NULL_NODE;
+            }
+
+            if (auto* const scene_manager = get_scene_manager()) {
+                ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
+                const auto* const added = scene->getNodeById(node_id);
+                const std::string added_name = added ? added->name : name;
+                vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
+                    *scene_manager,
+                    "Add Mesh",
+                    std::move(*history_before),
+                    vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+            }
+
+            return node_id;
+        }
+
+    } // namespace
+
     int32_t PyScene::add_mesh(const std::string& name,
                               const PyTensor& vertices,
                               const PyTensor& indices,
                               std::optional<PyTensor> colors,
                               std::optional<PyTensor> normals,
-                              const int32_t parent) {
-        std::optional<vis::op::SceneGraphStateSnapshot> history_before;
-        if (auto* const scene_manager = get_scene_manager()) {
-            history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
-        }
-
+                              const int32_t parent,
+                              std::optional<PyTensor> texcoords,
+                              std::optional<PyTensor> tangents,
+                              std::optional<core::Material> material,
+                              std::optional<PyTensor> albedo_tex,
+                              std::optional<PyTensor> normal_tex,
+                              std::optional<PyTensor> metallic_roughness_tex) {
         const auto& verts = vertices.tensor();
         const auto& idx = indices.tensor();
-        assert(verts.shape().rank() == 2 && verts.shape()[1] == 3);
-        assert(idx.shape().rank() == 2 && idx.shape()[1] == 3);
+        if (!verts.is_valid() || verts.ndim() != 2 || verts.shape()[1] != 3)
+            throw nb::value_error("vertices must have shape [V, 3]");
+        if (!idx.is_valid() || idx.ndim() != 2 || idx.shape()[1] != 3)
+            throw nb::value_error("indices must have shape [F, 3]");
 
         auto mesh = std::make_shared<core::MeshData>(
             verts.to(core::DataType::Float32).to(core::Device::CPU),
             idx.to(core::DataType::Int32).to(core::Device::CPU));
 
-        if (colors && colors->tensor().is_valid()) {
+        if (colors && colors->tensor().is_valid() && colors->tensor().numel() > 0) {
             const auto& c = colors->tensor();
             if (c.ndim() != 2 || c.size(0) != verts.size(0) || c.size(1) != 4)
                 throw nb::value_error("colors must have shape [N, 4] matching vertices");
             mesh->colors = c.to(core::DataType::Float32).to(core::Device::CPU);
         }
 
-        if (normals && normals->tensor().is_valid()) {
+        if (normals && normals->tensor().is_valid() && normals->tensor().numel() > 0) {
             const auto& n = normals->tensor();
-            assert(n.shape().rank() == 2 && n.shape()[1] == 3 && n.shape()[0] == verts.shape()[0]);
+            if (n.ndim() != 2 || n.size(0) != verts.size(0) || n.size(1) != 3)
+                throw nb::value_error("normals must have shape [N, 3] matching vertices");
             mesh->normals = n.to(core::DataType::Float32).to(core::Device::CPU);
         } else {
             mesh->compute_normals();
         }
 
-        const int32_t node_id = scene_->addMesh(name, std::move(mesh), parent);
-        if (node_id == core::NULL_NODE) {
-            return core::NULL_NODE;
+        if (texcoords && texcoords->tensor().is_valid() && texcoords->tensor().numel() > 0) {
+            const auto& uv = texcoords->tensor();
+            if (uv.ndim() != 2 || uv.size(0) != verts.size(0) || uv.size(1) != 2)
+                throw nb::value_error("texcoords must have shape [N, 2] matching vertices");
+            mesh->texcoords = uv.to(core::DataType::Float32).to(core::Device::CPU);
         }
 
-        if (auto* const scene_manager = get_scene_manager()) {
-            ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
-            const auto* const added = scene_->getNodeById(node_id);
-            const std::string added_name = added ? added->name : name;
-            vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
-                *scene_manager,
-                "Add Mesh",
-                std::move(*history_before),
-                vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+        if (tangents && tangents->tensor().is_valid() && tangents->tensor().numel() > 0) {
+            const auto& t = tangents->tensor();
+            if (t.ndim() != 2 || t.size(0) != verts.size(0) || t.size(1) != 4)
+                throw nb::value_error("tangents must have shape [N, 4] matching vertices");
+            mesh->tangents = t.to(core::DataType::Float32).to(core::Device::CPU);
         }
 
-        return node_id;
+        const bool has_albedo = albedo_tex && albedo_tex->tensor().is_valid() && albedo_tex->tensor().numel() > 0;
+        const bool has_normal = normal_tex && normal_tex->tensor().is_valid() && normal_tex->tensor().numel() > 0;
+        const bool has_mr =
+            metallic_roughness_tex && metallic_roughness_tex->tensor().is_valid() &&
+            metallic_roughness_tex->tensor().numel() > 0;
+
+        if (material || has_albedo || has_normal || has_mr) {
+            core::Material mat = material.value_or(core::Material{});
+            if (has_albedo) {
+                mesh->texture_images.push_back(tensor_to_texture_image(albedo_tex->tensor(), "albedo_tex"));
+                mat.albedo_tex = static_cast<uint32_t>(mesh->texture_images.size());
+            } else if (mat.albedo_tex != 0) {
+                throw nb::value_error("material.albedo_tex requires passing albedo_tex tensor or using MeshData");
+            }
+            if (has_normal) {
+                mesh->texture_images.push_back(tensor_to_texture_image(normal_tex->tensor(), "normal_tex"));
+                mat.normal_tex = static_cast<uint32_t>(mesh->texture_images.size());
+            } else if (mat.normal_tex != 0) {
+                throw nb::value_error("material.normal_tex requires passing normal_tex tensor or using MeshData");
+            }
+            if (has_mr) {
+                mesh->texture_images.push_back(
+                    tensor_to_texture_image(metallic_roughness_tex->tensor(), "metallic_roughness_tex"));
+                mat.metallic_roughness_tex = static_cast<uint32_t>(mesh->texture_images.size());
+            } else if (mat.metallic_roughness_tex != 0) {
+                throw nb::value_error(
+                    "material.metallic_roughness_tex requires passing metallic_roughness_tex tensor or using MeshData");
+            }
+            mesh->materials.push_back(std::move(mat));
+            validate_mesh_pbr_metadata(*mesh);
+        }
+
+        if (mesh_needs_tangents(*mesh)) {
+            mesh->compute_tangents();
+        }
+
+        return commit_added_mesh(scene_, name, std::move(mesh), parent);
+    }
+
+    int32_t PyScene::add_mesh_data(const std::string& name,
+                                   const PyMeshData& mesh_data,
+                                   const int32_t parent) {
+        const auto& src = *mesh_data.data();
+        src.validate_indices();
+        validate_mesh_pbr_metadata(src);
+
+        auto mesh = std::make_shared<core::MeshData>(
+            src.vertices.to(core::DataType::Float32).to(core::Device::CPU).clone(),
+            src.indices.to(core::DataType::Int32).to(core::Device::CPU).clone());
+
+        const int64_t nv = mesh->vertex_count();
+        if (src.has_colors()) {
+            if (src.colors.ndim() != 2 || src.colors.shape()[0] != nv || src.colors.shape()[1] != 4)
+                throw nb::value_error("MeshData colors must have shape [V, 4]");
+            mesh->colors = src.colors.to(core::DataType::Float32).to(core::Device::CPU).clone();
+        }
+        if (src.has_normals()) {
+            if (src.normals.ndim() != 2 || src.normals.shape()[0] != nv || src.normals.shape()[1] != 3)
+                throw nb::value_error("MeshData normals must have shape [V, 3]");
+            mesh->normals = src.normals.to(core::DataType::Float32).to(core::Device::CPU).clone();
+        } else {
+            mesh->compute_normals();
+        }
+        if (src.has_texcoords()) {
+            if (src.texcoords.ndim() != 2 || src.texcoords.shape()[0] != nv || src.texcoords.shape()[1] != 2)
+                throw nb::value_error("MeshData texcoords must have shape [V, 2]");
+            mesh->texcoords = src.texcoords.to(core::DataType::Float32).to(core::Device::CPU).clone();
+        }
+        if (src.has_tangents()) {
+            if (src.tangents.ndim() != 2 || src.tangents.shape()[0] != nv || src.tangents.shape()[1] != 4)
+                throw nb::value_error("MeshData tangents must have shape [V, 4]");
+            mesh->tangents = src.tangents.to(core::DataType::Float32).to(core::Device::CPU).clone();
+        }
+
+        mesh->materials = src.materials;
+        mesh->submeshes = src.submeshes;
+        mesh->texture_images = src.texture_images;
+
+        if (mesh_needs_tangents(*mesh)) {
+            mesh->compute_tangents();
+        }
+
+        return commit_added_mesh(scene_, name, std::move(mesh), parent);
     }
 
     int32_t PyScene::add_camera_group(const std::string& name, const int32_t parent, const size_t camera_count) {
@@ -694,6 +1066,18 @@ namespace lfs::python {
 
         auto T_flat = T_tensor.ndim() == 2 ? T_tensor.reshape({3}) : T_tensor;
 
+        // A camera without a uid is skipped by uid-keyed features such as the frustum overlay: give it the next free one.
+        if (uid < 0) {
+            uid = 0;
+            for (const auto& existing : *scene_->getAllCamerasCached()) {
+                if (!existing)
+                    continue;
+                if (existing->uid() == std::numeric_limits<int>::max())
+                    throw nb::value_error("Cannot auto-assign a camera uid above INT_MAX");
+                uid = std::max(uid, existing->uid() + 1);
+            }
+        }
+
         auto camera = std::make_shared<lfs::core::Camera>(
             R_tensor.clone(),
             T_flat.clone(),
@@ -733,13 +1117,15 @@ namespace lfs::python {
     }
 
     void PyScene::remove_node(const std::string& name, bool keep_children) {
-        if (auto* const scene_manager = get_scene_manager()) {
-            if (auto result = scene_manager->removePLYWithResult(name, keep_children); !result) {
-                throw std::runtime_error(result.error());
+        point_cloud_access(scene_, [&] {
+            if (auto* const scene_manager = get_scene_manager()) {
+                if (auto result = scene_manager->removePLYWithResult(name, keep_children); !result) {
+                    throw std::runtime_error(result.error());
+                }
+                return;
             }
-            return;
-        }
-        scene_->removeNode(name, keep_children);
+            scene_->removeNode(name, keep_children);
+        });
     }
 
     bool PyScene::rename_node(const std::string& old_name, const std::string& new_name) {
@@ -843,6 +1229,45 @@ namespace lfs::python {
         return result;
     }
 
+    namespace {
+        bool camera_needs_distortion_handling(const core::Camera& cam) {
+            return cam.radial_distortion().numel() != 0 ||
+                   cam.tangential_distortion().numel() != 0 ||
+                   cam.camera_model_type() != core::CameraModelType::PINHOLE;
+        }
+    } // namespace
+
+    bool PyScene::has_active_distorted_cameras() const {
+        if (!scene_) {
+            return false;
+        }
+        for (const auto& cam : scene_->getActiveCameras()) {
+            if (cam && camera_needs_distortion_handling(*cam)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool PyScene::can_undistort_active_cameras() const {
+        if (!scene_) {
+            return false;
+        }
+        bool has_any = false;
+        for (const auto& cam : scene_->getActiveCameras()) {
+            if (!cam) {
+                continue;
+            }
+            if (camera_needs_distortion_handling(*cam)) {
+                has_any = true;
+                if (!cam->has_distortion() && cam->camera_model_type() != core::CameraModelType::EQUIRECTANGULAR) {
+                    return false;
+                }
+            }
+        }
+        return has_any;
+    }
+
     void PyScene::set_camera_training_enabled(const std::string& name, bool enabled) {
         if (auto* const scene_manager = get_scene_manager()) {
             const auto* node = scene_->getNode(name);
@@ -890,6 +1315,19 @@ namespace lfs::python {
         auto* model = const_cast<core::SplatData*>(scene_->getCombinedModel());
         if (!model)
             return std::nullopt;
+        // A merged cache owns its tensors; a single-model alias may still refer
+        // to the protected foreign source. Empty/hidden previews do not prevent
+        // access to local models, or analysis of an independently merged cache.
+        if (scene_->hasExternalPreview()) {
+            if (scene_->combinedModelBuildPending())
+                return std::nullopt;
+            for (const auto* node : scene_->getNodes()) {
+                if (node->isExternalPreview() && node->model.get() == model)
+                    return std::nullopt;
+            }
+        }
+        if (auto owner = scene_->sharePreparedCombinedModel(); owner && owner.get() == model)
+            return PySplatData(std::const_pointer_cast<core::SplatData>(std::move(owner)));
         return PySplatData(model);
     }
 
@@ -898,11 +1336,13 @@ namespace lfs::python {
             return;
         const auto boxes = scene_->getRenderableCropBoxes();
         const auto ellipsoids = scene_->getRenderableEllipsoids();
+        const auto polygons = scene_->getRenderableCropPolygons();
         const auto enabled = [](const auto& volume) {
             return volume.data && volume.data->enabled && volume.parent_node_index >= 0;
         };
         if (!std::any_of(boxes.begin(), boxes.end(), enabled) &&
-            !std::any_of(ellipsoids.begin(), ellipsoids.end(), enabled)) {
+            !std::any_of(ellipsoids.begin(), ellipsoids.end(), enabled) &&
+            !std::any_of(polygons.begin(), polygons.end(), enabled)) {
             return;
         }
 
@@ -961,6 +1401,26 @@ namespace lfs::python {
                                                 &transform, &radii, ellipsoid.data->inverse, &model_transforms,
                                                 indices.get(), ellipsoid.parent_node_index);
         }
+        for (const auto& polygon : polygons) {
+            if (!enabled(polygon))
+                continue;
+            const auto transform = upload_transform(polygon.world_transform);
+            std::vector<float> outline;
+            outline.reserve(polygon.data->vertices.size() * 2);
+            for (const glm::vec2& vertex : polygon.data->vertices)
+                outline.insert(outline.end(), {vertex.x, vertex.y});
+            const auto vertices =
+                core::Tensor::from_vector(outline, {polygon.data->vertices.size(), size_t{2}}, core::Device::GPU);
+            const rendering::SelectionCropPolygon filter{
+                .transform = &transform,
+                .vertices = &vertices,
+                .half_depth = polygon.data->half_depth,
+                .inverse = polygon.data->inverse,
+            };
+            rendering::filter_selection_by_crop(selection, means, nullptr, nullptr, nullptr, false,
+                                                nullptr, nullptr, false, &model_transforms, indices.get(),
+                                                polygon.parent_node_index, &filter);
+        }
     }
 
     std::optional<PySplatData> PyScene::training_model() {
@@ -971,6 +1431,20 @@ namespace lfs::python {
     }
 
     void PyScene::set_training_model_node(const std::string& name) {
+        if (const auto* target = scene_->getNode(name); target && target->isExternalPreview())
+            throw std::runtime_error("An external preview cannot become a local training model");
+        // Binding a transient preview leaves nothing to undo, like adding it.
+        // A preview is for display only: it must not take the place of a
+        // saved training model, which training continues from and saves.
+        if (const auto* const target = scene_->getNode(name); target && target->transient) {
+            if (const auto* const bound = scene_->getNodeByUuid(scene_->getTrainingModelNodeUuid());
+                bound && !bound->transient) {
+                throw std::runtime_error("set_training_model_node: transient node '" + name +
+                                         "' cannot replace the training model '" + bound->name + "'");
+            }
+            scene_->setTrainingModelNode(name);
+            return;
+        }
         if (auto* const scene_manager = get_scene_manager()) {
             const auto options = scene_graph_history_options(false, true);
             auto before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {}, options);
@@ -983,6 +1457,32 @@ namespace lfs::python {
             return;
         }
         scene_->setTrainingModelNode(name);
+    }
+
+    bool PyScene::set_node_transient(const std::string& name, const bool transient) {
+        auto* const node = scene_->getMutableNode(name);
+        if (!node) {
+            return false;
+        }
+        if (!transient && scene_->hasExternalPreview(node->id))
+            throw std::runtime_error("External preview is transient; create a local copy to save it");
+        if (node->transient == transient) {
+            return true;
+        }
+        // A bound transient model is only a preview and a bound saved one is
+        // what training continues from, so neither may cross over while bound.
+        const auto* const bound = scene_->getNodeByUuid(scene_->getTrainingModelNodeUuid());
+        for (const auto* holder = bound; holder; holder = scene_->getNodeById(holder->parent_id)) {
+            if (holder == node && (holder == bound || (transient && !bound->transient))) {
+                throw std::runtime_error("set_node_transient: '" + name + "' holds the training model '" +
+                                         bound->name + "'");
+            }
+        }
+        node->transient = transient;
+        // The node leaves or joins the document, so the project has changes to save.
+        scene_->notifyMutation(transient ? core::Scene::MutationType::NODE_REMOVED
+                                         : core::Scene::MutationType::NODE_ADDED);
+        return true;
     }
 
     std::optional<std::tuple<std::tuple<float, float, float>, std::tuple<float, float, float>>>
@@ -1211,8 +1711,12 @@ namespace lfs::python {
         scene_->resetSelectionState();
     }
 
-    PyTensor PyScene::scene_center() const {
-        return PyTensor(scene_->getSceneCenter(), false);
+    std::optional<PyTensor> PyScene::scene_center() const {
+        // Only a loaded dataset defines a center.
+        const auto& center = scene_->getSceneCenter();
+        if (!center.is_valid())
+            return std::nullopt;
+        return PyTensor(center, false);
     }
 
     std::string PyScene::duplicate_node(const std::string& name) {
@@ -1229,7 +1733,185 @@ namespace lfs::python {
         return scene_->mergeGroup(group_name);
     }
 
+    std::string PyScene::create_external_preview(const std::string& name, const std::string& model_name) {
+        if (!is_valid() || !on_graphics_thread())
+            throw std::runtime_error("External previews require the current scene on the UI thread");
+        if (const auto* manager = get_scene_manager(); manager && manager->hasDataset())
+            throw std::runtime_error(LOC("external_training.dataset_open"));
+        const auto id = scene_->addExternalPreview(name, model_name);
+        if (id == core::NULL_NODE)
+            throw std::runtime_error("Could not create external preview");
+        if (auto* manager = get_scene_manager())
+            ensure_scene_manager_content_type(*manager, vis::SceneManager::ContentType::SplatFiles);
+        return scene_->getNodeUuid(id).to_string();
+    }
+
+    bool PyScene::upload_external_preview(std::shared_ptr<vis::ExternalPreviewUpdate> update) {
+        auto* viewer = dynamic_cast<vis::VisualizerImpl*>(get_visualizer());
+        if (!is_valid() || !on_graphics_thread() || !viewer || !viewer->getGuiManager())
+            throw std::runtime_error("External preview upload requires the current GUI scene");
+        return viewer->getGuiManager()->asyncTasks().uploadExternalPreview(std::move(update));
+    }
+
+    void PyScene::cancel_external_preview_upload() {
+        auto* viewer = dynamic_cast<vis::VisualizerImpl*>(get_visualizer());
+        if (on_graphics_thread() && viewer && viewer->getGuiManager())
+            viewer->getGuiManager()->asyncTasks().cancelExternalPreviewUpload();
+    }
+
+    bool PyScene::apply_external_preview(const std::string& uuid,
+                                         std::shared_ptr<vis::ExternalPreviewUpdate> update,
+                                         const std::string& cameras_label) {
+        if (!is_valid() || !on_graphics_thread() || !update || update->invalidated.load(std::memory_order_acquire) ||
+            !update->ready.load(std::memory_order_acquire) || update->applied)
+            return false;
+        if (!update->error.empty())
+            throw std::runtime_error(update->error);
+        const auto parsed = core::Uuid::from_string(uuid);
+        const auto* root = parsed ? scene_->getNodeByUuid(*parsed) : nullptr;
+        if (!root || !root->isExternalPreview() || root->type != core::NodeType::GROUP)
+            return false;
+        if (update->replace_cameras) {
+            std::unordered_set<int> existing_uids;
+            for (const auto& camera : *scene_->getAllCamerasCached())
+                existing_uids.insert(camera->uid());
+            for (const auto& incoming : update->cameras) {
+                if (existing_uids.contains(incoming.camera->uid()))
+                    throw std::runtime_error("Camera identifiers changed during preview upload; retrying");
+            }
+        }
+        core::Scene::Transaction transaction(*scene_);
+        if (update->model || update->replace_cameras)
+            update->model = scene_->updateExternalPreview(*parsed, std::move(update->model), update->transform, update->centroid);
+        if (update->replace_cameras)
+            scene_->updateExternalPreviewCameras(*parsed, cameras_label, update->cameras);
+        update->applied = true;
+        return true;
+    }
+
+    void PyScene::remove_external_preview(const std::string& uuid) {
+        if (!is_valid() || !on_graphics_thread())
+            return;
+        if (const auto parsed = core::Uuid::from_string(uuid)) {
+            auto* viewer = dynamic_cast<vis::VisualizerImpl*>(get_visualizer());
+            if (viewer && viewer->getGuiManager())
+                viewer->getGuiManager()->asyncTasks().removeExternalPreview(*parsed);
+        }
+    }
+
     void register_scene(nb::module_& m) {
+        nb::class_<vis::ExternalPreviewUpdate>(m, "ExternalPreviewUpdate")
+            .def_prop_ro("ready", [](const vis::ExternalPreviewUpdate& update) { return update.ready.load(std::memory_order_acquire); }, "Whether the native upload has finished (including failure)");
+        m.def("prepare_external_splat", [](const PyTensor& means, const PyTensor& sh0, const PyTensor& shN, const PyTensor& scaling, const PyTensor& rotation, const PyTensor& opacity, int degree, nb::ndarray<float, nb::device::cpu, nb::shape<4, 4>> transform) {
+            auto update = std::make_shared<vis::ExternalPreviewUpdate>();
+            update->transform = ndarray_to_mat4(transform);
+            validate_preview_transform(update->transform);
+            for (const auto* tensor : {&means, &sh0, &shN, &scaling, &rotation, &opacity})
+                if (tensor->tensor().device() != core::Device::CPU)
+                    throw nb::value_error("External preview preparation requires CPU tensors");
+            if (degree < 0 || degree > 3 || shN.tensor().ndim() != 3 ||
+                shN.tensor().size(1) != static_cast<size_t>((degree + 1) * (degree + 1) - 1))
+                throw nb::value_error("External preview SH degree does not match its coefficients");
+            nb::gil_scoped_release release;
+            update->model = prepare_scene_splat(means, sh0, shN, scaling, rotation, opacity, degree, 1.0f);
+            if (means.tensor().size(0)) {
+                const auto center = means.tensor().mean({0}, false).cpu();
+                const auto* values = center.ptr<float>();
+                update->centroid = {values[0], values[1], values[2]};
+            }
+            return update; }, nb::arg("means"), nb::arg("sh0"), nb::arg("shN"), nb::arg("scaling"), nb::arg("rotation"), nb::arg("opacity"), nb::arg("sh_degree"), nb::arg("transform"), "Prepare owned CPU snapshot data on a reader worker; does not access the live scene");
+        m.def("prepare_external_cameras", [](const PyTensor& rows, nb::ndarray<float, nb::device::cpu, nb::shape<4, 4>> transform) {
+            const auto& tensor = rows.tensor();
+            if (tensor.device() != core::Device::CPU || tensor.dtype() != core::DataType::Float32 ||
+                tensor.ndim() != 2 || tensor.size(1) != 22 || tensor.size(0) > 10000)
+                throw nb::value_error("Camera rows must be CPU float32 [N,22], with N <= 10000");
+            auto update = std::make_shared<vis::ExternalPreviewUpdate>();
+            update->transform = ndarray_to_mat4(transform);
+            validate_preview_transform(update->transform);
+            nb::gil_scoped_release release;
+            update->camera_rows = tensor.contiguous().clone();
+            auto values = update->camera_rows.accessor<float, 2>();
+            for (size_t i = 0; i < tensor.size(0); ++i) {
+                glm::mat4 pose(1.0f);
+                for (int row = 0; row < 4; ++row)
+                    for (int col = 0; col < 4; ++col)
+                        pose[col][row] = values(i, row * 4 + col);
+                validate_preview_transform(pose);
+                for (int col = 16; col < 22; ++col)
+                    if (!std::isfinite(values(i, col)) || std::abs(values(i, col)) > 1e9f)
+                        throw nb::value_error("Invalid external camera calibration");
+                if (values(i, 16) <= 0 || values(i, 17) <= 0)
+                    throw nb::value_error("External camera focal lengths must be positive");
+                for (int col = 20; col < 22; ++col)
+                    if (values(i, col) < 1 || values(i, col) > 65536 || std::floor(values(i, col)) != values(i, col))
+                        throw nb::value_error("Invalid external camera dimensions");
+            }
+            update->replace_cameras = true;
+            return update; }, nb::arg("rows"), nb::arg("transform"), "Prepare camera-to-data matrices and fx, fy, cx, cy, width, height on a reader worker");
+        const auto collision_access = [](auto&& action) {
+            auto* manager = get_scene_manager();
+            return point_cloud_access(manager ? &manager->getScene() : nullptr, [&] {
+                auto* viewer = dynamic_cast<vis::VisualizerImpl*>(get_visualizer());
+                if (!viewer || !viewer->getGuiManager())
+                    throw core::collisionError("collision.gui_required", "Collision authoring requires the GUI");
+                return action(viewer->getGuiManager()->asyncTasks(), manager);
+            });
+        };
+        m.def("generate_collision", [collision_access](float size, float opacity, bool automatic, bool cleanup, float max_area) {
+            const core::CollisionSettings settings{.voxel_size = size, .opacity = opacity, .max_gaussian_area = max_area,
+                                                    .auto_resolution = automatic, .cleanup = cleanup};
+            collision_access([&](auto& tasks, auto*) { tasks.startCollision(settings); }); }, nb::arg("voxel_size") = .05f, nb::arg("opacity") = .1f, nb::arg("auto_resolution") = false, nb::arg("cleanup") = true, nb::arg("max_gaussian_area") = 0.f);
+        m.def("export_collision", [collision_access](const std::string& uuid, const std::string& path) {
+            const auto parsed = core::Uuid::from_string(uuid);
+            if (!parsed)
+                throw core::collisionError("collision.select_export", "Invalid collision target UUID", ErrorCode::InvalidArgument);
+            collision_access([&](auto& tasks, auto*) {
+                tasks.startCollisionExport(*parsed, core::utf8_to_path(path));
+            }); }, nb::arg("uuid"), nb::arg("path"));
+        m.def("cancel_collision", [collision_access] {
+            collision_access([](auto& tasks, auto*) { tasks.cancelCollision(); });
+        });
+        m.def("get_collision_state", [collision_access] {
+            nb::dict result;
+            collision_access([&](auto& tasks, auto* manager) {
+                // Posted access releases the caller's GIL while the viewer fills this snapshot.
+                nb::gil_scoped_acquire acquire;
+                const auto job = tasks.collisionJob();
+                const auto settings = tasks.collisionGenerationSettings();
+                const auto* input = vis::InputController::instance();
+                const auto walk = input ? input->walk_settings : core::WalkSettings{};
+                const auto* target = manager ? manager->getScene().getNode(manager->getSelectedNodeName()) : nullptr;
+                const bool collider = target && target->type == core::NodeType::COLLISION && target->collision;
+                const bool source = target && target->type == core::NodeType::SPLAT && manager->getSelectedNodeIds().size() == 1 && (target->model || manager->getScene().isConsolidated());
+                result["active"] = job && job->running();
+                result["progress"] = job ? job->progress : 0.f;
+                result["stage"] = job ? job->stage : "";
+                result["error"] = job ? job->error : "";
+                result["walk_error"] = input ? input->walk_error : "";
+                result["has_collision"] = manager && std::ranges::any_of(manager->getScene().getNodes(), [](const auto* node) {
+                                              return node && bool(node->collision);
+                                          });
+                result["walking"] = input && input->cameraNavigationMode() == vis::InputController::CameraNavigationMode::Walk;
+                result["walk_settings"] = nb::make_tuple(walk.height, walk.radius, walk.step, walk.speed);
+                result["target_uuid"] = collider ? target->uuid.to_string() : "";
+                result["target_name"] = collider ? target->name : "";
+                result["source_name"] = source ? target->name : "";
+                result["resolved_voxel_size"] = tasks.collisionResolvedSize();
+                result["generation_settings"] = nb::make_tuple(settings.voxel_size, settings.opacity,
+                                                               settings.auto_resolution, settings.cleanup, settings.max_gaussian_area);
+            });
+            return result;
+        });
+        m.def("set_walk_settings", [](float height, float radius, float step, float speed) {
+            const core::WalkSettings settings{height, radius, step, speed};
+            settings.validate();
+            auto* manager = get_scene_manager();
+            point_cloud_access(manager ? &manager->getScene() : nullptr, [&] {
+                auto* input = vis::InputController::instance();
+                if (!input)
+                    throw std::runtime_error("No input controller");
+                input->setWalkSettings(settings);
+            }); }, nb::arg("height"), nb::arg("radius"), nb::arg("step"), nb::arg("speed"));
         nb::class_<PySceneSplatSnapshot>(m, "SceneSplatSnapshot")
             .def_prop_ro("transform", [](const PySceneSplatSnapshot& value) {
                 return mat4_to_tuple(value.snapshot().world_transform);
@@ -1247,6 +1929,7 @@ namespace lfs::python {
         register_scene_node_properties();
         register_cropbox_properties();
         register_ellipsoid_properties();
+        register_crop_polygon_properties();
 
         // NodeType enum
         nb::enum_<core::NodeType>(m, "NodeType")
@@ -1262,14 +1945,22 @@ namespace lfs::python {
             .value("IMAGE_GROUP", core::NodeType::IMAGE_GROUP)
             .value("IMAGE", core::NodeType::IMAGE)
             .value("MESH", core::NodeType::MESH)
+            .value("COLLISION", core::NodeType::COLLISION)
             .value("KEYFRAME_GROUP", core::NodeType::KEYFRAME_GROUP)
-            .value("KEYFRAME", core::NodeType::KEYFRAME);
+            .value("KEYFRAME", core::NodeType::KEYFRAME)
+            .value("CROP_POLYGON", core::NodeType::CROP_POLYGON);
 
         nb::class_<PyMeshInfo>(m, "MeshInfo")
             .def_prop_ro("vertex_count", &PyMeshInfo::vertex_count)
             .def_prop_ro("face_count", &PyMeshInfo::face_count)
             .def_prop_ro("has_normals", &PyMeshInfo::has_normals)
-            .def_prop_ro("has_texcoords", &PyMeshInfo::has_texcoords);
+            .def_prop_ro("has_tangents", &PyMeshInfo::has_tangents)
+            .def_prop_ro("has_texcoords", &PyMeshInfo::has_texcoords)
+            .def_prop_ro("has_colors", &PyMeshInfo::has_colors)
+            .def_prop_ro("material_count", &PyMeshInfo::material_count)
+            .def_prop_ro("submesh_count", &PyMeshInfo::submesh_count)
+            .def_prop_ro("texture_count", &PyMeshInfo::texture_count)
+            .def("mesh_data", &PyMeshInfo::mesh_data, "Access the underlying MeshData object");
 
         nb::class_<PyKeyframeData>(m, "KeyframeData")
             .def_ro("keyframe_index", &PyKeyframeData::keyframe_index)
@@ -1340,8 +2031,36 @@ namespace lfs::python {
             .def("cancel", &vis::PointCloudUpdateTicket::cancel,
                  "Cancel before publication. In-flight source memory remains retained until inputs_released.");
 
+        nb::class_<PyCropPolygon>(m, "CropPolygon")
+            .def_prop_ro("__property_group__", &PyCropPolygon::property_group, "Property group name for introspection")
+            .def_prop_ro("vertices", &PyCropPolygon::vertices, "Outline vertices (x, y) in the node's local XY plane")
+            .def("get", &PyCropPolygon::get, nb::arg("name"), "Get property value by name")
+            .def("set", &PyCropPolygon::set, nb::arg("name"), nb::arg("value"), "Set property value by name")
+            .def("prop_info", &PyCropPolygon::prop_info, nb::arg("name"), "Get metadata for a property")
+            .def(
+                "__getattr__",
+                [](PyCropPolygon& self, const std::string& name) -> nb::object {
+                    if (!self.has_prop(name)) {
+                        throw nb::attribute_error(("CropPolygon has no attribute '" + name + "'").c_str());
+                    }
+                    return self.prop_getattr(name);
+                })
+            .def(
+                "__setattr__",
+                [](PyCropPolygon& self, const std::string& name, nb::object value) {
+                    if (!self.has_prop(name)) {
+                        throw nb::attribute_error(("Cannot set attribute '" + name + "'").c_str());
+                    }
+                    self.prop_setattr(name, value);
+                })
+            .def("__dir__", &PyCropPolygon::python_dir, "List available attributes");
+
         // PointCloud class
-        nb::class_<PyPointCloud>(m, "PointCloud")
+        nb::class_<PyPointCloud>(m, "PointCloud",
+                                 "Point-cloud data owned by a load result or referenced by scene node identity.\n\n"
+                                 "Loaded data remains usable after its LoadResult is released. Scene-backed\n"
+                                 "handles raise RuntimeError while their source node is absent; undo restoring\n"
+                                 "the same node makes the handle usable again.")
             .def_prop_ro("means", &PyPointCloud::means, "Position tensor [N, 3]")
             .def_prop_ro("colors", &PyPointCloud::colors, "Color tensor [N, 3]")
             .def_prop_ro("normals", &PyPointCloud::normals, "Normal tensor [N, 3]")
@@ -1381,6 +2100,7 @@ namespace lfs::python {
             .def_prop_ro("parent_id", &PySceneNode::parent_id, "Parent node identifier (-1 for root)")
             .def_prop_ro("children", &PySceneNode::children, "List of child node IDs")
             .def_prop_ro("type", &PySceneNode::type, "Node type (SPLAT, GROUP, CAMERA, etc.)")
+            .def_prop_ro("read_only", &PySceneNode::read_only, "Whether an external observer owns this transient node")
             // Transform (special conversion to tuple/ndarray)
             .def_prop_ro("local_transform", &PySceneNode::local_transform, "Local transform as 4x4 row-major tuple")
             .def_prop_ro("world_transform", &PySceneNode::world_transform, "World-space transform as 4x4 row-major tuple")
@@ -1394,6 +2114,7 @@ namespace lfs::python {
             .def("mesh", &PySceneNode::mesh, "Get MeshInfo for MESH nodes (None otherwise)")
             .def("cropbox", &PySceneNode::cropbox, "Get CropBox for CROPBOX nodes (None otherwise)")
             .def("ellipsoid", &PySceneNode::ellipsoid, "Get Ellipsoid for ELLIPSOID nodes (None otherwise)")
+            .def("crop_polygon", &PySceneNode::crop_polygon, "Get CropPolygon for CROP_POLYGON nodes (None otherwise)")
             .def("keyframe_data", &PySceneNode::keyframe_data, "Get KeyframeData for KEYFRAME nodes (None otherwise)")
             // Camera specific (read-only)
             .def_prop_ro("camera_uid", &PySceneNode::camera_uid, "Camera unique identifier")
@@ -1403,6 +2124,7 @@ namespace lfs::python {
             .def_prop_ro("has_camera", &PySceneNode::has_camera, "Whether this node has camera data")
             .def_prop_ro("has_mask", &PySceneNode::has_mask, "Whether this camera node has a mask file")
             .def_prop_ro("has_depth", &PySceneNode::has_depth, "Whether this camera node has a depth map file")
+            .def_prop_ro("has_distortion", &PySceneNode::has_distortion, "Whether this camera node has lens distortion or non-pinhole camera model")
             .def("load_mask", &PySceneNode::load_mask,
                  nb::arg("resize_factor") = 1, nb::arg("max_width") = 0,
                  nb::arg("invert") = false, nb::arg("threshold") = 0.5f,
@@ -1414,6 +2136,8 @@ namespace lfs::python {
             .def_prop_ro("camera_T", &PySceneNode::camera_T, "Camera translation vector [3, 1]")
             .def_prop_ro("camera_focal_x", &PySceneNode::camera_focal_x, "Camera focal length in pixels (x)")
             .def_prop_ro("camera_focal_y", &PySceneNode::camera_focal_y, "Camera focal length in pixels (y)")
+            .def_prop_ro("camera_center_x", &PySceneNode::camera_center_x, "Camera principal point in pixels (x)")
+            .def_prop_ro("camera_center_y", &PySceneNode::camera_center_y, "Camera principal point in pixels (y)")
             .def_prop_ro("camera_width", &PySceneNode::camera_width, "Camera image width in pixels")
             .def_prop_ro("camera_height", &PySceneNode::camera_height, "Camera image height in pixels")
             // Property introspection
@@ -1448,6 +2172,16 @@ namespace lfs::python {
 
         // Scene class
         nb::class_<PyScene>(m, "Scene")
+            .def("create_external_preview", &PyScene::create_external_preview, nb::arg("name"), nb::arg("model_name"),
+                 "Create a protected transient group and model on the UI thread; returns its UUID")
+            .def("upload_external_preview", &PyScene::upload_external_preview, nb::arg("update"),
+                 "Submit a prepared update to the GUI-owned upload worker; False while another upload is running")
+            .def("cancel_external_preview_upload", &PyScene::cancel_external_preview_upload,
+                 "Cancel and retire the observer upload asynchronously")
+            .def("apply_external_preview", &PyScene::apply_external_preview, nb::arg("uuid"), nb::arg("update"), nb::arg("cameras_label"),
+                 "Install a completed upload on the UI thread; False if its scene or target has disappeared")
+            .def("remove_external_preview", &PyScene::remove_external_preview, nb::arg("uuid"),
+                 "Remove the observer-owned group, without changing the external trainer")
             // Thread-safe validity checking
             .def("is_valid", &PyScene::is_valid,
                  "Check if scene reference is still valid (thread-safe)")
@@ -1470,6 +2204,7 @@ namespace lfs::python {
                  nb::arg("sh_degree") = 0,
                  nb::arg("scene_scale") = 1.0f,
                  nb::arg("parent") = core::NULL_NODE,
+                 nb::arg("transient") = false,
                  R"doc(Add a new splat node from tensor data.
 
 Args:
@@ -1483,6 +2218,7 @@ Args:
     sh_degree: SH degree (0 for RGB only)
     scene_scale: Scene scale factor
     parent: Parent node ID (-1 for root)
+    transient: Show the node but leave it out of project saves and undo history
 
 Returns:
     Node ID of created splat
@@ -1493,6 +2229,11 @@ Returns:
                  nb::arg("colors"),
                  nb::arg("parent") = core::NULL_NODE,
                  "Add a point cloud node from [N,3] positions and uint8 or float32 colors; other color dtypes raise ValueError")
+            .def("add_mesh", &PyScene::add_mesh_data,
+                 nb::arg("name"),
+                 nb::arg("mesh_data"),
+                 nb::arg("parent") = core::NULL_NODE,
+                 "Add a mesh node from a MeshData object (preserving materials, submeshes, textures, UVs, and tangents; auto-computes missing normals and normal-map tangents)")
             .def("add_mesh", &PyScene::add_mesh,
                  nb::arg("name"),
                  nb::arg("vertices"),
@@ -1500,7 +2241,13 @@ Returns:
                  nb::arg("colors") = nb::none(),
                  nb::arg("normals") = nb::none(),
                  nb::arg("parent") = core::NULL_NODE,
-                 "Add a mesh node from [V,3] vertices, [F,3] face indices, optional [V,4] colors and [V,3] normals; invalid color shapes raise ValueError")
+                 nb::arg("texcoords") = nb::none(),
+                 nb::arg("tangents") = nb::none(),
+                 nb::arg("material") = nb::none(),
+                 nb::arg("albedo_tex") = nb::none(),
+                 nb::arg("normal_tex") = nb::none(),
+                 nb::arg("metallic_roughness_tex") = nb::none(),
+                 "Add a mesh node from [V,3] vertices, [F,3] face indices, and optional vertex attributes, PBR material, and [H,W,C] tensor textures; invalid shapes or material texture references raise ValueError")
             .def("add_camera_group", &PyScene::add_camera_group,
                  nb::arg("name"),
                  nb::arg("parent"),
@@ -1582,11 +2329,12 @@ Returns:
             .def("set_node_transform", &PyScene::set_node_transform_tensor, nb::arg("name"), nb::arg("transform"), "Set node local transform from a [4, 4] Tensor")
             .def("set_node_transform", &PyScene::set_node_transform, nb::arg("name"), nb::arg("transform"), "Set node local transform from a [4, 4] ndarray")
             // Combined/training model
-            .def("combined_model", &PyScene::combined_model, "Get the merged SplatData for all visible splats (None if empty)")
-            .def("apply_crop_filter", &PyScene::apply_crop_filter, nb::arg("mask"), "Filter a combined-model GPU bool mask in place by enabled render crop boxes and ellipsoids. Scene selection is unchanged.")
+            .def("combined_model", &PyScene::combined_model, "Get the merged SplatData for visible splats (None if unavailable or aliasing a protected external source)")
+            .def("apply_crop_filter", &PyScene::apply_crop_filter, nb::arg("mask"), "Filter a combined-model GPU bool mask in place by enabled render crop boxes, ellipsoids and polygons. Scene selection is unchanged.")
             .def("training_model", &PyScene::training_model, "Get the SplatData used for training (None if unavailable)")
-            .def("set_training_model_node", &PyScene::set_training_model_node, nb::arg("name"), "Set which node provides the training model")
+            .def("set_training_model_node", &PyScene::set_training_model_node, nb::arg("name"), "Set which node provides the training model. A transient node may not replace a saved training model (RuntimeError)")
             .def_prop_ro("training_model_node_name", &PyScene::training_model_node_name, "Name of the node providing the training model")
+            .def("set_node_transient", &PyScene::set_node_transient, nb::arg("name"), nb::arg("transient"), "Show a node in the viewer but leave it and everything under it out of project saves; False if there is no such node. Raises RuntimeError if the node holds the training model")
             // Bounds (by id)
             .def("get_node_bounds", &PyScene::get_node_bounds, nb::arg("id"), "Get axis-aligned bounding box as ((min_x, min_y, min_z), (max_x, max_y, max_z))")
             .def("get_node_bounds_center", &PyScene::get_node_bounds_center, nb::arg("id"), "Get center of the node bounding box as (x, y, z)")
@@ -1631,10 +2379,12 @@ Returns:
             .def("set_camera_training_enabled", &PyScene::set_camera_training_enabled, nb::arg("name"), nb::arg("enabled"), "Enable or disable a camera for training by name")
             .def_prop_ro("active_camera_count", &PyScene::active_camera_count, "Number of cameras enabled for training")
             .def("get_active_cameras", &PyScene::get_active_cameras, "Get camera nodes enabled for training")
+            .def("has_active_distorted_cameras", &PyScene::has_active_distorted_cameras, "Check if any active camera enabled for training has distortion or non-pinhole model")
+            .def("can_undistort_active_cameras", &PyScene::can_undistort_active_cameras, "Check if all active cameras needing distortion handling can be undistorted")
             // Training data
             .def("has_training_data", &PyScene::has_training_data, "Check if training dataset is loaded")
             .def_prop_rw("is_point_cloud_modified", &PyScene::is_point_cloud_modified, &PyScene::set_point_cloud_modified, "Whether the point cloud has been modified since loading")
-            .def_prop_ro("scene_center", &PyScene::scene_center, "Scene center position as a [3] tensor")
+            .def_prop_ro("scene_center", &PyScene::scene_center, "Scene center position as a [3] tensor, or None without a loaded dataset")
             // Counts
             .def_prop_ro("node_count", &PyScene::node_count, "Total number of nodes in the scene")
             .def_prop_ro("total_gaussian_count", &PyScene::total_gaussian_count, "Total number of Gaussians across all nodes")

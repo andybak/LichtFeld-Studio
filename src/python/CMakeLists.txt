@@ -85,6 +85,8 @@ target_include_directories(lfs_python_runtime
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/src/core/include
+        ${CMAKE_SOURCE_DIR}/src/io/include
+        ${CMAKE_SOURCE_DIR}/src/visualizer/include
 )
 
 target_link_libraries(lfs_python_runtime
@@ -127,8 +129,9 @@ if(WIN32 AND _IS_MULTI_CONFIG)
     )
 endif()
 
-# Static library for other Python utilities
-add_library(lfs_python_utils STATIC
+# Windows consumers must share runner callbacks, initialization status and
+# package/plugin state with the existing Python runtime DLL.
+set(LFS_PYTHON_UTILS_SOURCES
     runner.cpp
     python_buffer_analysis.cpp
     package_manager.cpp
@@ -137,23 +140,35 @@ add_library(lfs_python_utils STATIC
     uv_runner.cpp
 )
 
-target_include_directories(lfs_python_utils
+set(LFS_PYTHON_UTILS_RUNTIME_DEPENDENCY)
+if(WIN32)
+    target_sources(lfs_python_runtime PRIVATE ${LFS_PYTHON_UTILS_SOURCES})
+    add_library(lfs_python_utils INTERFACE)
+    target_link_libraries(lfs_python_utils INTERFACE lfs_python_runtime)
+    set(LFS_PYTHON_UTILS_IMPL_TARGET lfs_python_runtime)
+else()
+    add_library(lfs_python_utils STATIC ${LFS_PYTHON_UTILS_SOURCES})
+    set(LFS_PYTHON_UTILS_RUNTIME_DEPENDENCY lfs_python_runtime)
+    set(LFS_PYTHON_UTILS_IMPL_TARGET lfs_python_utils)
+endif()
+
+target_include_directories(${LFS_PYTHON_UTILS_IMPL_TARGET}
     PUBLIC
         ${Python_INCLUDE_DIRS}
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_SOURCE_DIR}/src
 )
 
-target_link_libraries(lfs_python_utils
+target_link_libraries(${LFS_PYTHON_UTILS_IMPL_TARGET}
     PUBLIC
         lfs_core
         lfs_io
-        lfs_python_runtime
+        ${LFS_PYTHON_UTILS_RUNTIME_DEPENDENCY}
         lfs::tree_sitter
         lfs::tree_sitter_python
 )
 if(NOT APPLE)
-    target_link_libraries(lfs_python_utils PUBLIC Python::Python)
+    target_link_libraries(${LFS_PYTHON_UTILS_IMPL_TARGET} PUBLIC Python::Python)
 endif()
 
 set(LFS_PYTHON_UTILS_DEFINITIONS
@@ -166,12 +181,12 @@ if(LFS_DEV_IMPORT_SOURCE_PYTHON AND NOT BUILD_PORTABLE)
     message(STATUS "Python dev mode: built-in Python imports from ${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-target_compile_definitions(lfs_python_utils
+target_compile_definitions(${LFS_PYTHON_UTILS_IMPL_TARGET}
     PUBLIC
         ${LFS_PYTHON_UTILS_DEFINITIONS}
 )
 
-set_target_properties(lfs_python_utils PROPERTIES
+set_target_properties(${LFS_PYTHON_UTILS_IMPL_TARGET} PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON
@@ -223,10 +238,12 @@ nanobind_add_module(
     lfs/py_mcp.cpp
     lfs/py_mesh.cpp
     lfs/py_mesh2splat.cpp
+    lfs/py_apriltag.cpp
     lfs/py_splat_simplify.cpp
     lfs/openmesh/handles.cpp
     lfs/openmesh/io.cpp
     lfs/py_rendering.cpp
+    lfs/py_shaders.cpp
     lfs/py_selection.cpp
     lfs/py_operator.cpp
     lfs/py_pipeline.cpp
@@ -316,6 +333,17 @@ endif()
 # Windows: Copy required DLLs next to the .pyd for Python module loading
 # Python's DLL search doesn't use the app's directory, only the module's directory
 if(WIN32)
+    # An implementation-only runtime change may leave its import library (and
+    # therefore the PYD link) unchanged. Keep the adjacent DLL current anyway.
+    add_custom_target(lfs_python_runtime_copy
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:lfs_python_runtime>" "${CMAKE_CURRENT_BINARY_DIR}"
+        DEPENDS lfs_python_runtime
+        COMMENT "Syncing Python runtime DLL next to the module"
+        VERBATIM
+    )
+    add_dependencies(lfs_py lfs_python_runtime_copy)
+
     # Copy project DLLs
     add_custom_command(TARGET lfs_py POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -552,8 +580,11 @@ add_custom_target(lfs_python_support_copy ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:lfs_py>
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_CURRENT_SOURCE_DIR}/_lfs_panel_contract.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/_lfs_path_io.py
         ${CMAKE_CURRENT_SOURCE_DIR}/lfs_splat_lod_hierarchy.py
         $<TARGET_FILE_DIR:lfs_py>
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+        ${CMAKE_CURRENT_SOURCE_DIR}/lichtfeld_sessions $<TARGET_FILE_DIR:lfs_py>/lichtfeld_sessions
     COMMENT "Copying internal Python support modules"
 )
 
@@ -598,22 +629,28 @@ install(TARGETS lfs_python_runtime
 # Install lfs_plugins Python package to bin for portable builds
 if(BUILD_PORTABLE AND NOT LFS_MACOS_PORTABLE_APP)
     install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/lfs_plugins"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lichtfeld_sessions"
         DESTINATION "${CMAKE_INSTALL_BINDIR}"
-        FILES_MATCHING PATTERN "*.py"
+        FILES_MATCHING PATTERN "*.py" PATTERN "*.pem"
+        PATTERN "vocab.txt.gz" PATTERN "LLMDET-LICENSE.txt" PATTERN "TRANSFORMERS-LICENSE.txt"
     )
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/_lfs_panel_contract.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/_lfs_path_io.py"
         DESTINATION "${CMAKE_INSTALL_BINDIR}"
     )
 else()
     install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/lfs_plugins"
+        "${CMAKE_CURRENT_SOURCE_DIR}/lichtfeld_sessions"
         DESTINATION "${PYTHON_INSTALL_DIR}"
-        FILES_MATCHING PATTERN "*.py"
+        FILES_MATCHING PATTERN "*.py" PATTERN "*.pem"
+        PATTERN "vocab.txt.gz" PATTERN "LLMDET-LICENSE.txt" PATTERN "TRANSFORMERS-LICENSE.txt"
     )
     if(LFS_MACOS_PORTABLE_APP)
         file(GLOB _lfs_python_helpers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.py")
         install(FILES ${_lfs_python_helpers} DESTINATION "${PYTHON_INSTALL_DIR}")
     else()
     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/_lfs_panel_contract.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/_lfs_path_io.py"
         DESTINATION "${PYTHON_INSTALL_DIR}"
     )
     endif()

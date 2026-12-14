@@ -196,6 +196,22 @@ namespace lfs::io::project {
         friend bool operator==(const ProvenanceRecord&, const ProvenanceRecord&) = default;
     };
 
+    struct ProjectTrainingInitialization {
+        std::optional<lfs::core::Uuid> init_reference_uuid;
+        std::array<float, 3> data_origin{};
+        std::optional<std::array<float, 3>> scene_center;
+
+        friend bool operator==(const ProjectTrainingInitialization&, const ProjectTrainingInitialization&) = default;
+    };
+
+    // What a new project's ProjectTrainingInitialization is made from: the
+    // init file, and the training origin and scene center the scene had.
+    struct TrainingProjectInitialization {
+        std::filesystem::path init_path;
+        std::array<float, 3> data_origin{};
+        std::optional<std::array<float, 3>> scene_center;
+    };
+
     class LFS_IO_API ProjectChapter {
     public:
         ProjectChapter();
@@ -220,6 +236,9 @@ namespace lfs::io::project {
         [[nodiscard]] lfs::Result<std::optional<lfs::core::Uuid>> dataset_reference() const;
         [[nodiscard]] lfs::Result<void>
         set_dataset_reference(std::optional<lfs::core::Uuid> value);
+        [[nodiscard]] lfs::Result<std::optional<ProjectTrainingInitialization>> training_initialization() const;
+        [[nodiscard]] lfs::Result<void>
+        set_training_initialization(const std::optional<ProjectTrainingInitialization>& value);
         [[nodiscard]] lfs::Result<std::vector<lfs::core::Uuid>> project_lineage() const;
         [[nodiscard]] lfs::Result<void>
         set_project_lineage(std::span<const lfs::core::Uuid> value);
@@ -287,6 +306,7 @@ namespace lfs::io::project {
         [[nodiscard]] lfs::Result<std::optional<ReferenceRecord>>
         find(const lfs::core::Uuid& uuid) const;
         [[nodiscard]] lfs::Result<void> upsert(const ReferenceRecord& record);
+        [[nodiscard]] lfs::Result<void> update_locator(const lfs::core::Uuid& uuid, const ReferenceLocator& locator);
         [[nodiscard]] lfs::Result<bool> remove(const lfs::core::Uuid& uuid);
 
         // A matching size+content fingerprint with mtime-only drift updates just
@@ -304,6 +324,10 @@ namespace lfs::io::project {
     private:
         JsonChapterDom dom_;
     };
+
+    [[nodiscard]] LFS_IO_API ReferenceLocator make_path_reference_locator(
+        const std::filesystem::path& project_root,
+        const std::filesystem::path& live_path);
 
     // Path ↔ REFS helpers for production adapters. Mint fingerprints a live
     // path and upserts a row (reusing the UUID for an existing key). Resolve
@@ -385,6 +409,18 @@ namespace lfs::io::project {
                                const CameraUndistortionRecord&) = default;
     };
 
+    struct CropPolygonRecord {
+        // Outline in the node's local XY plane; 3 to 64 finite vertices.
+        std::vector<std::array<float, 2>> vertices;
+        float half_depth = 1.0f;
+        bool inverse = false;
+        bool enabled = true;
+        std::array<float, 3> color{1.0f, 1.0f, 0.0f};
+        float line_width = 2.0f;
+
+        friend bool operator==(const CropPolygonRecord&, const CropPolygonRecord&) = default;
+    };
+
     // The outer SCNG calibration stores the source (pre-rectification) calibration.
     // The optional undistortion record also preserves rectified runtime state.
     struct CameraRecord {
@@ -406,6 +442,7 @@ namespace lfs::io::project {
         std::string image_name;
         std::string image_path;
         std::string mask_path;
+        std::optional<lfs::core::Uuid> mask_asset_uuid;
         std::string depth_path;
         std::string normal_path;
         bool has_alpha = false;
@@ -437,13 +474,22 @@ namespace lfs::io::project {
         bool locked = false;
         bool training_enabled = true;
         bool payload_diverged = false;
+        bool point_cloud_source = false;
         std::optional<GeorefPose> georef_pose = std::nullopt;
         std::optional<PayloadBinding> payload;
         std::optional<CropBoxRecord> cropbox = std::nullopt;
         std::optional<EllipsoidRecord> ellipsoid = std::nullopt;
         std::optional<CameraRecord> camera = std::nullopt;
+        std::optional<CropPolygonRecord> crop_polygon = std::nullopt;
+        // Shared immutable occupancy in the COLV instance with this UUID.
+        std::optional<lfs::core::Uuid> collision = std::nullopt;
 
         friend bool operator==(const SceneNodeRecord&, const SceneNodeRecord&) = default;
+    };
+
+    struct PublishedSplatMetadata {
+        std::uint64_t count;
+        int sh_degree;
     };
 
     class LFS_IO_API SceneGraphChapter {
@@ -467,9 +513,16 @@ namespace lfs::io::project {
         [[nodiscard]] lfs::Result<void>
         set_training_model_uuid(std::optional<lfs::core::Uuid> value);
         [[nodiscard]] lfs::Result<std::vector<SceneNodeRecord>> nodes() const;
+        [[nodiscard]] lfs::Result<std::optional<PublishedSplatMetadata>>
+        published_splat_metadata(const lfs::core::Uuid& uuid) const;
         [[nodiscard]] lfs::Result<std::optional<SceneNodeRecord>>
         find(const lfs::core::Uuid& uuid) const;
         [[nodiscard]] lfs::Result<void> upsert_node(const SceneNodeRecord& value);
+        // Replaces every node in one pass; equivalent to upserting each record in order into an empty chapter.
+        [[nodiscard]] lfs::Result<void> replace_nodes(std::span<const SceneNodeRecord> values);
+        // Stores the same records as replace_nodes. When the node order is unchanged and few
+        // records differ, only their elements are rewritten; the others keep their stored JSON.
+        [[nodiscard]] lfs::Result<void> update_nodes(std::span<const SceneNodeRecord> values);
         [[nodiscard]] lfs::Result<bool> remove_node(const lfs::core::Uuid& uuid);
         [[nodiscard]] lfs::Result<void> validate_hierarchy() const;
         [[nodiscard]] lfs::Result<void>
@@ -512,6 +565,18 @@ namespace lfs::io::project {
         ReferenceBindings igs_current_references;
         lfs::core::param::DatasetConfig dataset;
 
+        // Calls fn(role, parameters, bindings) for every strategy role, so
+        // code that walks the reference bindings cannot miss one.
+        template <typename Fn>
+        void for_each_role(Fn&& fn) {
+            fn(std::string_view{"mcmc.session"}, mcmc_session, mcmc_session_references);
+            fn(std::string_view{"mrnf.session"}, mrnf_session, mrnf_session_references);
+            fn(std::string_view{"igs+.session"}, igs_session, igs_session_references);
+            fn(std::string_view{"mcmc.current"}, mcmc_current, mcmc_current_references);
+            fn(std::string_view{"mrnf.current"}, mrnf_current, mrnf_current_references);
+            fn(std::string_view{"igs+.current"}, igs_current, igs_current_references);
+        }
+
         // The pending parameters of the strategy selected in the project.
         [[nodiscard]] const lfs::core::param::OptimizationParameters&
         active_optimization() const noexcept {
@@ -525,6 +590,11 @@ namespace lfs::io::project {
         }
     };
 
+    LFS_IO_API void resolve_parameter_path_references(
+        const ReferencesChapter& references,
+        const std::filesystem::path& project_root,
+        ParameterManagerSnapshot& snapshot);
+
     // Merge an untrained project's PRMS snapshot into the launch parameters
     // of a headless run. Stored dataset and active-strategy optimization
     // values replace the CLI defaults, the headless/auto_train/no_splash
@@ -535,7 +605,14 @@ namespace lfs::io::project {
         lfs::core::param::TrainingParameters& params,
         ParameterManagerSnapshot snapshot,
         std::filesystem::path dataset_root,
-        std::string images_folder);
+        std::string images_folder,
+        const ReferencesChapter& references,
+        const std::filesystem::path& project_root);
+
+    // Uids of the cameras disabled for training in SCNG, for the
+    // disabled_camera_uids of a headless run that reloads the dataset.
+    [[nodiscard]] LFS_IO_API lfs::Result<std::vector<int>>
+    disabled_camera_uids(const SceneGraphChapter& scene_graph);
 
     class LFS_IO_API ParametersChapter {
     public:
@@ -554,6 +631,8 @@ namespace lfs::io::project {
         [[nodiscard]] std::vector<std::byte> to_bytes() const { return dom_.to_bytes(); }
 
         [[nodiscard]] lfs::Result<ParameterManagerSnapshot> snapshot() const;
+        [[nodiscard]] lfs::Result<bool> checkpoint_retention(
+            std::string_view strategy, bool fallback = false) const;
         [[nodiscard]] lfs::Result<void>
         set_snapshot(const ParameterManagerSnapshot& value);
         [[nodiscard]] lfs::Result<std::optional<EmbeddedDatasetManifest>>

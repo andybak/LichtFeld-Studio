@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "vulkan_context.hpp"
+#include "core/native_fs.hpp"
 #include "core/vulkan_helpers.hpp"
 #include "core/vulkan_queue_sync.hpp"
 
@@ -14,6 +15,7 @@
 #include "core/environment.hpp"
 #include "core/exportable_storage.hpp"
 #include "core/gpu_device_info.hpp"
+#include "core/gpu_device_selection.hpp"
 #include "core/headless_vulkan_device.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
@@ -143,7 +145,9 @@ namespace lfs::vis {
         }
 
         [[nodiscard]] std::optional<lfs::core::GpuDeviceInfo> interopCudaDevice() {
-            return lfs::core::gpu_backend_device_info(lfs::core::default_gpu_backend(), 0);
+            if (lfs::core::configured_gpu_backend() != lfs::core::GpuBackend::CUDA)
+                return std::nullopt;
+            return lfs::core::gpu_backend_device_info(lfs::core::GpuBackend::CUDA, lfs::core::selected_cuda_device());
         }
 
         [[nodiscard]] bool isPreVoltaCudaDevice(const std::array<std::uint8_t, VK_UUID_SIZE>& vk_device_uuid) {
@@ -157,7 +161,7 @@ namespace lfs::vis {
             VkPhysicalDeviceProperties2 vk_props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             vk_props2.pNext = &vk_id;
             vkGetPhysicalDeviceProperties2(device, &vk_props2);
-            return std::equal(cuda_device.uuid.begin(), cuda_device.uuid.end(), vk_id.deviceUUID);
+            return lfs::core::gpu_device_matches_uuid(cuda_device, vk_id.deviceUUID);
         }
 
         [[nodiscard]] std::string vulkanApiVersionString(const uint32_t api_version) {
@@ -535,13 +539,31 @@ namespace lfs::vis {
     }
 
     bool VulkanContext::initHeadless() {
-        const bool interop = lfs::core::tensor_backend_needs_vulkan_interop();
+        bool interop = lfs::core::tensor_backend_needs_vulkan_interop();
+        const bool cuda_tensor = interop;
         const auto cuda_device = interop ? interopCudaDevice() : std::nullopt;
         if (interop && !cuda_device)
-            return fail("Cannot identify CUDA device 0 for off-screen Vulkan interop");
+            return fail("Cannot identify the selected CUDA GPU for off-screen Vulkan interop");
+        const auto options = lfs::core::tensor_backend_options();
+        const std::string requested_device(lfs::core::rendering_device_preference(options, lfs::core::configured_gpu_backend()));
+        if (interop && !requested_device.empty()) {
+            const auto devices = lfs::core::enumerate_vulkan_hardware();
+            const auto selected = lfs::core::find_gpu_device<lfs::core::VulkanHardwareDevice>(devices, requested_device);
+            interop = selected && lfs::core::normalize_gpu_identity(devices[*selected].uuid) ==
+                                      lfs::core::gpu_identity_string(cuda_device->uuid);
+        }
+        cuda_device_matches_ = !cuda_tensor || interop;
         auto owner = lfs::core::HeadlessAdoptedDevice::try_create(
-            interop, true, lfs::core::tensor_backend_options().vulkan_device,
-            cuda_device ? std::make_optional(cuda_device->uuid) : std::nullopt);
+            interop, true, requested_device,
+            interop && cuda_device ? std::make_optional(cuda_device->uuid) : std::nullopt);
+        if (!owner && !requested_device.empty()) {
+            LOG_WARN("GPU fallback: role=off-screen rendering, requested={}, effective=Auto, reason=GPU unavailable or incompatible with rendering/interop; saved preference preserved",
+                     requested_device);
+            auto fallback_owner = lfs::core::HeadlessAdoptedDevice::try_create(
+                interop, true, "", interop && cuda_device ? std::make_optional(cuda_device->uuid) : std::nullopt);
+            if (fallback_owner)
+                owner.emplace(std::move(*fallback_owner));
+        }
         if (!owner)
             return fail("No Vulkan device supports off-screen rendering");
         const auto handles = owner->release();
@@ -571,14 +593,32 @@ namespace lfs::vis {
         compute_queue_ = graphics_queue_;
         transfer_queue_ = graphics_queue_;
         graphics_queue_family_ = present_queue_family_ = compute_queue_family_ = transfer_queue_family_ = handles.queue_family;
-        if (!interop && lfs::core::tensor_backend_shares_vulkan_device()) {
+        bool adopt_tensor = !cuda_tensor && lfs::core::tensor_backend_shares_vulkan_device();
+        if (adopt_tensor && !options.vulkan_device.empty()) {
+            VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            properties.pNext = &ids;
+            vkGetPhysicalDeviceProperties2(physical_device_, &properties);
+            lfs::core::VulkanDeviceUuid uuid{};
+            std::copy_n(ids.deviceUUID, uuid.size(), uuid.begin());
+            const auto devices = lfs::core::enumerate_vulkan_physical_devices(instance_);
+            const auto found = std::find(devices.devices.begin(), devices.devices.end(), physical_device_);
+            adopt_tensor = found != devices.devices.end() && lfs::core::matches_vulkan_device_preference(
+                                                                 options.vulkan_device, found - devices.devices.begin(), uuid);
+            if (!adopt_tensor)
+                LOG_INFO("Off-screen rendering and tensor Vulkan GPUs differ; using host-staged transfers");
+        }
+        if (adopt_tensor) {
             if (auto result = lfs::core::adopt_vulkan_device(handles); !result)
                 return fail(std::string(result.error().user_message()));
         }
         return createAllocator() && createPipelineCache() && createCommandPool();
     }
 
-    bool VulkanContext::init(SDL_Window* window, const int framebuffer_width, const int framebuffer_height) {
+    bool VulkanContext::init(SDL_Window* window, const int framebuffer_width, const int framebuffer_height,
+                             VulkanDeviceHooks hooks) {
+        device_hooks_ = std::move(hooks);
+        transparent_surface_ = (SDL_GetWindowFlags(window) & SDL_WINDOW_TRANSPARENT) != 0;
         framebuffer_width_ = framebuffer_width;
         framebuffer_height_ = framebuffer_height;
 
@@ -600,6 +640,7 @@ namespace lfs::vis {
             timed("vulkan_init.createCommandPool", [&] { return createCommandPool(); }) &&
             timed("vulkan_init.createCommandBuffers", [&] { return createCommandBuffers(); }) &&
             timed("vulkan_init.createSyncObjects", [&] { return createSyncObjects(); });
+        device_hooks_ = {};
         return initialized;
     }
 
@@ -644,8 +685,9 @@ namespace lfs::vis {
         // Optional vendor runtimes retain the Vulkan device passed at lazy
         // initialization. Shut them down after all GPU work is retired and
         // before the allocator/device they reference are destroyed.
-        for (auto* const plugin : sceneUpscalerPlugins())
-            plugin->shutdownRuntime();
+        if (owns_scene_runtimes_)
+            for (auto* const plugin : sceneUpscalerPlugins())
+                plugin->shutdownRuntime();
 
         // #1488: surface leaked External* counts after idle, before device destroy.
         {
@@ -1699,7 +1741,79 @@ namespace lfs::vis {
         return true;
     }
 
-    std::expected<VulkanContext::WindowCapture, std::string> VulkanContext::captureAndEndActiveFrameRgba() {
+    void VulkanContext::destroySceneCaptureStaging() {
+        if (scene_capture_staging_.buffer != VK_NULL_HANDLE &&
+            scene_capture_staging_.allocation != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(allocator_, scene_capture_staging_.buffer,
+                             scene_capture_staging_.allocation);
+        }
+        scene_capture_staging_ = {};
+    }
+
+    bool VulkanContext::recordSceneCapture(const VkCommandBuffer command_buffer,
+                                           const Frame& frame) {
+        if (!scene_capture_requested_.exchange(false, std::memory_order_acq_rel))
+            return true;
+        if (!frame_active_ || command_buffer != frame.command_buffer ||
+            active_image_index_ != frame.image_index ||
+            (swapchain_image_usage_ & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0 ||
+            allocator_ == VK_NULL_HANDLE || frame.extent.width == 0 || frame.extent.height == 0)
+            return false;
+
+        if (scene_capture_staging_.buffer != VK_NULL_HANDLE) {
+            if (!waitForSubmittedFrames())
+                return false;
+            destroySceneCaptureStaging();
+        }
+
+        const VkDeviceSize byte_size = static_cast<VkDeviceSize>(frame.extent.width) *
+                                       frame.extent.height * 4u;
+        VkBufferCreateInfo buffer_info{};
+        buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        buffer_info.size = byte_size;
+        buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo allocation_info{};
+        allocation_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        allocation_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+        VmaAllocationInfo staging_info{};
+        const VkResult result = vmaCreateBuffer(allocator_, &buffer_info, &allocation_info,
+                                                &scene_capture_staging_.buffer,
+                                                &scene_capture_staging_.allocation, &staging_info);
+        if (result != VK_SUCCESS || scene_capture_staging_.buffer == VK_NULL_HANDLE ||
+            scene_capture_staging_.allocation == VK_NULL_HANDLE || staging_info.size < byte_size) {
+            destroySceneCaptureStaging();
+            return false;
+        }
+        vmaSetAllocationName(allocator_, scene_capture_staging_.allocation,
+                             "Viewport scene capture readback");
+        setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER, scene_capture_staging_.buffer,
+                            "viewport.scene.capture[{}]", byte_size);
+
+        if (!finishActiveRendering(command_buffer)) {
+            destroySceneCaptureStaging();
+            return false;
+        }
+        const VkImage image = swapchain_images_[active_image_index_];
+        image_barriers_.transitionImage(command_buffer, image, swapchain_epoch_,
+                                        VK_IMAGE_ASPECT_COLOR_BIT,
+                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent = {frame.extent.width, frame.extent.height, 1};
+        vkCmdCopyImageToBuffer(command_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               scene_capture_staging_.buffer, 1, &region);
+        image_barriers_.transitionImage(command_buffer, image, swapchain_epoch_,
+                                        VK_IMAGE_ASPECT_COLOR_BIT,
+                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        scene_capture_staging_.extent = frame.extent;
+        scene_capture_staging_.image_index = active_image_index_;
+        return restartActiveRendering(command_buffer, frame);
+    }
+
+    std::expected<VulkanContext::WindowCapture, std::string> VulkanContext::captureAndEndActiveFrameRgba(
+        const bool scene_before_overlays) {
         auto fail_capture = [this](std::string message) -> std::expected<WindowCapture, std::string> {
             fail(std::move(message));
             return std::unexpected(last_error_);
@@ -1746,8 +1860,23 @@ namespace lfs::vis {
             static_cast<VkDeviceSize>(extent.width) *
             static_cast<VkDeviceSize>(extent.height) * 4u;
 
-        VkBuffer staging_buffer = VK_NULL_HANDLE;
-        VmaAllocation staging_allocation = VK_NULL_HANDLE;
+        if (scene_before_overlays &&
+            (scene_capture_staging_.buffer == VK_NULL_HANDLE ||
+             scene_capture_staging_.allocation == VK_NULL_HANDLE ||
+             scene_capture_staging_.image_index != active_image_index_ ||
+             scene_capture_staging_.extent.width != extent.width ||
+             scene_capture_staging_.extent.height != extent.height)) {
+            return std::unexpected("No rendered viewport image is available yet");
+        }
+
+        VkBuffer staging_buffer = scene_before_overlays
+                                      ? std::exchange(scene_capture_staging_.buffer, VK_NULL_HANDLE)
+                                      : VK_NULL_HANDLE;
+        VmaAllocation staging_allocation = scene_before_overlays
+                                               ? std::exchange(scene_capture_staging_.allocation, VK_NULL_HANDLE)
+                                               : VK_NULL_HANDLE;
+        if (scene_before_overlays)
+            scene_capture_staging_ = {};
         auto destroy_staging = [&]() {
             if (staging_buffer != VK_NULL_HANDLE && staging_allocation != VK_NULL_HANDLE) {
                 vmaDestroyBuffer(allocator_, staging_buffer, staging_allocation);
@@ -1767,20 +1896,25 @@ namespace lfs::vis {
         allocation_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
 
         VmaAllocationInfo staging_info{};
-        VkResult result = static_cast<VkResult>(vmaCreateBuffer(allocator_,
-                                                                &buffer_info,
-                                                                &allocation_info,
-                                                                &staging_buffer,
-                                                                &staging_allocation,
-                                                                &staging_info));
-        if (result != VK_SUCCESS)
-            return fail_capture(std::format(
-                "vmaCreateBuffer(window capture) failed: {} ({}) (allocator={:#x}, requested_size={}, usage={:#x})",
-                vkResultToString(result),
-                static_cast<int>(result),
-                reinterpret_cast<std::uintptr_t>(allocator_),
-                byte_size,
-                static_cast<std::uint32_t>(buffer_info.usage)));
+        VkResult result = VK_SUCCESS;
+        if (scene_before_overlays) {
+            vmaGetAllocationInfo(allocator_, staging_allocation, &staging_info);
+        } else {
+            result = static_cast<VkResult>(vmaCreateBuffer(allocator_,
+                                                           &buffer_info,
+                                                           &allocation_info,
+                                                           &staging_buffer,
+                                                           &staging_allocation,
+                                                           &staging_info));
+            if (result != VK_SUCCESS)
+                return fail_capture(std::format(
+                    "vmaCreateBuffer(window capture) failed: {} ({}) (allocator={:#x}, requested_size={}, usage={:#x})",
+                    vkResultToString(result),
+                    static_cast<int>(result),
+                    reinterpret_cast<std::uintptr_t>(allocator_),
+                    byte_size,
+                    static_cast<std::uint32_t>(buffer_info.usage)));
+        }
         if (staging_buffer == VK_NULL_HANDLE || staging_allocation == VK_NULL_HANDLE ||
             staging_info.size < byte_size) {
             const std::string error = std::format(
@@ -1794,11 +1928,13 @@ namespace lfs::vis {
             destroy_staging();
             return fail_capture(error);
         }
-        vmaSetAllocationName(allocator_, staging_allocation, "Window capture readback");
-        setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER,
-                            staging_buffer,
-                            "window.capture.readback[{}]",
-                            byte_size);
+        if (!scene_before_overlays) {
+            vmaSetAllocationName(allocator_, staging_allocation, "Window capture readback");
+            setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER,
+                                staging_buffer,
+                                "window.capture.readback[{}]",
+                                byte_size);
+        }
 
         VkCommandBuffer command_buffer = command_buffers_[active_frame_index_];
         if (!finishActiveRendering(command_buffer)) {
@@ -1806,29 +1942,31 @@ namespace lfs::vis {
             return std::unexpected(last_error_);
         }
 
-        const VkImage image = swapchain_images_[active_image_index_];
-        image_barriers_.transitionImage(command_buffer,
-                                        image,
-                                        swapchain_epoch_,
-                                        VK_IMAGE_ASPECT_COLOR_BIT,
-                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (!scene_before_overlays) {
+            const VkImage image = swapchain_images_[active_image_index_];
+            image_barriers_.transitionImage(command_buffer,
+                                            image,
+                                            swapchain_epoch_,
+                                            VK_IMAGE_ASPECT_COLOR_BIT,
+                                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
-        VkBufferImageCopy copy_region{};
-        copy_region.bufferOffset = 0;
-        copy_region.bufferRowLength = 0;
-        copy_region.bufferImageHeight = 0;
-        copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        copy_region.imageSubresource.mipLevel = 0;
-        copy_region.imageSubresource.baseArrayLayer = 0;
-        copy_region.imageSubresource.layerCount = 1;
-        copy_region.imageOffset = {0, 0, 0};
-        copy_region.imageExtent = {extent.width, extent.height, 1};
-        vkCmdCopyImageToBuffer(command_buffer,
-                               image,
-                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               staging_buffer,
-                               1,
-                               &copy_region);
+            VkBufferImageCopy copy_region{};
+            copy_region.bufferOffset = 0;
+            copy_region.bufferRowLength = 0;
+            copy_region.bufferImageHeight = 0;
+            copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            copy_region.imageSubresource.mipLevel = 0;
+            copy_region.imageSubresource.baseArrayLayer = 0;
+            copy_region.imageSubresource.layerCount = 1;
+            copy_region.imageOffset = {0, 0, 0};
+            copy_region.imageExtent = {extent.width, extent.height, 1};
+            vkCmdCopyImageToBuffer(command_buffer,
+                                   image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   staging_buffer,
+                                   1,
+                                   &copy_region);
+        }
 
         if (!endFrame()) {
             const std::string error = last_error_.empty() ? "Vulkan frame submission failed during window capture"
@@ -2217,6 +2355,11 @@ namespace lfs::vis {
             populateDebugMessengerCreateInfo(debug_create_info, &validation_errors_fatal_);
         }
 
+        for (const std::string& wanted : device_hooks_.wanted_instance_extensions) {
+            if (extensionAvailable(available_extensions, wanted.c_str()))
+                appendUniqueExtension(extensions, wanted.c_str());
+        }
+
         VkValidationFeatureEnableEXT synchronization_validation =
             VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
         VkValidationFeaturesEXT validation_features{};
@@ -2228,15 +2371,30 @@ namespace lfs::vis {
         }
 
         const void* next = validation_enabled_ ? &debug_create_info : nullptr;
+        lfs::core::VulkanInstanceCreator create_instance;
+        if (device_hooks_.create_instance) {
+            create_instance = [this](const VkInstanceCreateInfo& info, VkInstance* instance) {
+                return device_hooks_.create_instance(info, *instance);
+            };
+        }
         const VkResult result = lfs::core::create_vulkan_instance(
-            app_info, extensions, layers, next, 0, &instance_);
+            app_info, extensions, layers, next, 0, &instance_, create_instance);
         if (result != VK_SUCCESS) {
             return setVkFailure(std::format("vkCreateInstance failed: {}", vkResultToString(result)), result);
         }
+        instance_extensions_.assign(extensions.begin(), extensions.end());
         if (validation_enabled_ && !createDebugMessenger()) {
             return false;
         }
         return true;
+    }
+
+    bool VulkanContext::instanceExtensionEnabled(const std::string_view name) const {
+        return std::ranges::find(instance_extensions_, name) != instance_extensions_.end();
+    }
+
+    bool VulkanContext::deviceExtensionEnabled(const std::string_view name) const {
+        return std::ranges::find(device_extensions_, name) != device_extensions_.end();
     }
 
     bool VulkanContext::createSurface(SDL_Window* window) {
@@ -2444,7 +2602,8 @@ namespace lfs::vis {
         const auto& devices = enumeration.devices;
 
         const auto cuda_device = interopCudaDevice();
-        const auto requested_device = lfs::core::tensor_backend_options().vulkan_device;
+        const auto options = lfs::core::tensor_backend_options();
+        std::string requested_device(lfs::core::rendering_device_preference(options, lfs::core::configured_gpu_backend()));
         const auto matches_requested = [&](VkPhysicalDevice device, std::size_t index) {
             VkPhysicalDeviceIDProperties id{};
             id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
@@ -2457,77 +2616,86 @@ namespace lfs::vis {
             return lfs::core::matches_vulkan_device_preference(requested_device, index, uuid);
         };
 
-        VkPhysicalDevice fallback = VK_NULL_HANDLE;
-        VkPhysicalDevice first_discrete = VK_NULL_HANDLE;
-        for (std::size_t index = 0; index < devices.size(); ++index) {
-            const auto device = devices[index];
-            if (!matches_requested(device, index))
-                continue;
-            const QueueFamilies families = findQueueFamilies(device);
-            if (!families.complete() || !deviceSupportsSwapchain(device)) {
-                continue;
-            }
-
-            const SwapchainSupport swapchain = querySwapchainSupport(device);
-            if (swapchain.formats.empty() || swapchain.present_modes.empty()) {
-                continue;
-            }
-
-            VkPhysicalDeviceProperties props{};
-            vkGetPhysicalDeviceProperties(device, &props);
-            if (props.apiVersion < VK_API_VERSION_1_3) {
-                LOG_WARN("Skipping Vulkan device '{}' because it exposes Vulkan {}, but 1.3 is required",
-                         props.deviceName,
-                         vulkanApiVersionString(props.apiVersion));
-                continue;
-            }
-
-            const auto feature_check = lfs::core::check_vulkan_feature_requirements(
-                device, {.viewer_shaders = true, .window_renderer = true});
-            if (!feature_check.supported()) {
-                LOG_WARN("Skipping Vulkan device '{}' because required Vulkan 1.2/1.3 features are missing: {}",
-                         props.deviceName,
-                         feature_check.missing);
-                continue;
-            }
-
-            if (!requested_device.empty()) {
-                if (cuda_device && !vulkanDeviceMatchesCudaDevice(device, *cuda_device))
-                    return fail("The selected Vulkan device must match CUDA device 0 when using CUDA tensors or training");
-                physical_device_ = device;
-                break;
-            }
-
-            if (fallback == VK_NULL_HANDLE) {
-                fallback = device;
-            }
-            if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-                // Prefer the discrete GPU that matches CUDA's device 0. Picking
-                // the first discrete GPU in Vulkan's enumeration order can land
-                // the viewer on a different physical card than the CUDA trainer
-                // on multi-GPU systems; CUDA<->Vulkan external-memory import then
-                // fails (VK_ERROR_OUT_OF_DEVICE_MEMORY) and corrupts the CUDA
-                // context, surfacing as a spurious "out of GPU memory".
-                if (first_discrete == VK_NULL_HANDLE) {
-                    first_discrete = device;
+        for (;;) {
+            VkPhysicalDevice fallback = VK_NULL_HANDLE;
+            VkPhysicalDevice first_discrete = VK_NULL_HANDLE;
+            for (std::size_t index = 0; index < devices.size(); ++index) {
+                const auto device = devices[index];
+                if (!matches_requested(device, index))
+                    continue;
+                const QueueFamilies families = findQueueFamilies(device);
+                if (!families.complete() || !deviceSupportsSwapchain(device)) {
+                    continue;
                 }
-                if (cuda_device && vulkanDeviceMatchesCudaDevice(device, *cuda_device)) {
+
+                const SwapchainSupport swapchain = querySwapchainSupport(device);
+                if (swapchain.formats.empty() || swapchain.present_modes.empty()) {
+                    continue;
+                }
+
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(device, &props);
+                if (props.apiVersion < VK_API_VERSION_1_3) {
+                    LOG_WARN("Skipping Vulkan device '{}' because it exposes Vulkan {}, but 1.3 is required",
+                             props.deviceName,
+                             vulkanApiVersionString(props.apiVersion));
+                    continue;
+                }
+
+                const auto feature_check = lfs::core::check_vulkan_feature_requirements(
+                    device, {.viewer_shaders = true, .window_renderer = true});
+                if (!feature_check.supported()) {
+                    LOG_WARN("Skipping Vulkan device '{}' because required Vulkan 1.2/1.3 features are missing: {}",
+                             props.deviceName,
+                             feature_check.missing);
+                    continue;
+                }
+
+                if (!requested_device.empty()) {
                     physical_device_ = device;
                     break;
                 }
-            }
-        }
 
-        // No CUDA-matched discrete GPU: keep the legacy "first discrete" choice,
-        // then any presentable device.
-        if (physical_device_ == VK_NULL_HANDLE) {
-            physical_device_ = first_discrete;
-        }
-        if (physical_device_ == VK_NULL_HANDLE) {
-            physical_device_ = fallback;
+                if (fallback == VK_NULL_HANDLE) {
+                    fallback = device;
+                }
+                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+                    // Prefer the discrete GPU that matches CUDA's device 0. Picking
+                    // the first discrete GPU in Vulkan's enumeration order can land
+                    // the viewer on a different physical card than the CUDA trainer
+                    // on multi-GPU systems; CUDA<->Vulkan external-memory import then
+                    // fails (VK_ERROR_OUT_OF_DEVICE_MEMORY) and corrupts the CUDA
+                    // context, surfacing as a spurious "out of GPU memory".
+                    if (first_discrete == VK_NULL_HANDLE) {
+                        first_discrete = device;
+                    }
+                    if (cuda_device && vulkanDeviceMatchesCudaDevice(device, *cuda_device)) {
+                        physical_device_ = device;
+                        break;
+                    }
+                }
+            }
+
+            // No CUDA-matched discrete GPU: keep the legacy "first discrete" choice,
+            // then any presentable device.
+            if (physical_device_ == VK_NULL_HANDLE) {
+                physical_device_ = first_discrete;
+            }
+            if (physical_device_ == VK_NULL_HANDLE) {
+                physical_device_ = fallback;
+            }
+            if (physical_device_ != VK_NULL_HANDLE || requested_device.empty())
+                break;
+            LOG_WARN("GPU fallback: role=rendering, requested={}, effective=Auto, reason=GPU cannot present to this window or required features are unavailable; saved preference preserved",
+                     requested_device);
+            requested_device.clear();
         }
         if (physical_device_ == VK_NULL_HANDLE) {
             return fail("No selected Vulkan device supports graphics presentation, swapchain creation, Vulkan 1.3, and required features");
+        }
+        if (device_hooks_.required_physical_device &&
+            device_hooks_.required_physical_device(instance_) != physical_device_) {
+            return fail("The device hooks require a different GPU than the one selected for rendering");
         }
 
         VkPhysicalDeviceProperties props{};
@@ -2541,6 +2709,10 @@ namespace lfs::vis {
         props2.pNext = &id_props;
         vkGetPhysicalDeviceProperties2(physical_device_, &props2);
         std::memcpy(device_uuid_.data(), id_props.deviceUUID, VK_UUID_SIZE);
+        const bool direct = !cuda_device || vulkanDeviceMatchesCudaDevice(physical_device_, *cuda_device);
+        cuda_device_matches_ = direct;
+        if (!direct)
+            LOG_INFO("Training and rendering use different physical GPUs; transferring tensors through host memory (CUDA external interop disabled)");
         return true;
     }
 
@@ -2659,7 +2831,7 @@ namespace lfs::vis {
         const bool has_platform_external_memory =
             extensionAvailable(available_extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
 #endif
-        const bool enable_external_memory = has_external_memory && has_platform_external_memory;
+        const bool enable_external_memory = has_external_memory && has_platform_external_memory && cuda_device_matches_;
         if (enable_external_memory) {
             appendUniqueExtension(extensions, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
 #ifdef _WIN32
@@ -2679,7 +2851,7 @@ namespace lfs::vis {
         const bool has_platform_external_semaphore =
             extensionAvailable(available_extensions, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 #endif
-        const bool enable_external_semaphore = has_external_semaphore && has_platform_external_semaphore;
+        const bool enable_external_semaphore = has_external_semaphore && has_platform_external_semaphore && cuda_device_matches_;
         if (enable_external_semaphore) {
             appendUniqueExtension(extensions, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME);
 #ifdef _WIN32
@@ -2932,14 +3104,27 @@ namespace lfs::vis {
         features2.features.fillModeNonSolid = supported_features2.features.fillModeNonSolid;
         features2.features.wideLines = supported_features2.features.wideLines;
         features2.features.largePoints = supported_features2.features.largePoints;
+        features2.features.geometryShader = supported_features2.features.geometryShader;
         features2.features.sparseBinding =
             (sparse_binding_supported && graphics_queue_sparse) ? VK_TRUE : VK_FALSE;
 
+        for (const std::string& wanted : device_hooks_.wanted_device_extensions) {
+            if (extensionAvailable(available_extensions, wanted.c_str()))
+                appendUniqueExtension(extensions, wanted.c_str());
+        }
+
+        lfs::core::VulkanDeviceCreator create_device;
+        if (device_hooks_.create_device) {
+            create_device = [this](VkPhysicalDevice physical, const VkDeviceCreateInfo& info, VkDevice* device) {
+                return device_hooks_.create_device(physical, info, *device);
+            };
+        }
         const VkResult result = lfs::core::create_vulkan_device(
-            physical_device_, queue_infos, extensions, &features2, nullptr, &device_);
+            physical_device_, queue_infos, extensions, &features2, nullptr, &device_, create_device);
         if (result != VK_SUCCESS) {
             return setVkFailure(std::format("vkCreateDevice failed: {}", vkResultToString(result)), result);
         }
+        device_extensions_.assign(extensions.begin(), extensions.end());
 
         if (debug_utils_enabled_) {
             debug_name_writer_.initialize(device_);
@@ -2981,6 +3166,7 @@ namespace lfs::vis {
             tensor_backend_device_.vulkan_memory_model_device_scope =
                 features12.vulkanMemoryModelDeviceScope == VK_TRUE;
             tensor_backend_device_.cooperative_matrix = enable_cooperative_matrix;
+            tensor_backend_device_.subgroup_size_control = features13.subgroupSizeControl == VK_TRUE;
             tensor_backend_device_.complete =
                 tensor_backend_device_.queue != VK_NULL_HANDLE &&
                 features2.features.shaderInt64 == VK_TRUE && features2.features.shaderInt16 == VK_TRUE &&
@@ -3021,6 +3207,7 @@ namespace lfs::vis {
         external_memory_dedicated_allocation_enabled_ = enable_dedicated_allocation;
         sparse_binding_enabled_ = features2.features.sparseBinding == VK_TRUE;
         buffer_device_address_enabled_ = features12.bufferDeviceAddress == VK_TRUE;
+        geometry_shader_enabled_ = features2.features.geometryShader == VK_TRUE;
 
         VkPhysicalDeviceMaintenance3Properties maint3{};
         maint3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
@@ -3042,16 +3229,8 @@ namespace lfs::vis {
         vkGetPhysicalDeviceProperties(physical_device_, &device_properties);
         line_width_range_[0] = device_properties.limits.lineWidthRange[0];
         line_width_range_[1] = device_properties.limits.lineWidthRange[1];
-#ifdef __APPLE__
-        constexpr bool require_external_interop = false;
-#else
-        const bool require_external_interop = LFS_HAS_CUDA || !tensor_backend_device_.complete;
-#endif
-        if (require_external_interop && !external_memory_interop_enabled_) {
-            return fail("Vulkan external memory interop is required (KHR_external_memory + platform variant); device is missing the extension(s)");
-        }
-        if (require_external_interop && !external_semaphore_interop_enabled_) {
-            return fail("Vulkan external timeline-semaphore interop is required (KHR_external_semaphore + platform variant); device is missing the extension(s)");
+        if (lfs::core::tensor_backend_needs_vulkan_interop() && !directTensorInteropEnabled()) {
+            LOG_INFO("GPU transfer fallback: role=rendering, effective=host-staged tensors, reason=training and viewport cannot share external GPU memory/semaphores");
         }
         return true;
     }
@@ -3521,6 +3700,9 @@ namespace lfs::vis {
                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                             VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (buffer_device_address_enabled_) {
+            buffer_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        }
         // Same concurrent-queue rationale as createExternalImage.
         std::array<uint32_t, 2> external_buffer_families{
             graphics_queue_family_,
@@ -3626,9 +3808,17 @@ namespace lfs::vis {
         import_info.fd = dup_fd;
 #endif
 
+        VkMemoryAllocateFlagsInfo alloc_flags{};
+        alloc_flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        if (buffer_device_address_enabled_) {
+            alloc_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+            alloc_flags.pNext = &import_info;
+        }
+
         VkMemoryAllocateInfo allocate_info{};
         allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocate_info.pNext = &import_info;
+        allocate_info.pNext = buffer_device_address_enabled_ ? static_cast<void*>(&alloc_flags)
+                                                             : static_cast<void*>(&import_info);
         // Import the exact physical payload size recorded by the exporter, not
         // either the logical buffer view or Vulkan's memory-requirements size.
         allocate_info.allocationSize = exported_allocation_size;
@@ -3671,6 +3861,13 @@ namespace lfs::vis {
             return setVkFailure(std::format("vkBindBufferMemory(import) failed: {}", vkResultToString(result)), result);
         }
 
+        if (buffer_device_address_enabled_ && out.buffer != VK_NULL_HANDLE) {
+            VkBufferDeviceAddressInfo address_info{};
+            address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+            address_info.buffer = out.buffer;
+            out.device_address = vkGetBufferDeviceAddress(device_, &address_info);
+        }
+
         // We do NOT own the handle; the exporter retains it. Leave native_handle invalid.
         out.native_handle = kInvalidExternalNativeHandle;
         LOG_DEBUG(
@@ -3706,7 +3903,12 @@ namespace lfs::vis {
             return fail("Imported exportable block has no committed chunks");
         }
 
-        if (!sparse_binding_enabled_) {
+        const bool is_single_full_chunk =
+            block.chunks.size() == 1 &&
+            block.chunks[0].offset == 0 &&
+            block.chunks[0].bytes >= block.reserved_bytes;
+
+        if (!sparse_binding_enabled_ || is_single_full_chunk) {
             if (block.chunks.size() != 1 || block.chunks[0].offset != 0 ||
                 block.chunks[0].bytes < block.reserved_bytes) {
                 const auto violation = lfs::core::shareable_allocation_violation(
@@ -3715,13 +3917,18 @@ namespace lfs::vis {
                     "sparseBinding is required to import a multi-chunk or partially-committed "
                     "exportable CUDA block"));
             }
-            return importExternalBuffer(block.chunks[0].handle.native,
-                                        static_cast<VkDeviceSize>(block.reserved_bytes),
-                                        static_cast<VkDeviceSize>(block.chunks[0].bytes),
-                                        usage,
-                                        out,
-                                        diagnostic_scope,
-                                        diagnostic_label);
+            if (!importExternalBuffer(block.chunks[0].handle.native,
+                                      static_cast<VkDeviceSize>(block.reserved_bytes),
+                                      static_cast<VkDeviceSize>(block.chunks[0].bytes),
+                                      usage,
+                                      out,
+                                      diagnostic_scope,
+                                      diagnostic_label)) {
+                return false;
+            }
+            out.bound_chunk_offsets.push_back(0);
+            out.bound_chunks = 1;
+            return true;
         }
 
         VkExternalMemoryBufferCreateInfo external_buffer_info{};
@@ -3795,6 +4002,9 @@ namespace lfs::vis {
         if (unbound.empty()) {
             imported.bound_chunks = imported.bound_chunk_offsets.size();
             return true;
+        }
+        if (!imported.sparse) {
+            return fail("bindNewChunks requires a sparse imported VkBuffer");
         }
 
         VkMemoryRequirements memory_requirements{};
@@ -4135,9 +4345,11 @@ namespace lfs::vis {
                 vkHandleValue(graphics_queue_),
                 transitions.size()));
         }
-        if (frame_active_) {
+        if (frame_active_ && !std::ranges::all_of(transitions, [](const ImmediateLayoutTransition& t) {
+                return t.options.new_image && t.old_layout == VK_IMAGE_LAYOUT_UNDEFINED;
+            })) {
             return fail(std::format(
-                "Immediate image transition cannot run during an active frame (frame_active={}, frame_slot={}, image_index={}, count={})",
+                "Immediate image transition cannot run during an active frame unless every image is new (frame_active={}, frame_slot={}, image_index={}, count={})",
                 frame_active_,
                 active_frame_index_,
                 active_image_index_,
@@ -4476,7 +4688,9 @@ namespace lfs::vis {
         const bool extent_fixed_to_surface =
             support.capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max();
         const bool add_resize_headroom =
-            old_swapchain != VK_NULL_HANDLE && framebuffer_resize_allow_headroom_;
+            !transparent_surface_ && old_swapchain != VK_NULL_HANDLE && framebuffer_resize_allow_headroom_;
+        // Layered desktop panels require an exact surface extent. NVIDIA's
+        // scaled transparent swapchains can fail during interactive resizing.
         // Present scaling only has work to do when the swapchain is deliberately sized
         // away from the surface, which is the headroom path. Requesting it for an
         // exact-extent swapchain gains nothing and makes NVIDIA run a scaled-image setup
@@ -4526,6 +4740,16 @@ namespace lfs::vis {
         create_info.pQueueFamilyIndices = shared_queues ? queue_indices.data() : nullptr;
         create_info.preTransform = support.capabilities.currentTransform;
         create_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        if (transparent_surface_) {
+            for (const auto alpha : {VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+                                     VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+                                     VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR}) {
+                if (support.capabilities.supportedCompositeAlpha & alpha) {
+                    create_info.compositeAlpha = alpha;
+                    break;
+                }
+            }
+        }
         create_info.presentMode = present_mode;
         create_info.clipped = VK_TRUE;
         create_info.oldSwapchain = old_swapchain;
@@ -4545,7 +4769,10 @@ namespace lfs::vis {
             result = vkCreateSwapchainKHR(device_, &create_info, nullptr, &swapchain_);
         }
         if (result != VK_SUCCESS) {
-            return setVkFailure(std::format("vkCreateSwapchainKHR failed: {}", vkResultToString(result)), result);
+            return setVkFailure(std::format("vkCreateSwapchainKHR failed: {} (extent={}x{}, transparent={}, present_scaling={}, old_swapchain={:#x})",
+                                            vkResultToString(result), extent.width, extent.height,
+                                            transparent_surface_, use_present_scaling, vkHandleValue(old_swapchain)),
+                                result);
         }
         setDebugObjectName(VK_OBJECT_TYPE_SWAPCHAIN_KHR, swapchain_, "swapchain.main");
 
@@ -5024,7 +5251,7 @@ namespace lfs::vis {
                 }
                 std::error_code ec;
                 if (path) {
-                    std::filesystem::create_directories(path->parent_path(), ec);
+                    lfs::core::native_fs::create_directories(path->parent_path(), ec);
                 }
                 if (path && !ec) {
                     const auto temporary = *path;
@@ -5038,14 +5265,14 @@ namespace lfs::vis {
                         file.close();
                         if (file) {
                             std::error_code rename_ec;
-                            std::filesystem::rename(temporary_path, *path, rename_ec);
+                            lfs::core::native_fs::rename(temporary_path, *path, rename_ec);
                             if (rename_ec) {
                                 // Windows does not replace an existing file
                                 // with rename(). The fallback still ensures
                                 // readers never see a partially written cache.
-                                std::filesystem::remove(*path, rename_ec);
+                                lfs::core::native_fs::remove(*path, rename_ec);
                                 rename_ec.clear();
-                                std::filesystem::rename(temporary_path, *path, rename_ec);
+                                lfs::core::native_fs::rename(temporary_path, *path, rename_ec);
                             }
                             if (!rename_ec) {
                                 saved_pipeline_cache_hash_ = cache_hash;
@@ -5083,6 +5310,8 @@ namespace lfs::vis {
         if (device_ == VK_NULL_HANDLE) {
             return;
         }
+
+        destroySceneCaptureStaging();
 
         for (DepthStencilResource& resource : depth_stencil_resources_) {
             const auto resource_index = static_cast<std::size_t>(&resource - depth_stencil_resources_.data());

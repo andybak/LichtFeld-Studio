@@ -3,6 +3,7 @@
 
 #include "core/image_io.hpp"
 #include "core/color_transfer.h"
+#include "core/native_fs.hpp"
 
 #include "image_codecs.hpp"
 
@@ -27,8 +28,10 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <queue>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tbb/blocked_range.h>
@@ -41,8 +44,89 @@ namespace image_codecs = lfs::core::image_codecs;
 
 namespace {
 
+    struct TiffDisplayEncoding {
+        std::string transfer;
+        bool bt2020 = false;
+    };
+
+    std::optional<TiffDisplayEncoding> tiff_display_encoding(const std::filesystem::path& path) {
+        auto extension = lfs::core::path_to_utf8(path.extension());
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (extension != ".tif" && extension != ".tiff")
+            return {};
+        image_codecs::TiffMetadata tags;
+        std::string error;
+        if (!image_codecs::read_tiff_metadata(path, tags, error))
+            return {};
+        if (!tags.description)
+            return {};
+        bool duplicate = false;
+        std::set<std::string> keys;
+        const auto metadata = nlohmann::json::parse(*tags.description, [&](int depth, auto event, auto& parsed) {
+            if (depth == 1 && event == nlohmann::json::parse_event_t::key && !keys.insert(parsed.template get<std::string>()).second)
+                duplicate = true;
+            return true; }, false);
+        if (!metadata.is_object())
+            return {};
+        const auto text = [&](const char* key) -> std::string {
+            const auto field = metadata.find(key);
+            return field != metadata.end() && field->is_string() ? field->get<std::string>() : std::string{};
+        };
+        if (text("lfsEncoding") != image_codecs::tiff_sdr_encoding)
+            return {};
+        const auto transfer = text("lfsTransfer");
+        const auto primaries = text("lfsPrimaries");
+        if (duplicate || text("lfsEncoding") != image_codecs::tiff_sdr_encoding || text("lfsUnits") != "relative" ||
+            (transfer != "linear" && transfer != "srgb" && transfer != "bt709") ||
+            (primaries != "bt709" && primaries != "bt2020"))
+            throw std::runtime_error("Unsupported LichtFeld TIFF16 color encoding");
+        if (tags.bits != 16 || !tags.unsigned_integer ||
+            (tags.channels != 3 && tags.channels != 4) || !tags.chromaticities ||
+            !tags.matching_rgb_transfer ||
+            (tags.channels == 4 ? text("lfsAlpha") != "independent" || !tags.straight_alpha : text("lfsAlpha") != "none" || tags.straight_alpha))
+            throw std::runtime_error("LichtFeld TIFF16 metadata contradicts TIFF sample or alpha tags");
+        const std::array<float, 8> expected = primaries == "bt709" ? std::array<float, 8>{.64f, .33f, .30f, .60f, .15f, .06f, .3127f, .3290f}
+                                                                   : std::array<float, 8>{.708f, .292f, .170f, .797f, .131f, .046f, .3127f, .3290f};
+        for (size_t i = 0; i < expected.size(); ++i)
+            if (!std::isfinite((*tags.chromaticities)[i]) || std::abs((*tags.chromaticities)[i] - expected[i]) > 1e-5f)
+                throw std::runtime_error("LichtFeld TIFF16 primaries contradict TIFF chromaticities");
+        return TiffDisplayEncoding{transfer, primaries == "bt2020"};
+    }
+
+    void tiff_to_display_rgb(image_codecs::Image& image, const TiffDisplayEncoding& encoding) {
+        if (image.sample_type != image_codecs::SampleType::UInt16 || (image.channels != 3 && image.channels != 4))
+            throw std::runtime_error("LichtFeld TIFF16 metadata does not match the image layout");
+        if (encoding.transfer == "srgb" && !encoding.bt2020)
+            return;
+        const size_t count = static_cast<size_t>(image.width) * image.height;
+        for (size_t pixel = 0; pixel < count; ++pixel) {
+            std::array<float, 3> linear{};
+            for (size_t channel = 0; channel < 3; ++channel) {
+                uint16_t sample;
+                std::memcpy(&sample, image.data.data() + (pixel * image.channels + channel) * 2, 2);
+                const float v = sample / 65535.f;
+                linear[channel] = encoding.transfer == "linear" ? v : encoding.transfer == "srgb" ? lfs::core::color::srgbToLinear(v)
+                                                                                                  : lfs::core::color::bt709ToLinear(v);
+            }
+            if (encoding.bt2020) {
+                // D65 BT.2020 -> D65 BT.709 in linear light. The existing
+                // display/training RGB contract is bounded sRGB/BT.709.
+                const auto rgb = linear;
+                linear = {1.660491f * rgb[0] - .587641f * rgb[1] - .072850f * rgb[2],
+                          -.124550f * rgb[0] + 1.132900f * rgb[1] - .008349f * rgb[2],
+                          -.018151f * rgb[0] - .100579f * rgb[1] + 1.118730f * rgb[2]};
+            }
+            for (size_t channel = 0; channel < 3; ++channel) {
+                const float encoded = lfs::core::color::linearToSrgb(std::clamp(linear[channel], 0.f, 1.f));
+                const auto sample = static_cast<uint16_t>(std::floor(std::clamp(double(encoded), 0., 1.) * 65535. + .5));
+                std::memcpy(image.data.data() + (pixel * image.channels + channel) * 2, &sample, 2);
+            }
+        }
+    }
+
     constexpr int DEFAULT_JPEG_QUALITY = 95;
     constexpr std::size_t kJpegExifReadLimit = 64u * 1024u;
+    std::atomic<std::uint64_t> image_info_full_decode_count{0};
 
     struct JpegExifData {
         std::vector<std::uint8_t> thumbnail;
@@ -52,7 +136,7 @@ namespace {
                          const std::uint64_t offset,
                          const std::size_t size,
                          std::vector<std::uint8_t>& data) {
-        std::ifstream file(path, std::ios::binary);
+        std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
         if (!file)
             return false;
         file.seekg(static_cast<std::streamoff>(offset));
@@ -67,7 +151,7 @@ namespace {
     bool read_file_prefix(const std::filesystem::path& path,
                           const std::size_t max_size,
                           std::vector<std::uint8_t>& data) {
-        std::ifstream file(path, std::ios::binary);
+        std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
         if (!file)
             return false;
         data.resize(max_size);
@@ -274,15 +358,6 @@ namespace {
                              : red;
     }
 
-    lfs::core::Tensor normalize_image_for_save(lfs::core::Tensor image) {
-        if (image.ndim() == 4)
-            image = image.squeeze(0); // [B,C,H,W] -> [C,H,W]
-        if (image.ndim() == 3 && image.shape()[0] <= 4)
-            image = image.permute({1, 2, 0}); // [C,H,W] -> [H,W,C]
-        image = image.to(lfs::core::Device::CPU).to(lfs::core::DataType::Float32).contiguous();
-        return image;
-    }
-
     lfs::core::Tensor prepare_image_for_write(lfs::core::Tensor image) {
         if (image.ndim() == 4)
             image = image.squeeze(0); // [B,C,H,W] -> [C,H,W]
@@ -292,11 +367,13 @@ namespace {
             image.ndim() == 3 && image.shape()[0] <= 4)
             return lfs::core::cuda::quantize_to_interleaved_bytes(image).to(lfs::core::Device::CPU);
 #endif
-        auto normalized = normalize_image_for_save(std::move(image));
-        return (normalized.clamp(0, 1) * 255.0f + 0.5f)
+        // Any other image is quantized where it lives and downloads as bytes.
+        if (image.ndim() == 3 && image.shape()[0] <= 4)
+            image = image.permute({1, 2, 0}); // [C,H,W] -> [H,W,C]
+        return (image.to(lfs::core::DataType::Float32).clamp(0, 1) * 255.0f + 0.5f)
             .to(lfs::core::DataType::UInt8)
-            .to(lfs::core::Device::CPU)
-            .contiguous();
+            .contiguous()
+            .to(lfs::core::Device::CPU);
     }
 
     lfs::core::Tensor prepare_image_grid_for_write(const std::vector<lfs::core::Tensor>& images,
@@ -350,9 +427,9 @@ namespace {
 
         const std::string path_utf8 = lfs::core::path_to_utf8(path);
         LOG_INFO("Saving image: {} shape: [{}, {}, {}]", path_utf8, height, width, channels);
-        auto ext = path.extension().string();
+        auto ext = lfs::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
-        if (ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".tif" && ext != ".tiff")
+        if (ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".tif" && ext != ".tiff" && ext != ".jxl" && ext != ".avif")
             throw std::runtime_error("Unsupported image extension: " + ext);
         if ((ext == ".jpg" || ext == ".jpeg") && channels == 2)
             throw std::runtime_error("save_image: unsupported JPEG channel count");
@@ -470,10 +547,13 @@ namespace {
     template <typename T>
     std::tuple<T*, int, int, int>
     load_image_with_alpha_t(const std::filesystem::path& p, const int res_div, const int max_width) {
+        const auto encoding = tiff_display_encoding(p);
         image_codecs::Image decoded;
         std::string error;
-        if (!image_codecs::decode(p, decoded, error))
+        if (!image_codecs::decode(p, decoded, error, true))
             throw std::runtime_error("Load failed: " + lfs::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
+        if (encoding)
+            tiff_to_display_rgb(decoded, *encoding);
         if (decoded.channels != 4) {
             LOG_ERROR("load_image_with_alpha: expected 4 channels, got {}", decoded.channels);
             return std::make_tuple(nullptr, 0, 0, 0);
@@ -551,6 +631,7 @@ namespace {
         if (used_embedded_thumbnail)
             *used_embedded_thumbnail = false;
         const std::string path_utf8 = lfs::core::path_to_utf8(p);
+        const auto encoding = tiff_display_encoding(p);
         constexpr auto sample_type = std::is_same_v<T, uint8_t> ? image_codecs::SampleType::UInt8
                                                                 : image_codecs::SampleType::UInt16;
         image_codecs::DecodeTarget target{3, sample_type, nullptr, allocate_image_buffer, nullptr,
@@ -562,7 +643,7 @@ namespace {
         T* base = nullptr;
         std::optional<JpegExifData> exif;
         if (prefer_embedded_thumbnail && max_width > 0) {
-            auto extension = p.extension().string();
+            auto extension = lfs::core::path_to_utf8(p.extension());
             std::transform(extension.begin(), extension.end(), extension.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (extension == ".jpg" || extension == ".jpeg")
@@ -589,7 +670,7 @@ namespace {
                 error.clear();
             }
         }
-        if (!decoded_embedded && image_codecs::decode_to_buffer(p, target, direct_info, error)) {
+        if (!decoded_embedded && !encoding && image_codecs::decode_to_buffer(p, target, direct_info, error, true)) {
             source_width = direct_info.width;
             source_height = direct_info.height;
             base = static_cast<T*>(target.data);
@@ -597,10 +678,12 @@ namespace {
             if (target.data)
                 std::free(target.data);
             image_codecs::Image decoded;
-            if (!image_codecs::decode(p, decoded, error))
+            if (!image_codecs::decode(p, decoded, error, true))
                 throw std::runtime_error("Load failed: " + path_utf8 + (error.empty() ? "" : " : " + error));
             if (decoded.width <= 0 || decoded.height <= 0 || decoded.channels <= 0)
                 throw std::runtime_error("Invalid image dimensions: " + path_utf8);
+            if (encoding)
+                tiff_to_display_rgb(decoded, *encoding);
             source_width = decoded.width;
             source_height = decoded.height;
             base = convert_to_rgb<T>(decoded);
@@ -638,16 +721,33 @@ namespace lfs::core {
         return {target_width, target_height};
     }
 
+    std::tuple<int, int, int> probe_image_info(const std::filesystem::path& p) {
+        image_codecs::Probe probe;
+        std::string error;
+        if (!image_codecs::probe(p, probe, error))
+            throw std::runtime_error("Image probe failed: " + lfs::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
+        return {probe.width, probe.height, probe.channels};
+    }
+
     std::tuple<int, int, int> get_image_info(std::filesystem::path p) {
         image_codecs::Probe probe;
         std::string error;
         if (!image_codecs::probe(p, probe, error)) {
             image_codecs::Image decoded;
+            image_info_full_decode_count.fetch_add(1, std::memory_order_relaxed);
             if (!image_codecs::decode(p, decoded, error))
                 throw std::runtime_error("Image probe failed: " + lfs::core::path_to_utf8(p) + (error.empty() ? "" : " : " + error));
             return {decoded.width, decoded.height, decoded.channels};
         }
         return {probe.width, probe.height, probe.channels};
+    }
+
+    std::uint64_t image_info_full_decode_count_for_testing() noexcept {
+        return image_info_full_decode_count.load(std::memory_order_relaxed);
+    }
+
+    bool probe_image_header_bounded(const std::filesystem::path& p, std::string& error) {
+        return image_codecs::probe_bounded_header(p, error);
     }
 
     std::tuple<unsigned char*, int, int, int>
@@ -665,14 +765,16 @@ namespace lfs::core {
         image_codecs::DecodeTarget target{3, image_codecs::SampleType::UInt8, nullptr, allocate_image_buffer, nullptr};
         image_codecs::Probe direct_info;
         std::string direct_error;
-        if (image_codecs::decode_memory_to_buffer(data, size, target, direct_info, direct_error))
+        const bool direct = image_codecs::decode_memory_to_buffer(data, size, target, direct_info, direct_error, true);
+        if (direct)
             return ::resize_loaded_rgb(static_cast<unsigned char*>(target.data), direct_info.width,
                                        direct_info.height, res_div, max_width);
         if (target.data)
             std::free(target.data);
         image_codecs::Image decoded;
         std::string error;
-        if (!image_codecs::decode_memory(data, size, decoded, error))
+        const bool success = image_codecs::decode_memory(data, size, decoded, error, true);
+        if (!success)
             throw std::runtime_error("Load from memory failed: " + error);
         const size_t pixel_count = static_cast<size_t>(decoded.width) * decoded.height;
         auto* out = static_cast<unsigned char*>(std::malloc(pixel_count * 3));
@@ -869,7 +971,7 @@ namespace lfs::core {
             // Canonical gallery background: magic, little-endian width/height,
             // then top-to-bottom RGB float32. No filenames or image metadata.
             static_assert(std::endian::native == std::endian::little);
-            std::ifstream input(p, std::ios::binary | std::ios::ate);
+            std::ifstream input(lfs::core::native_fs::native_path(p), std::ios::binary | std::ios::ate);
             const auto size = input.tellg();
             input.seekg(0);
             std::array<char, 8> magic{};

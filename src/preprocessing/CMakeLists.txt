@@ -7,6 +7,9 @@ find_package(OpenSSL REQUIRED)
 
 add_library(lfs_preprocessing STATIC
     preprocess.cpp
+    video_mask_cells.cpp
+    video_mask_extraction.cpp
+    video_mask_command.cpp
     lens_priors.cpp
     lens_views.cpp
     lens_views.hpp
@@ -14,9 +17,18 @@ add_library(lfs_preprocessing STATIC
     include/preprocessing/lens_priors.hpp
 )
 
+# SAM2 video masking runs on CUDA streams; other builds report it as unsupported.
+if(LFS_HAS_CUDA)
+    target_sources(lfs_preprocessing PRIVATE video_masking.cpp operator_view.cu)
+else()
+    target_sources(lfs_preprocessing PRIVATE video_masking_unsupported.cpp)
+endif()
+
 target_include_directories(lfs_preprocessing
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        # lens_priors.hpp uses the header-only depth camera types, also without the trainer.
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/src/training/include>
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_SOURCE_DIR}/src
@@ -27,7 +39,9 @@ target_include_directories(lfs_preprocessing
 target_link_libraries(lfs_preprocessing
     PUBLIC
         lfs_core
+        lfs_media               # video_mask_extraction.hpp extends the frame extractor
     PRIVATE
+        lfs_video               # Frame extraction used by video_mask_extraction.cpp
         lfs_io                  # Scene import (Loader) for depth-anchor precompute
         $<$<BOOL:${LFS_BUILD_TRAINER}>:lfs_depth_anchor>
         CURL::libcurl
@@ -45,6 +59,7 @@ set_target_properties(lfs_preprocessing PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF
 )
 
-lfs_add_gpu_program(lfs_preprocessing lens_views_program SOURCE lens_views.slang COMPUTE setup rays sampleFace projectFace blend
+lfs_add_gpu_program(lfs_preprocessing lens_views_program SOURCE lens_views.slang COMPUTE setup rays raysAt sampleFace projectFace blend
     DEPENDS "${CMAKE_SOURCE_DIR}/src/training/vulkan/shaders/gsplat_common.slangh"
-            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh")
+            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh"
+            "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh")

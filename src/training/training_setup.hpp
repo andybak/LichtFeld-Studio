@@ -43,6 +43,9 @@ namespace lfs::training {
         bool has_preserved_cropbox = false;
         lfs::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
+        // The point cloud's crop polygon, carried to the model like its crop box.
+        std::optional<lfs::core::CropPolygonData> preserved_crop_polygon;
+        glm::mat4 preserved_crop_polygon_transform{1.0f};
     };
 
     /// Owner-thread snapshot of the graph inputs initializeTrainingModel needs.
@@ -55,6 +58,8 @@ namespace lfs::training {
         lfs::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
         bool has_preserved_cropbox = false;
+        std::optional<lfs::core::CropPolygonData> preserved_crop_polygon;
+        glm::mat4 preserved_crop_polygon_transform{1.0f};
         lfs::core::SplatData* training_model = nullptr;
         lfs::core::Tensor scene_center;
         glm::vec3 training_data_origin{0.0f};
@@ -89,6 +94,8 @@ namespace lfs::training {
     /// save. No-op when `params.export_formats` is empty. Frozen --add-splat rows
     /// are left out when --exclude-export was given or restored from the checkpoint.
     /// Every format is attempted; the error names each one that failed.
+    /// With --crop, the files hold only the splats inside the training crop box,
+    /// also after a stop, which leaves the model whole.
     [[nodiscard]] lfs::Status export_final_splats(
         const Trainer& trainer,
         const lfs::core::param::TrainingParameters& params);
@@ -125,6 +132,12 @@ namespace lfs::training {
         const lfs::core::param::TrainingParameters& params,
         lfs::core::Scene& scene,
         lfs::core::SplatTensorAllocator tensor_allocator = {});
+
+    /// Give the training model the enabled --cropbox crop box, turned by --cropbox-rotation about its centre.
+    /// Does nothing without --cropbox.
+    [[nodiscard]] lfs::Status applyTrainingCropBox(
+        const lfs::core::param::TrainingParameters& params,
+        lfs::core::Scene& scene);
 
     /// Build the training splat without mutating the scene graph. A nullopt
     /// result means an existing training model was updated in place. A populated

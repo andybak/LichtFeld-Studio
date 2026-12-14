@@ -5,6 +5,7 @@
 #include "core/gpu_backend_fwd.hpp"
 #include "core/tensor_completion.hpp"
 #include "core/tensor_execution.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -70,6 +71,7 @@ namespace lfs::core {
         static TensorFence adopt(GpuBackend backend, void* event);
 
     private:
+        friend class TensorReadbackRing;
         TensorFence(GpuBackend backend, void* event);
         struct Impl;
         std::unique_ptr<Impl> impl_;
@@ -86,6 +88,8 @@ namespace lfs::core {
         // Non-owning adapter for a backend execution target, including default.
         TensorWorkQueue(GpuBackend backend, void* execution_target);
         TensorWorkQueue(GpuBackend backend, void* vulkan_device, void* consumer_timeline);
+        // External-handle compatibility belongs to this consumer, not another window.
+        TensorWorkQueue(GpuBackend backend, void* vulkan_device, void* consumer_timeline, bool external_interop);
         class LFS_CORE_API Scope {
         public:
             explicit Scope(const TensorWorkQueue& queue);
@@ -95,8 +99,8 @@ namespace lfs::core {
 
         private:
             GpuBackendScope backend_scope_;
-            void* previous_target_ = nullptr;
-            bool rebound_vulkan_ = false;
+            void* native_ = nullptr;
+            std::array<uintptr_t, 2> binding_{};
         };
         [[nodiscard]] void* native_handle() const;
         [[nodiscard]] GpuBackend backend() const;

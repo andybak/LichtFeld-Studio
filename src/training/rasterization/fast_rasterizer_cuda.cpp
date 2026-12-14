@@ -5,6 +5,7 @@
 #include "fast_rasterizer_cuda.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/sh_layout.hpp"
 #include "core/sh_value_quant.hpp"
@@ -15,11 +16,14 @@
 #include "lfs/training/perf_bench.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "lfs/training/vram_ledger.hpp"
+#include "pop_scores_cuda.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -262,7 +266,7 @@ namespace lfs::training {
 
         // Directory path is relative to cwd, e.g. "./crash_dump_20251211_143052_847"
         std::string dump_dir = std::string("crash_dump_") + time_buf + "_" + std::to_string(ms.count());
-        std::filesystem::create_directories(dump_dir);
+        lfs::core::native_fs::create_directories(dump_dir);
 
         // Log absolute path for easier debugging
         auto abs_path = std::filesystem::absolute(dump_dir);
@@ -660,7 +664,16 @@ namespace lfs::training {
         const lfs::gpu_ops::BackwardAdam& adam,
         const DensificationType densification_type) {
         auto& state = state_of(saved);
-        const auto fused_adam = fast_adam_settings(adam);
+        auto fused_adam = fast_adam_settings(adam);
+        if (adam.ray_depth_state.is_valid()) {
+            fused_adam.ray_depth_state = core::Tensor(adam.ray_depth_state).ptr<float>();
+            fused_adam.ray_depth_n = int(adam.ray_depth_state.size(0));
+            fused_adam.ray_depth_lr = adam.ray_depth_lr;
+            fused_adam.ray_depth_mean_lr = adam.ray_depth_mean_lr;
+            fused_adam.ray_depth_far_limit = 1e10f;
+        }
+        if (adam.grad_w2c.is_valid())
+            fused_adam.enabled = true;
         const float* edge_weight = edge_map.is_valid() && edge_map.numel() > 0 ? edge_map.ptr<float>() : nullptr;
         float* edge_score = edge_scores.is_valid() && edge_scores.numel() > 0 ? edge_scores.ptr<float>() : nullptr;
         auto& caches = state.caches;
@@ -680,9 +693,47 @@ namespace lfs::training {
         for (const auto* input : std::initializer_list<const core::Tensor*>{&grad_image, &grad_alpha_extra, &grad_depth, &grad_normal,
                                                                             &ctx.bg_image, &ctx.bg_color, &ctx.image, &ctx.alpha, &error_map,
                                                                             &adam.rendered_count, &adam.erank_reg_loss, &adam.dc_reg_loss, &adam.sh_rest_reg_loss,
-                                                                            &adam.scale_reg_loss, &adam.opacity_reg_loss, &adam.mean_step_far_mask}) {
+                                                                            &adam.scale_reg_loss, &adam.opacity_reg_loss, &adam.mean_step_far_mask, &adam.impact_sum, &adam.impact_peak, &adam.blend_peak, &adam.grad_w2c, &adam.grad_cam_position, &adam.ray_depth_state}) {
             if (input->is_valid())
                 input->sync_to_stream(stream);
+        }
+        for (const auto& group : adam.groups)
+            if (group.gradient.is_valid())
+                group.gradient.sync_to_stream(stream);
+
+        fast_lfs::rasterization::ColorVarianceLoss variance;
+        // Lives until the backward below is enqueued; freeing it then orders the kernel's read.
+        core::Tensor pixel_weight_sum;
+        if (!std::isfinite(adam.color_variance_weight) || adam.color_variance_weight < 0.0f)
+            throw std::runtime_error("Color variance weight must be finite and nonnegative");
+        if (adam.color_variance_weight > 0.0f) {
+            if (ctx.mip_filter)
+                throw std::runtime_error("Color variance does not yet support mip filtering");
+            const auto& loss = adam.color_variance_loss;
+            if (loss.is_valid() && (loss.numel() != 1 || loss.device() != core::Device::GPU ||
+                                    loss.dtype() != core::DataType::Float32 || !loss.is_contiguous())) {
+                throw std::runtime_error("Color variance loss must be a CUDA Float32 scalar");
+            }
+            const auto& pixel_weight = adam.color_variance_pixel_weight;
+            if (pixel_weight.is_valid()) {
+                if (pixel_weight.shape() != core::TensorShape{static_cast<size_t>(H), static_cast<size_t>(W)} ||
+                    pixel_weight.device() != core::Device::GPU || !pixel_weight.is_contiguous() ||
+                    pixel_weight.dtype() != core::DataType::Float32) {
+                    throw std::runtime_error("Color variance pixel weights must be contiguous CUDA Float32 [H, W]");
+                }
+                pixel_weight_sum = pixel_weight.sum();
+            }
+            core::pin_operands({&grad_image, &loss, &pixel_weight, &pixel_weight_sum});
+            if (loss.is_valid())
+                loss.sync_to_stream(stream);
+            variance.weight = adam.color_variance_weight;
+            if (pixel_weight.is_valid()) {
+                pixel_weight.sync_to_stream(stream);
+                pixel_weight_sum.sync_to_stream(stream);
+                variance.pixel_weight = pixel_weight.ptr<float>();
+                variance.pixel_weight_sum = pixel_weight_sum.ptr<float>();
+            }
+            variance.loss_out = loss.is_valid() ? core::Tensor(loss).ptr<float>() : nullptr;
         }
 
         // The blend backward derives the background alpha gradient per pixel
@@ -776,10 +827,9 @@ namespace lfs::training {
             }
         }
 
-        // blend_backward_cu does not read the image buffer
-        // ((void)image in the kernel) — it reconstructs transmittance from
-        // blended image in ctx (one-image VRAM already resident for the
-        // loss path); do not allocate a separate pre-blend cache.
+        // Only the color variance loss reads the forward image, for each pixel's
+        // expected splat color; the blend backward reconstructs transmittance from
+        // the tile buffers. Do not allocate a separate pre-blend cache.
 
         if (!fused_adam.enabled) {
             throw std::runtime_error("FastGS fused Adam state is not available");
@@ -819,6 +869,8 @@ namespace lfs::training {
             densification.set_stream(stream);
         auto backward_result = fast_lfs::rasterization::backward_raw(
             update_densification ? densification.ptr<float>() : nullptr,
+            // Error row of the [2, N] densification statistics.
+            update_densification ? densification.ptr<float>() + densification.shape()[1] : nullptr,
             use_pixel_error_densification ? error_map_2d.ptr<float>() : nullptr,
             grad_image.ptr<float>(),
             background_grad,
@@ -834,7 +886,8 @@ namespace lfs::training {
             ctx.w2c_ptr,
             ctx.cam_position_ptr,
             ctx.forward_ctx,
-            nullptr,
+            adam.grad_w2c.is_valid() ? core::Tensor(adam.grad_w2c).ptr<float>() : nullptr,
+            adam.grad_cam_position.is_valid() ? core::Tensor(adam.grad_cam_position).ptr<float>() : nullptr,
             n_primitives,
             ctx.forward_ctx.n_visible,
             ctx.active_sh_bases,
@@ -852,14 +905,20 @@ namespace lfs::training {
             bwd_shN_n_cells,
             bwd_shN_bits,
             edge_weight,
-            edge_score);
+            edge_score,
+            variance);
         for (const core::Tensor* output : std::initializer_list<const core::Tensor*>{
-                 &adam.rendered_count, &adam.erank_reg_loss, &adam.dc_reg_loss, &adam.sh_rest_reg_loss}) {
+                 &adam.rendered_count, &adam.erank_reg_loss, &adam.dc_reg_loss, &adam.sh_rest_reg_loss,
+                 &adam.impact_sum, &adam.impact_peak, &adam.blend_peak, &adam.color_variance_loss, &adam.grad_w2c, &adam.grad_cam_position, &adam.ray_depth_state}) {
             if (output->is_valid()) {
                 output->record_stream(stream);
                 core::bridgeStreams(stream, output->stream());
             }
         }
+
+        for (const auto& group : adam.groups)
+            if (group.gradient.is_valid())
+                core::Tensor(group.gradient).set_stream(stream);
 
         ctx.mark_forward_context_released();
         state.frame = {};
@@ -905,6 +964,8 @@ namespace lfs::training {
         dst.step_size = src.step_size;
         dst.bias_correction2_sqrt_rcp = src.bc2_sqrt_rcp;
         dst.enabled = src.enabled;
+        if (src.gradient.is_valid() && src.gradient.numel() > 0)
+            dst.gradient_out = core::Tensor(src.gradient).ptr<float>();
         if (src.screen_share.is_valid() && src.screen_share.numel() > 0 &&
             src.screen_share_limit > 0.f && src.screen_share_limit < 1.f) {
             dst.screen_share_max = src.screen_share.ptr<float>();
@@ -917,6 +978,21 @@ namespace lfs::training {
 
     fast_lfs::rasterization::FusedAdamSettings fast_adam_settings(const lfs::gpu_ops::BackwardAdam& adam) {
         fast_lfs::rasterization::FusedAdamSettings fused;
+        if (adam.impact_sum.is_valid() && adam.impact_peak.is_valid()) {
+            for (const auto* output : {&adam.impact_sum, &adam.impact_peak})
+                if (output->dtype() != core::DataType::Float32 || !output->is_contiguous() ||
+                    output->numel() < adam.groups[0].parameter.shape()[0])
+                    throw std::invalid_argument("Fast removal impact requires one contiguous float per splat");
+            fused.impact_sum = core::Tensor(adam.impact_sum).ptr<float>();
+            fused.impact_peak = core::Tensor(adam.impact_peak).ptr<float>();
+        }
+        if (adam.blend_peak.is_valid()) {
+            if (adam.blend_peak.dtype() != core::DataType::Float32 || !adam.blend_peak.is_contiguous() ||
+                adam.blend_peak.numel() < adam.groups[0].parameter.shape()[0])
+                throw std::invalid_argument("Fast blend peak requires one contiguous float per splat");
+            fused.blend_peak = core::Tensor(adam.blend_peak).ptr<float>();
+        }
+        fused.reg_rendered_only = adam.reg_rendered_only;
         fused.beta1 = adam.beta1;
         fused.beta2 = adam.beta2;
         fused.eps = adam.eps;
@@ -939,14 +1015,6 @@ namespace lfs::training {
             adam.opacity_reg_loss.numel() > 0) {
             fused.opacity_reg_loss_out = adam.opacity_reg_loss.ptr<float>();
         }
-        if (adam.sparsity_sigmoid.is_valid() && adam.sparsity_sigmoid.numel() > 0) {
-            fused.sparsity_opa_sigmoid = adam.sparsity_sigmoid.ptr<float>();
-            fused.sparsity_z = adam.sparsity_z.is_valid() ? adam.sparsity_z.ptr<float>() : nullptr;
-            fused.sparsity_u = adam.sparsity_u.is_valid() ? adam.sparsity_u.ptr<float>() : nullptr;
-            fused.sparsity_n = static_cast<int>(adam.sparsity_sigmoid.numel());
-            fused.sparsity_rho = adam.sparsity_rho;
-            fused.sparsity_grad_loss = adam.sparsity_grad_loss;
-        }
         using lfs::gpu_ops::AdamSlot;
         fused.means = fast_adam_group(adam.groups[static_cast<std::size_t>(AdamSlot::Means)]);
         fused.scaling = fast_adam_group(adam.groups[static_cast<std::size_t>(AdamSlot::Scaling)]);
@@ -961,8 +1029,9 @@ namespace lfs::training {
             fused.mean_step_far_mask = adam.mean_step_far_mask.ptr<bool>();
             fused.mean_step_far_mask_n = static_cast<int>(std::min(adam.mean_step_far_mask.numel(), static_cast<size_t>(fused.means.n_primitives)));
         }
-        fused.enabled = fused.means.enabled || fused.scaling.enabled || fused.rotation.enabled ||
-                        fused.opacity.enabled || fused.sh0.enabled || fused.shN.enabled;
+        fused.enabled = false;
+        for (const auto* group : {&fused.means, &fused.scaling, &fused.rotation, &fused.opacity, &fused.sh0, &fused.shN})
+            fused.enabled = fused.enabled || group->enabled || group->gradient_out != nullptr;
         return fused;
     }
 
@@ -1008,14 +1077,25 @@ namespace lfs::training {
         record_vram_current(scope, "backward.grad_mean2d_helper", num_primitives * 2 * sizeof(float));
         record_vram_current(scope, "backward.grad_conic_helper", num_primitives * 3 * sizeof(float));
         record_vram_current(scope, "backward.fused_grad_opacity_helper",
-                            run_gaussian_backward && ctx.grad_opacity_helper ? num_primitives * sizeof(float) : 0,
+                            run_gaussian_backward && ctx.phase_allocator ? num_primitives * sizeof(float) : 0,
                             true);
         record_vram_current(scope, "backward.fused_grad_color_helper",
-                            run_gaussian_backward && ctx.grad_color_helper ? num_primitives * 3 * sizeof(float) : 0,
+                            run_gaussian_backward && ctx.phase_allocator ? num_primitives * 3 * sizeof(float) : 0,
                             true);
         record_vram_tensor(scope, "output.image", image);
         record_vram_tensor(scope, "output.alpha", alpha);
         record_vram_tensor(scope, "saved.bg_color", state->frame.bg_color);
+    }
+
+    void fast_pop_scores(const lfs::gpu_ops::FastSaved& saved, const core::Tensor& bg_color,
+                         const core::Tensor& bg_image, core::Tensor& scores) {
+        const auto* state = state_of(saved);
+        if (state == nullptr)
+            throw std::logic_error("fast raster op called without a created state");
+        const auto& frame = state->frame;
+        accumulate_fast_pop_scores(frame.forward_ctx, frame.means.is_valid() ? frame.means.shape()[0] : 0,
+                                   static_cast<uint32_t>(frame.width), static_cast<uint32_t>(frame.height),
+                                   bg_color, bg_image, scores);
     }
 
     void fast_release_caches(lfs::gpu_ops::FastSaved& saved) noexcept {
@@ -1028,12 +1108,21 @@ namespace lfs::training {
     const lfs::gpu_ops::FastRasterOps& cuda_fast_ops() {
         static const lfs::gpu_ops::FastRasterOps ops{
             .create = fast_ops_create,
+            .color_variance = true,
+            .camera_gradient = true,
             .forward = fast_ops_forward,
             .backward = fast_ops_backward,
             .release = fast_ops_release,
             .warmup = fast_lfs::rasterization::warmup_kernels,
             .record_vram = fast_record_vram,
             .release_caches = fast_release_caches,
+            .pop_scores = fast_pop_scores,
+            .begin_loss_phase = [](gpu_ops::FastSaved& saved) -> gpu_ops::StepScratchAllocator {
+                auto allocate = fast_lfs::rasterization::begin_loss_phase(state_of(saved).frame.forward_ctx);
+                return [allocate = std::move(allocate)](size_t bytes) {
+                    return gpu_ops::StepScratch{.native = allocate(bytes)};
+                };
+            },
         };
         return ops;
     }
@@ -1052,6 +1141,24 @@ namespace lfs::training {
         view.frame_id = frame.forward_ctx.frame_id;
         view.completion_stream = frame.completion_stream;
         view.primitive_work_indices = frame.forward_ctx.primitive_work_indices;
+        view.sorted_primitive_indices =
+            static_cast<const unsigned*>(frame.forward_ctx.sorted_primitive_indices);
+        view.visible_sort_scratch_size = frame.forward_ctx.visible_sort_scratch_size;
+        view.tile_sort_key_bytes = frame.forward_ctx.tile_sort_key_bytes;
+        view.contributor_masks = frame.forward_ctx.contributor_masks;
+        view.contributor_positions = frame.forward_ctx.contributor_positions;
+        view.primitive_touched = frame.forward_ctx.primitive_touched;
+        // forward_capture_view throws only outside these bounds; the scalar snapshot stays valid without it.
+        const auto tiles = [&] {
+            return ((static_cast<size_t>(frame.width) + 15) / 16) * ((static_cast<size_t>(frame.height) + 15) / 16);
+        };
+        if (frame.forward_ctx.success && frame.forward_ctx.per_tile_buffers != nullptr &&
+            frame.width > 0 && frame.height > 0 && tiles() <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+            const auto capture =
+                fast_lfs::rasterization::forward_capture_view(frame.forward_ctx, frame.width, frame.height);
+            view.tile_ranges = capture.tile_ranges;
+            view.last_contributors = capture.last_contributors;
+        }
         return view;
     }
 

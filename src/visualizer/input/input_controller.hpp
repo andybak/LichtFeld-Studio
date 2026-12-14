@@ -3,13 +3,17 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/collision.hpp"
 
 #include "input/view_targets.hpp"
 
 #include "core/events.hpp"
 #include "core/export.hpp"
 #include "core/services.hpp"
+#include "input/camera_browse_repeat.hpp"
+#include "input/gamepad_navigation.hpp"
 #include "input/input_bindings.hpp"
+#include "input/zoom_toward_cursor.hpp"
 #include "internal/viewport.hpp"
 #include "rendering/rendering_types.hpp"
 #include "visualizer/preferences.hpp"
@@ -36,6 +40,7 @@ namespace lfs::vis {
     // Forward declarations
     namespace tools {
         class AlignTool;
+        class ScaleDistanceTool;
         class SelectionTool;
     } // namespace tools
     class SceneManager;
@@ -48,7 +53,8 @@ namespace lfs::vis {
             Orbit,
             Trackball,
             FPV,
-            Drone
+            Drone,
+            Walk
         };
 
         // Single source of truth for the mode <-> name mapping used by the
@@ -62,10 +68,19 @@ namespace lfs::vis {
         ~InputController();
 
         void initialize();
+        // While viewing in VR only movement and VR key actions apply.
+        void setVrViewing(bool enabled);
+        // Held movement keys as axes: +x right, +y up, +z back.
+        [[nodiscard]] glm::vec3 vrMovement() const;
 
         // Set align tool
         void setAlignTool(std::shared_ptr<tools::AlignTool> tool) {
             align_tool_ = tool;
+        }
+
+        // Set scale distance tool
+        void setScaleDistanceTool(std::shared_ptr<tools::ScaleDistanceTool> tool) {
+            scale_distance_tool_ = tool;
         }
 
         // Set selection tool
@@ -100,6 +115,21 @@ namespace lfs::vis {
         // The 3D view keys act on: the one under the pointer, else the active one.
         [[nodiscard]] ViewTarget keyboardView();
 
+        // A UI value drag hides and locks the pointer, so dragging never stops at a
+        // screen edge; the pointer returns to where the drag started.
+        bool beginValueDrag();
+        // Horizontal pointer motion in window points since the previous call; motion
+        // from before a left-button release stays readable after the drag ends.
+        float takeValueDragDelta();
+        void endValueDrag();
+        [[nodiscard]] bool isValueDragActive() const;
+        // Escape, the right button or focus loss ended the last drag; the UI restores the value.
+        [[nodiscard]] bool isValueDragCancelled() const { return value_drag_cancelled_; }
+        // Grab point in window points for each frame of a value drag, including the
+        // frame of its release, so the UI sees a still pointer.
+        std::optional<glm::vec2> takeValueDragPin();
+        [[nodiscard]] std::optional<glm::vec2> valueDragAnchor() const { return value_drag_restore_; }
+
         // Set special input modes
         void setPointCloudMode(bool enabled) {
             point_cloud_mode_ = enabled;
@@ -113,10 +143,19 @@ namespace lfs::vis {
         }
         void loadInputProfile(const std::string& name) { bindings_.loadProfile(name); }
         [[nodiscard]] CameraNavigationMode cameraNavigationMode() const { return camera_navigation_mode_; }
-        void setCameraNavigationMode(CameraNavigationMode mode);
+        bool setCameraNavigationMode(CameraNavigationMode mode);
+        core::WalkSettings walk_settings;
+        void setWalkSettings(core::WalkSettings settings);
+        std::string walk_error;
         void applyNavigationSpeedPreferences(float zoom_speed, float navigation_speed);
+        NavigationUpAxis navigationUpAxis() const { return viewport().camera.navigationUpAxis(); }
+        void setNavigationUpAxis(NavigationUpAxis axis, bool align_grid = false);
+        void applyNewProjectNavigationDefaults();
         [[nodiscard]] bool cameraViewSnapEnabled() const { return camera_view_snap_enabled_; }
         void setCameraViewSnapEnabled(bool enabled) { camera_view_snap_enabled_ = enabled; }
+        // When off, wheel, swipe and pinch zoom target the view center as before.
+        [[nodiscard]] bool zoomTowardCursorEnabled() const { return zoom_toward_cursor_enabled_; }
+        void setZoomTowardCursorEnabled(bool enabled) { zoom_toward_cursor_enabled_ = enabled; }
         // Trackpad navigation reads two-finger swipes over the viewport as
         // orbit/pan/zoom. Mouse drags and pinch zoom work in both modes.
         [[nodiscard]] const TrackpadPreferenceState& trackpadPreferences() const { return trackpad_; }
@@ -125,8 +164,10 @@ namespace lfs::vis {
         void setTrackpadPreferences(const TrackpadPreferenceState& state) { trackpad_ = state; }
         void restoreProjectNavigation(
             CameraNavigationMode mode,
-            bool view_snap_enabled) {
-            setCameraNavigationMode(mode);
+            bool view_snap_enabled,
+            NavigationUpAxis up_axis = NavigationUpAxis::LegacyY) {
+            setNavigationUpAxis(up_axis);
+            setCameraNavigationMode(mode == CameraNavigationMode::Walk ? CameraNavigationMode::Orbit : mode);
             camera_view_snap_enabled_ =
                 view_snap_enabled;
             viewport().camera.clearTransientMotion();
@@ -138,6 +179,16 @@ namespace lfs::vis {
 
         // Update function for continuous input (WASD movement and inertia)
         void update(float delta_time);
+        bool configureGamepadNavigation(input::GamepadNavigationSettings settings, SDL_JoystickID device);
+        [[nodiscard]] const std::string& gamepadConfigurationError() const { return gamepad_configuration_error_; }
+        void suspendGamepadNavigation();
+        bool configureGamepadProfiles(const std::string& serialized, bool disable = false, const std::string& expected = {});
+        [[nodiscard]] const input::GamepadNavigationSettings& gamepadNavigationSettings() const { return gamepad_settings_; }
+        [[nodiscard]] const char* gamepadNavigationStatus() const { return gamepad_settings_.enabled ? gamepad_session_.status() : "disabled"; }
+        [[nodiscard]] bool gamepadNavigationNeedsNeutral() const { return gamepad_settings_.enabled && gamepad_session_.needsNeutral(); }
+        [[nodiscard]] SDL_JoystickID gamepadNavigationDevice() const;
+        // The 3D view a click assigned to the gamepad, or the active view.
+        [[nodiscard]] ViewId gamepadNavigationView() const;
 
         // Check if continuous input is active (WASD keys or camera drag)
         [[nodiscard]] bool isContinuousInputActive() const {
@@ -165,7 +216,7 @@ namespace lfs::vis {
             const bool drone_settling =
                 (wasdMomentumViewport() && wasdMomentumViewport()->camera.hasDroneMotion()) ||
                 keyboard_camera.hasDroneMotion();
-            return movement_active || orbit_coasting || pan_coasting ||
+            return gamepad_frame_demand_ || camera_browse_repeat_.active() || movement_active || orbit_coasting || pan_coasting ||
                    keyboard_camera.isGliding() || wasd_coasting || drone_settling;
         }
         [[nodiscard]] bool isCameraNavigating() const {
@@ -185,7 +236,9 @@ namespace lfs::vis {
 
         // Event handlers (called by WindowManager)
         void handleMouseButton(int button, int action, double x, double y);
-        void handleMouseMove(double x, double y);
+        // `motion` is the pointer's relative movement. Mouse look follows it, so
+        // it keeps turning while the locked pointer rests at the window edge.
+        void handleMouseMove(double x, double y, std::optional<glm::dvec2> motion = std::nullopt);
         void handleScroll(double xoff, double yoff);
         // scale: change since the previous pinch update, > 1 zooms in.
         void handlePinch(float scale);
@@ -196,8 +249,40 @@ namespace lfs::vis {
         void handleFileDrop(const std::vector<std::string>& paths);
         void onWindowFocusLost();
         bool focusSelection();
+        // Moves the active viewport to its home.
+        void goHome();
+        // Makes the active viewport's current view its home.
+        void setHome();
+        // Restores the default home of the active viewport and moves there.
+        void resetHome();
 
     private:
+        void handleVrKey(int physical_key, int logical_key, int action, int mods, bool gui_owned);
+        bool vr_viewing_ = false;
+        bool setCameraNavigationModeImpl(CameraNavigationMode mode, bool report_failure, Viewport* target = nullptr);
+        void pauseGamepadNavigation();
+        Viewport& gamepadViewport() const;
+        bool updateGamepadNavigation(float delta_time);
+        void stopGamepadMotion();
+        input::GamepadNavigationSettings gamepad_settings_;
+        std::string gamepad_configuration_error_;
+        input::GamepadNavigationSession gamepad_session_;
+        uint64_t gamepad_click_epoch_ = 0;
+        uint64_t gamepad_dialog_epoch_ = 0;
+        SDL_JoystickID gamepad_profile_device_ = 0;
+        uint64_t gamepad_profile_generation_ = 0;
+        // Remembered like the drag and coast views below: an area/layout change revokes them.
+        ViewId gamepad_view_ = kNoView;
+        ViewId gamepad_motion_view_ = kNoView;
+        bool gamepad_owned_ = false;
+        bool gamepad_frame_demand_ = false;
+        bool gamepad_click_candidate_ = false;
+        glm::dvec2 gamepad_press_pos_{0};
+        core::WalkState walk_state_;
+        ViewId walk_view_ = kNoView;
+        [[nodiscard]] Viewport* walkViewport() const { return rememberedViewport(walk_view_); }
+        void ensureWalkViewport(Viewport& target);
+        core::CapsuleQuery walkQuery() const;
         struct PanelInteractionState {
             SplitViewPanelId panel = SplitViewPanelId::Left;
             Viewport* viewport = nullptr;
@@ -224,15 +309,38 @@ namespace lfs::vis {
         bool isPointerOverBlockingUi(double x, double y) const;
         bool isPointerOverUiHover(double x, double y) const;
         bool shouldCameraHandleInput() const;
+        // A physical movement key whose printed character is a different shortcut
+        // is movement for as long as the camera is accepting movement. Checked
+        // on key events only, against the cached movement bindings.
+        [[nodiscard]] bool physicalMovementConsumesLogicalKey(int physical_key, int logical_key, int mods) const;
+        void armPhysicalMovementKey(int physical_key, bool pressed);
         void selectCameraByUid(int uid, bool toggle_selection);
         void updateCameraSpeed(bool increase);
         void updateZoomSpeed(bool increase);
-        // Wheel zoom by delta notches at the mouse zoom speed.
-        void zoomViewport(Viewport& target_viewport, float delta);
+        // Wheel zoom by delta notches at the mouse zoom speed. With a cursor
+        // (window pixels) orthographic views keep the point under it fixed and
+        // perspective views zoom toward the surface under it. They zoom toward
+        // the view center without a cursor, with zoom toward cursor turned off,
+        // in panorama and split comparison views, and over background in
+        // perspective.
+        void zoomViewport(Viewport& target_viewport, float delta,
+                          std::optional<glm::dvec2> cursor = std::nullopt);
         // Trackpad zoom: a factor above 1 zooms in, independent of the wheel speed.
-        void zoomViewportBy(Viewport& target_viewport, float factor);
-        // Orthographic views zoom by scaling ortho_scale; false for perspective views.
-        bool scaleOrthographicView(Viewport& target_viewport, float factor);
+        void zoomViewportBy(Viewport& target_viewport, float factor,
+                            std::optional<glm::dvec2> cursor = std::nullopt);
+        // World point of the displayed surface under the cursor, from the last
+        // frame's depth; nullopt over background or when depth is unavailable.
+        [[nodiscard]] std::optional<glm::vec3> surfacePointUnderCursor(double x, double y) const;
+        // surfacePointUnderCursor read once per zoom gesture (see ZoomAnchorCache).
+        [[nodiscard]] std::optional<glm::vec3> zoomAnchor(const Viewport& target_viewport, ViewId view,
+                                                          const glm::dvec2& cursor);
+        // Cursor zoom needs a pinhole or orthographic view of the scene itself:
+        // not a panorama, and not a comparison split whose halves show other images.
+        [[nodiscard]] bool zoomTowardCursorApplies(ViewId view) const;
+        // Orthographic views zoom by scaling ortho_scale, shifting the camera so
+        // the point under the cursor stays put; false for perspective views.
+        bool scaleOrthographicView(Viewport& target_viewport, float factor,
+                                   const std::optional<glm::dvec2>& cursor = std::nullopt);
         // Middle-drag style orbit/look by drag pixels, without release momentum.
         void orbitViewport(Viewport& target_viewport, const glm::vec2& drag);
         void publishCameraMove(Viewport* target_viewport = nullptr, bool preserve_gt_comparison = false);
@@ -250,7 +358,14 @@ namespace lfs::vis {
         glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f) const;
         std::pair<glm::vec3, glm::vec3> computePickRay(double x, double y) const;
         input::ToolMode getCurrentToolMode() const;
-        void clearViewportDragState();
+        // Focus loss passes false so a locked look pointer stays where it is.
+        void clearViewportDragState(bool restore_look_pointer = true);
+        // Mouse look in fly and drone mode hides and locks the pointer, so it
+        // never stops at a screen edge; the pointer returns to where it started.
+        void lockLookPointer(double x, double y);
+        void syncLookPointerLock(bool restore_position = true);
+        void cancelValueDrag(bool restore_pointer);
+        void releaseValueDrag(bool restore_pointer);
         void clearWasdMomentumViewport();
         void clearSelectedCameraContextMenuGesture();
         void beginPanDrag(const PanelInteractionState& interaction, int button, double x, double y);
@@ -277,6 +392,7 @@ namespace lfs::vis {
 
         // Tool support
         std::shared_ptr<tools::AlignTool> align_tool_;
+        std::shared_ptr<tools::ScaleDistanceTool> scale_distance_tool_;
         std::shared_ptr<tools::SelectionTool> selection_tool_;
         ToolContext* tool_context_ = nullptr;
         Visualizer* viewer_ = nullptr;
@@ -299,12 +415,20 @@ namespace lfs::vis {
         DragMode drag_mode_ = DragMode::None;
         CameraNavigationMode camera_navigation_mode_ = CameraNavigationMode::Orbit;
         bool camera_view_snap_enabled_ = false;
+        bool zoom_toward_cursor_enabled_ = false;
+        input::ZoomAnchorCache zoom_anchor_cache_;
         TrackpadPreferenceState trackpad_{};
         int trackpad_touches_ = 0;
         int drag_button_ = -1;
         glm::dvec2 last_mouse_pos_{0, 0};
         // Latest pointer position, drag or not; keys target the view under it.
         glm::dvec2 hover_pos_{-1.0, -1.0};
+        glm::dvec2 look_pos_{0, 0};
+        std::optional<glm::vec2> look_pointer_restore_;
+        std::optional<glm::vec2> value_drag_restore_;
+        std::optional<glm::vec2> value_drag_pin_;
+        float value_drag_dx_ = 0.0f;
+        bool value_drag_cancelled_ = false;
         float splitter_start_pos_ = 0.5f;
         double splitter_start_x_ = 0.0;
         std::uint64_t camera_view_epoch_ = 0;
@@ -358,6 +482,11 @@ namespace lfs::vis {
         } pending_camera_context_menu_;
 
         // Key states
+        input::CameraBrowseRepeat camera_browse_repeat_;
+        int camera_browse_repeat_modifiers_ = 0;
+        bool advanceCameraView(int delta);
+        void updateCameraBrowseRepeat();
+
         bool key_ctrl_pressed_ = false;
         bool key_alt_pressed_ = false;
         // Non-modifier keys currently held in press order (logical keycodes).

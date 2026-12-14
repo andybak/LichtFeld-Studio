@@ -18,6 +18,7 @@ namespace lfs::vis {
           eval_ssim(store_, Field::EvalSsim, "eval_ssim", std::optional<float>{}),
           eval_lpips(store_, Field::EvalLpips, "eval_lpips", std::optional<float>{}),
           scene_generation(store_, Field::SceneGeneration, "scene_generation", 0),
+          stored_session_generation(store_, Field::StoredSessionGeneration, "stored_session_generation", 0),
           selection_generation(store_, Field::SelectionGeneration, "selection_generation", 0),
           mode_text(store_, Field::ModeText, "mode_text", std::string{}),
           camera_metrics(store_, Field::CameraMetricsValue, "camera_metrics", std::optional<CameraMetrics>{}),
@@ -47,6 +48,10 @@ namespace lfs::vis {
                                Field::SplatSimplifyStateValue,
                                "splat_simplify_state",
                                TaskProgressState{}),
+          camera_selection_state(store_,
+                                 Field::CameraSelectionStateValue,
+                                 "camera_selection_state",
+                                 TaskProgressState{}),
           scripts_generation(store_, Field::ScriptsGeneration, "scripts_generation", 0),
           language_generation(store_, Field::LanguageGeneration, "language_generation", 0),
           render_settings_generation(store_, Field::RenderSettingsGeneration, "render_settings_generation", 0),
@@ -55,7 +60,9 @@ namespace lfs::vis {
           depth_window_draw_generation(store_, Field::DepthWindowDrawGeneration, "depth_window_draw_generation", 0),
           depth_window_draw_commit(store_, Field::DepthWindowDrawCommitValue, "depth_window_draw_commit", AppStore::DepthWindowDrawCommit{}),
           viewer_backend(store_, Field::ViewerBackendValue, "viewer_backend", std::nullopt),
-          align_state_generation(store_, Field::AlignStateGeneration, "align_state_generation", 0) {}
+          align_state_generation(store_, Field::AlignStateGeneration, "align_state_generation", 0),
+          scale_distance_state_generation(store_, Field::ScaleDistanceStateGeneration, "scale_distance_state_generation", 0),
+          vr_state(store_, Field::VrStateValue, "vr_state", VrState{}) {}
 
     AppStore& app_store() {
         // Subscription tokens can outlive static destruction across module boundaries.
@@ -65,6 +72,11 @@ namespace lfs::vis {
 
     void publish_align_state_generation() {
         auto& signal = app_store().align_state_generation;
+        signal.set(signal.get() + 1);
+    }
+
+    void publish_scale_distance_state_generation() {
+        auto& signal = app_store().scale_distance_state_generation;
         signal.set(signal.get() + 1);
     }
 

@@ -5,21 +5,28 @@
 #include "app/converter.hpp"
 #include "app/converter_output_paths.hpp"
 #include "app/converter_overwrite.hpp"
+#include "app/headless_run_coordinator.hpp"
 #include "app/terminal_progress_bar.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/error.hpp"
 #include "core/host_metrics.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
 #include "core/splat_data.hpp"
+#include "core/splat_data_transform.hpp"
+#include "io/argument_parser.hpp"
+#include "io/atomic_output.hpp"
+#include "io/collision_export.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/rad.hpp"
 #include "io/formats/ssog.hpp"
 #include "io/loader.hpp"
 #include "io/ply_to_rad_lod.hpp"
 #include "io/project_document.hpp"
+#include "io/project_operations.hpp"
 #include "rendering/mesh2splat.hpp"
 #include <algorithm>
 #include <cctype>
@@ -56,21 +63,21 @@ namespace lfs::app {
             std::vector<std::filesystem::path> files;
             if (&valid_extensions[0] == &CONVERT_EXTENSIONS[0] && lfs::io::is_ssog_path(path))
                 return {path};
-            if (std::filesystem::is_directory(path)) {
-                for (const auto& entry : std::filesystem::directory_iterator(path)) {
+            if (lfs::core::native_fs::is_directory(path)) {
+                for (const auto& entry : lfs::core::native_fs::directory_iterator(path)) {
                     if (&valid_extensions[0] == &CONVERT_EXTENSIONS[0] && lfs::io::is_ssog_path(entry.path())) {
-                        files.push_back(entry.path());
+                        files.push_back(lfs::core::native_fs::entry_path(path, entry.path()));
                         continue;
                     }
-                    if (!entry.is_regular_file())
+                    if (!lfs::core::native_fs::entry_is_regular_file(path, entry))
                         continue;
-                    auto ext = entry.path().extension().string();
+                    auto ext = lfs::core::path_to_utf8(entry.path().extension());
                     std::transform(ext.begin(), ext.end(), ext.begin(), [](const unsigned char c) {
                         return static_cast<char>(std::tolower(c));
                     });
                     for (const auto* valid : valid_extensions) {
                         if (ext == valid) {
-                            files.push_back(entry.path());
+                            files.push_back(lfs::core::native_fs::entry_path(path, entry.path()));
                             break;
                         }
                     }
@@ -158,7 +165,7 @@ namespace lfs::app {
         }
 
         bool isPlyExtension(const std::filesystem::path& path) {
-            auto ext = path.extension().string();
+            auto ext = lfs::core::path_to_utf8(path.extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), [](const unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
@@ -166,7 +173,7 @@ namespace lfs::app {
         }
 
         bool isRadExtension(const std::filesystem::path& path) {
-            auto ext = path.extension().string();
+            auto ext = lfs::core::path_to_utf8(path.extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), [](const unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
@@ -174,7 +181,7 @@ namespace lfs::app {
         }
 
         bool isResumeExtension(const std::filesystem::path& path) {
-            auto ext = path.extension().string();
+            auto ext = lfs::core::path_to_utf8(path.extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), [](const unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
@@ -182,7 +189,7 @@ namespace lfs::app {
         }
 
         bool isLichtExtension(const std::filesystem::path& path) {
-            auto ext = path.extension().string();
+            auto ext = lfs::core::path_to_utf8(path.extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), [](const unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
@@ -237,8 +244,14 @@ namespace lfs::app {
                 lfs::io::project::ProjectDocumentOpenOptions options;
                 options.defer_geometry_payloads = true;
                 if (auto document = lfs::io::project::ProjectDocument::open(input, options)) {
+                    // Training facts only describe an export made of the bound checkpoint alone.
                     const auto bound = document->bound_checkpoint_uuid();
-                    if (bound && *bound && document->splat_uuids().empty()) {
+                    const auto nodes = document->scene_graph().nodes();
+                    const bool checkpoint_only =
+                        nodes && std::ranges::count_if(*nodes, [](const auto& node) {
+                                     return node.type == "splat" && node.payload.has_value();
+                                 }) == 1;
+                    if (bound && *bound && checkpoint_only) {
                         if (const auto* checkpoint = document->find_checkpoint(**bound)) {
                             fill_stamp_from_checkpoint_stream(stamp, *checkpoint);
                         }
@@ -248,82 +261,23 @@ namespace lfs::app {
             return stamp;
         }
 
+        // .licht inputs share the closed-project export materialization, so
+        // every output format uses the same materialization as export_project_as.
         bool loadSplatFromLichtProject(
             const std::filesystem::path& input,
+            const param::OutputFormat format,
             std::shared_ptr<SplatData>& splat) {
-            auto document = lfs::io::project::ProjectDocument::open(input);
-            if (!document) {
-                LOG_ERROR("Failed to open project: {}", lfs::format_for_developer(document.error()));
-                std::println(stderr, "  Error: {}", document.error().user_message());
+            auto scene = lfs::io::project::load_project_splats(
+                input, format == param::OutputFormat::RAD);
+            if (!scene) {
+                LOG_ERROR("Failed to load project splats: {}",
+                          lfs::format_for_developer(scene.error()));
+                std::println(stderr, "  Error: {}", scene.error().user_message());
                 return false;
             }
-
-            const auto bound = document->bound_checkpoint_uuid();
-            if (!bound) {
-                LOG_ERROR("Failed to resolve project training checkpoint: {}",
-                          lfs::format_for_developer(bound.error()));
-                return false;
-            }
-            const auto splats = document->splat_uuids();
-            const auto model_count = (bound->has_value() ? 1u : 0u) + splats.size();
-            if (model_count == 0) {
-                LOG_ERROR("Project contains no splat model: {}", path_to_utf8(input));
-                std::println(stderr, "  Error: project contains no splat model");
-                return false;
-            }
-            if (model_count > 1) {
-                LOG_ERROR("Project contains multiple splat models ({} checkpoint(s), {} splat(s)): {}",
-                          bound->has_value() ? 1 : 0, splats.size(), path_to_utf8(input));
-                std::println(stderr,
-                             "  Error: project contains {} checkpoint model(s) and {} splat model(s); export from the LichtFeld Studio GUI instead",
-                             bound->has_value() ? 1 : 0, splats.size());
-                return false;
-            }
-
-            if (bound->has_value()) {
-                const auto* checkpoint = document->find_checkpoint(**bound);
-                if (!checkpoint) {
-                    LOG_ERROR("Project checkpoint handle disappeared: {}", path_to_utf8(input));
-                    std::println(stderr, "  Error: project checkpoint handle disappeared");
-                    return false;
-                }
-
-                std::optional<core::CheckpointSplatDataLoadResult> loaded;
-                auto visited = checkpoint->visit_stream(
-                    [&](std::istream& stream, const std::uint64_t bytes) -> lfs::Result<void> {
-                        loaded = core::load_checkpoint_splat_data(stream, bytes, {});
-                        return {};
-                    });
-                if (!visited) {
-                    LOG_ERROR("Failed to stream project checkpoint: {}",
-                              lfs::format_for_developer(visited.error()));
-                    std::println(stderr, "  Error: {}", visited.error().user_message());
-                    return false;
-                }
-                if (!loaded || !*loaded) {
-                    const auto message = loaded ? loaded->error() : "checkpoint visitor did not run";
-                    LOG_ERROR("Failed to load project checkpoint: {}", message);
-                    std::println(stderr, "  Error: {}", message);
-                    return false;
-                }
-                splat = std::make_shared<SplatData>(std::move(**loaded));
-                return true;
-            }
-
-            const auto* splat_chapter = document->find_splat(splats.front());
-            if (!splat_chapter) {
-                LOG_ERROR("Project splat handle disappeared: {}", path_to_utf8(input));
-                std::println(stderr, "  Error: project splat handle disappeared");
-                return false;
-            }
-            auto hydrated = splat_chapter->hydrate({});
-            if (!hydrated) {
-                LOG_ERROR("Failed to load project splat: {}",
-                          lfs::format_for_developer(hydrated.error()));
-                std::println(stderr, "  Error: {}", hydrated.error().user_message());
-                return false;
-            }
-            splat = std::shared_ptr<SplatData>(std::move(*hydrated));
+            if (scene->node_count > 1)
+                std::println("  Merged {} visible splat nodes", scene->node_count);
+            splat = std::move(scene->splats);
             return true;
         }
 
@@ -451,12 +405,12 @@ namespace lfs::app {
 
             std::shared_ptr<SplatData> splat;
             if (isLichtExtension(input)) {
-                if (!loadSplatFromLichtProject(input, splat)) {
+                if (!loadSplatFromLichtProject(input, params.format, splat)) {
                     return false;
                 }
             } else {
                 const auto loader = lfs::io::Loader::create();
-                auto load_result = loader->load(input);
+                auto load_result = loader->load(input, {.full_detail = true});
                 if (!load_result) {
                     LOG_ERROR("Load failed: {}", load_result.error().format());
                     std::println(stderr, "  Error: {}", load_result.error().message);
@@ -472,6 +426,16 @@ namespace lfs::app {
 
                 splat = std::move(*splat_ptr);
             }
+            if (params.format != param::OutputFormat::RAD && splat->lod_tree && splat->lod_tree->has_tree()) {
+                auto leaves = lfs::core::extract_lod_leaves(*splat);
+                if (!leaves) {
+                    std::println(stderr, "  Error: {}", leaves.error().user_message());
+                    return false;
+                }
+                splat = std::make_shared<SplatData>(std::move(*leaves));
+            }
+            if (auto without_noise = lfs::core::without_noise_infill(*splat))
+                splat = std::make_shared<SplatData>(std::move(*without_noise));
             std::println("  Loaded {} gaussians, SH degree {}", splat->size(), splat->get_max_sh_degree());
 
             if (params.sh_degree >= 0 && params.sh_degree != splat->get_max_sh_degree()) {
@@ -580,7 +544,7 @@ namespace lfs::app {
             }
             const auto output = generate_converter_output_path(input, output_template, params.format, "_converted");
 
-            if (std::filesystem::exists(output) && !overwrite_all && !params.overwrite) {
+            if (lfs::core::native_fs::exists(output) && !overwrite_all && !params.overwrite) {
                 const auto choice = ask_overwrite(output, std::cin, std::cout);
                 if (choice == OverwriteChoice::NO) {
                     std::println("  Skipped");
@@ -621,7 +585,7 @@ namespace lfs::app {
 
             bool skip = false;
             for (const auto& output : outputs) {
-                if (std::filesystem::exists(output.path) && !overwrite_all && !params.overwrite) {
+                if (lfs::core::native_fs::exists(output.path) && !overwrite_all && !params.overwrite) {
                     const auto choice = ask_overwrite(output.path, std::cin, std::cout);
                     if (choice == OverwriteChoice::NO) {
                         skip = true;
@@ -649,4 +613,43 @@ namespace lfs::app {
         return failed > 0 ? 1 : 0;
     }
 
+    int run_voxelizer(const io::args::VoxelizeMode& options) {
+        HeadlessRunCoordinator run;
+        try {
+            options.settings.validate();
+            const auto binary = std::filesystem::path(options.output_path).replace_extension(".bin");
+            std::filesystem::path existing;
+            for (const auto& target : {options.output_path, binary}) {
+                std::error_code ec;
+                if (target == options.input_path || core::native_fs::equivalent(target, options.input_path, ec))
+                    throw std::invalid_argument("Voxel output must not replace the input splat file");
+                if (core::native_fs::exists(target)) {
+                    if (!core::native_fs::is_regular_file(target))
+                        throw std::invalid_argument("Not a regular output file: " + core::path_to_utf8(target));
+                    existing = target;
+                }
+            }
+            if (!options.overwrite && !existing.empty()) {
+                std::println("Both {} and {} will be replaced.", core::path_to_utf8(options.output_path),
+                             core::path_to_utf8(binary));
+                if (ask_overwrite(existing, std::cin, std::cout) == OverwriteChoice::NO)
+                    return 0;
+            }
+            TerminalProgressBar bar("Voxelize");
+            const auto stop = run.stop_token();
+            const auto progress = std::bind_front(&TerminalProgressBar::report, &bar);
+            auto source = io::loadCollisionSource(options.input_path, stop, io::scale_export_progress(progress, 0, .2f));
+            auto volume = core::generateCollision(source, options.settings, stop, io::scale_export_progress(progress, .2f, .8f), {}, io::checkCollisionExportMixedBlocks);
+            source = {};
+            io::exportCollision(volume, options.output_path, glm::mat4(1), stop, io::scale_export_progress(progress, .8f, 1));
+            bar.complete();
+            std::println("Saved {} occupied voxels, cell size {} scene units: {}", volume.occupied_count,
+                         volume.settings.voxel_size, core::path_to_utf8(options.output_path));
+            return 0;
+        } catch (const std::exception& error) {
+            LOG_ERROR("Voxelization failed: {}", error.what());
+            std::println(stderr, "Voxelization failed: {}", error.what());
+            return run.interrupted() ? run.interrupted_exit_code() : 1;
+        }
+    }
 } // namespace lfs::app

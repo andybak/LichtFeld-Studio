@@ -6,7 +6,9 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
+#include "core/image_sharpen.hpp"
 #include "core/mesh2splat.hpp"
+#include "core/path_utils.hpp"
 #include "core/training_backend.hpp"
 
 #include <algorithm>
@@ -96,6 +98,30 @@ namespace lfs::core {
             Sixteen,
             Float,
         };
+
+        // Pixel sets scored with an evaluation mask: the mask, every valid pixel, the valid pixels outside the mask.
+        enum class EvalPixelSet : uint8_t {
+            Mask,
+            Unmasked,
+            Inverted,
+        };
+        inline constexpr std::array kEvalPixelSets{EvalPixelSet::Mask, EvalPixelSet::Unmasked, EvalPixelSet::Inverted};
+
+        // Mesh2Splat allocates resolution^2 * 6 output splats up front: 2048 is already a 2.4 GB buffer.
+        inline constexpr int kMaxInitMeshResolution = 2048;
+
+        // The set's name in eval_mask_report.
+        [[nodiscard]] inline constexpr std::string_view eval_pixel_set_name(const EvalPixelSet set) noexcept {
+            switch (set) {
+            case EvalPixelSet::Mask:
+                return "mask";
+            case EvalPixelSet::Unmasked:
+                return "unmasked";
+            case EvalPixelSet::Inverted:
+                return "inverted";
+            }
+            return "mask";
+        }
 
         [[nodiscard]] inline constexpr std::string_view eval_bit_depth_name(const EvalBitDepth depth) noexcept {
             switch (depth) {
@@ -201,7 +227,7 @@ namespace lfs::core {
         [[nodiscard]] inline std::filesystem::path default_dataset_output_path(
             const std::filesystem::path& dataset_path) {
             auto base_path = dataset_path;
-            auto ext = dataset_path.extension().string();
+            auto ext = lfs::core::path_to_utf8(dataset_path.extension());
             std::transform(ext.begin(), ext.end(), ext.begin(), [](const unsigned char c) {
                 return static_cast<char>(std::tolower(c));
             });
@@ -244,16 +270,29 @@ namespace lfs::core {
             size_t sh_degree_interval = 1'000;
             float means_lr = 0.000016f;
             float means_lr_end = 0.00000016f;
+            // Bound of the per-step ray-depth move (fraction of the distance to the observing cameras),
+            // decaying with the position learning rate; 0 turns it off.
+            float ray_depth_lr = 0.01f;
             float shs_lr = 0.0025f;
             float opacity_lr = 0.025f;
             float scaling_lr = 0.005f;
             float late_lr_anneal = 1.0f;
             float scaling_lr_end = 0.005f;
             float rotation_lr = 0.001f;
-            // Adam and refinement signals only; strategy noise, decay, and resets remain crop-unaware.
+            // With an active crop box: Adam steps and refine scores of splats that no camera sees
+            // inside, in front of or behind the box. Strategy noise, decay and resets are unscaled.
             float cropbox_lr_scale = 0.1f;
             float cropbox_loss_weight = 0.1f;
+            // With an active crop box: share of new splats placed inside it (0..1). 0 = auto: growth
+            // follows the ROI-weighted error with no fixed split.
+            float cropbox_growth_inside = 0.0f;
+            // With an active crop box: the splats outside it are removed when training completes and left out
+            // of every export. A stopped run keeps them so it can resume.
+            bool crop_to_cropbox = false;
             float lambda_dssim = 0.2f;
+            // SteadySplats Eq. 7: weighted RGB squared distance to each pixel's expected render color.
+            float color_variance_weight = 0.0f;
+            size_t color_variance_warmup_iters = 0;
             float min_opacity = 0.005f;
             size_t refine_every = 100;
             size_t start_refine = 500;
@@ -275,16 +314,18 @@ namespace lfs::core {
             float init_scaling = 0.1f;
             int max_cap = 1000000;
 
-            std::vector<size_t> eval_steps = {7'000, 30'000};  // Steps to evaluate the model
-            std::vector<size_t> save_steps = {7'000, 30'000};  // Steps at which to save the project (project.licht)
+            std::vector<size_t> eval_steps = {7'000, 30'000}; // Steps to evaluate the model
+            std::vector<size_t> save_steps = {7'000, 30'000}; // Steps at which to save the project (project.licht)
+            bool keep_all_checkpoints = false;
             bool bg_modulation = false;                        // Enable sinusoidal background modulation
             bool enable_eval = false;                          // Only evaluate when explicitly enabled
             bool eval_all = false;                             // Train on every image and evaluate all of them
             bool eval_flip = false;                            // Also compute FLIP and save its error maps
+            bool eval_green_infill = false;                    // Also score with opaque green filling the inside of a mesh, see eval_green_infill_mesh
             EvalSpace eval_space = EvalSpace::Distorted;       // Reference image space used for evaluation
             EvalBitDepth eval_bit_depth = EvalBitDepth::Auto;  // Grid the render is quantized to for evaluation
             std::string eval_mask = "";                        // Mesh path, bbox:..., cropbox, masks:<folder>, depth:near,far, points:radius,close or points:<file>; empty disables
-            bool eval_mask_invert = false;                     // Score the pixels outside the evaluation mask instead
+            std::string eval_mask_report = "";                 // Pixel sets scored with the mask, comma list of mask, unmasked and inverted; the first is the headline. Empty: the mask
             float eval_mask_opacity = 0.85f;                   // Rendered opacity a pixel needs to count as covered by a splat mask
             bool enable_save_eval_images = true;               // Save during evaluation images
             bool headless = false;                             // Disable visualization during training
@@ -345,6 +386,15 @@ namespace lfs::core {
                 return use_ppisp || use_exposure_correction;
             }
 
+            // Refines every training camera's pose with the model (training/components/camera_pose_refinement.hpp).
+            bool pose_opt = false;
+
+            // Aligns each training photo to the render with a smooth per-photo displacement field before the loss
+            // (training/components/calibration_correction.hpp), from calibration_correction_start_iteration() on.
+            bool calibration_correction = true;
+            static constexpr int CALIBRATION_CORRECTION_START_ITER = 1000;
+            [[nodiscard]] int calibration_correction_start_iteration() const;
+
             // PPISP (Physically-Plausible ISP) parameters
             bool use_ppisp = false;
             bool ppisp_exposure_from_exif = true;
@@ -368,7 +418,6 @@ namespace lfs::core {
             float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
 
             // MRNF strategy specific parameters
-            float growth_grad_threshold = 0.003f;
             float grow_fraction = 0.07f;
             size_t grow_until_iter = 15000;
             float opacity_decay = 0.004f;
@@ -390,11 +439,31 @@ namespace lfs::core {
             float init_origin_y = 0.0f;
             float init_origin_z = 0.0f;
 
-            // Sparsity optimization parameters
+            // Mesh2Splat raster resolution when the init file is a mesh
+            int init_mesh_resolution = Mesh2SplatOptions{}.resolution_target;
+
+            // Noise guided splatting: a closed mesh whose interior opaque noise fills, re-coloured every step; empty: off
+            std::string noise_infill_mesh = "";
+
+            // POPSpa post-training sparsification
             bool enable_sparsity = false;
-            int sparsify_steps = 15000;
-            float init_rho = 0.0005f;
-            float prune_ratio = 0.6f;
+            int popspa_target_count = 256000;
+            int popspa_first_prune_count = 0;
+            int popspa_sparsify_steps = 5000;
+            int popspa_refine_steps = 5000;
+            int popspa_projection_interval = 50;
+            int popspa_seed = 42;
+            float popspa_rho = 0.0005f;
+            float popspa_erank_weight = 0.01f;
+            float popspa_thin_scale_weight = 1.0f;
+            float popspa_erank_epsilon = 1e-7f;
+            float popspa_means_lr = 1.6e-6f;
+            float popspa_scales_lr = 0.005f;
+            float popspa_opacities_lr = 0.05f;
+            float popspa_quaternions_lr = 0.001f;
+            float popspa_sh0_lr = 0.0025f;
+            float popspa_shn_lr = 0.000125f;
+            float popspa_ssim_weight = 0.2f;
 
             // Perf / profiling instruments (CLI-only; no env toggles)
             bool perf_bench = false;     // --perf-bench → write perf_bench.json
@@ -405,9 +474,11 @@ namespace lfs::core {
             std::string config_file = "";
 
             void scale_steps(float ratio);
+            [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
             [[nodiscard]] int resolved_total_iterations() const;
+            [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;
             [[nodiscard]] float scale_reg_at(int iter) const;
             void resolve_mrnf_capacity_defaults();
@@ -416,6 +487,8 @@ namespace lfs::core {
             [[nodiscard]] int resolved_ppisp_controller_activation_step(int total_iterations) const;
 
             nlohmann::json to_json() const;
+            // Reads stored parameters: a key left out takes the strategy's default, except that calibration
+            // correction stays off, since such parameters were saved before the option existed.
             static OptimizationParameters from_json(const nlohmann::json& j);
 
             // Compatibility storage remains gut until all legacy writers migrate.
@@ -457,8 +530,18 @@ namespace lfs::core {
         [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_points_file(std::string_view spec);
         // The PLY of a splat:<file> spec, whose rendered coverage selects the evaluated pixels.
         [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_splat_file(std::string_view spec);
+        inline constexpr std::string_view kEvalGreenInfillNeedsMesh =
+            "--eval-green-infill needs a mesh: add --noise-infill-mesh <file> or --eval-mask mesh:<file>";
+        // The mesh file of a spec that names one; nothing for the other sources.
+        [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_mask_mesh_file(std::string_view spec);
+        // The mesh whose inside the green infill of an evaluation fills: noise_infill_mesh, else the eval_mask mesh.
+        [[nodiscard]] LFS_CORE_API std::optional<std::string_view> eval_green_infill_mesh(const OptimizationParameters& params);
         [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 6>> parse_eval_mask_box(std::string_view spec);
+        // Three finite numbers rx,ry,rz, as --cropbox-rotation takes them.
+        [[nodiscard]] LFS_CORE_API std::optional<std::array<float, 3>> parse_cropbox_rotation(std::string_view spec);
         [[nodiscard]] LFS_CORE_API std::string normalize_eval_mask(std::string_view spec);
+        // The sets of an eval_mask_report list in order, the first being the headline set; empty for an empty list.
+        [[nodiscard]] LFS_CORE_API lfs::Result<std::vector<EvalPixelSet>> parse_eval_pixel_sets(std::string_view list);
 
         struct LFS_CORE_API LoadingParams {
             bool use_cpu_memory = true;
@@ -467,6 +550,8 @@ namespace lfs::core {
             bool print_cache_status = true;
             int print_status_freq_num = 500; // every print_status_freq_num calls for load print cache status
             bool use_16bit_color = false;
+            // Training images only; evaluation and the GT view load the photos unchanged.
+            SharpenParams sharpen;
             nlohmann::json to_json() const;
             static LoadingParams from_json(const nlohmann::json& j);
         };
@@ -474,7 +559,7 @@ namespace lfs::core {
         struct LFS_CORE_API DatasetConfig {
             std::filesystem::path data_path = "";
             std::filesystem::path output_path = "";
-            // True when -o/--output-path was given on this process's command line.
+            // True when an output path was explicitly supplied by CLI or runtime API.
             // Runtime-only: to_json, from_json, and PRMS dataset_json omit it.
             bool output_path_explicit = false;
             std::string output_name = "";
@@ -571,6 +656,13 @@ namespace lfs::core {
             // Optional splat file for initialization (.ply, .sog, .spz, .usd, .usda, .usdc, .usdz, .resume)
             std::optional<std::string> init_path = std::nullopt;
 
+            // Region of interest: an enabled crop box on the training model, min x, y, z then max x, y, z in the
+            // dataset's coordinates. --cropbox-loss-weight and --cropbox-lr-scale set how much the rest still counts.
+            std::optional<std::array<float, 6>> cropbox = std::nullopt;
+            // Turns the --cropbox box about its centre by X, Y, Z degrees about the dataset's axes, as Rx * Ry * Rz.
+            // Unset keeps the box axis-aligned with its corners stored as given.
+            std::optional<std::array<float, 3>> cropbox_rotation = std::nullopt;
+
             // Optional trained splats to append to the training model before optimizer initialization
             std::vector<std::filesystem::path> add_splat_paths;
             std::vector<bool> add_splat_freeze;
@@ -595,9 +687,12 @@ namespace lfs::core {
             std::optional<std::filesystem::path> dataset_project = std::nullopt;
 
             // Headless/integration-test trigger for the production training
-            // snapshot path. Empty unless the user passed --save-project-path;
-            // the trainer then falls back to the bound project destination.
-            std::optional<size_t> save_project_at_iteration = std::nullopt;
+            // snapshot path, at each of these sorted iterations. Empty
+            // save_project_path saves into the bound project destination.
+            // Several iterations require a save_project_path; each is then a
+            // standalone <stem>_<iter>.licht holding only that iteration's
+            // checkpoint.
+            std::vector<size_t> save_project_at_iteration;
             std::filesystem::path save_project_path;
 
             // Headless camera-path -> video render mode (see --render-camera-path)
@@ -715,6 +810,19 @@ namespace lfs::core {
             bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
         };
 
+        // Parameters for the compare command
+        struct LFS_CORE_API CompareParameters {
+            std::filesystem::path reference_path; // An image, a folder of images or a COLMAP dataset folder
+            std::filesystem::path test_path;      // The same kind as reference_path
+            std::filesystem::path output_path;
+            std::filesystem::path colmap_path; // Cameras of a reference folder that is no COLMAP dataset
+            // The eval_* options and enable_save_eval_images as in training; undistort says that test images
+            // without cameras of their own were rendered with the undistorted reference cameras. The test images
+            // are scored as given, without calibration correction's aligned scores.
+            OptimizationParameters evaluation{.enable_save_eval_images = false, .calibration_correction = false};
+            bool no_download = false;
+        };
+
         enum class PreprocessOutputMode { Depth,
                                           Normals,
                                           Both };
@@ -732,7 +840,7 @@ namespace lfs::core {
             int max_side = 518;
             std::int64_t num_tokens = 1800;
             int threads = 0;
-            int png_compression = 1;
+            int png_compression = 6;
             int bit_depth = 16;
             bool overwrite = false;
             bool no_download = false;
@@ -740,6 +848,44 @@ namespace lfs::core {
             std::vector<std::filesystem::path> image_paths; // Empty = scan images_folder
             std::string depth_folder = "depth";
             std::string normals_folder = "normals";
+        };
+
+        // Parameters for an individual batch training job
+        struct LFS_CORE_API BatchJobItem {
+            std::filesystem::path dataset_path;
+            std::string name;                                 // Friendly name; defaults to stem of dataset_path
+            std::filesystem::path output_path;                // Explicit output directory
+            std::vector<std::string> extra_args;              // Extra CLI args for this specific job
+            std::optional<std::filesystem::path> config_file; // Optional per-job JSON config
+        };
+
+        // Parameters for the batch-train command
+        struct LFS_CORE_API BatchTrainingParameters {
+            std::vector<std::filesystem::path> input_paths; // Folders to scan, dataset paths, or manifest JSONs
+            std::filesystem::path output_dir;               // Base output directory
+            std::filesystem::path config_file;              // Path to batch manifest JSON
+            std::vector<BatchJobItem> jobs;                 // Explicit jobs
+            std::vector<std::string> shared_args;           // Command-line training flags passed to all jobs
+            bool recursive = false;                         // Recursively scan directories for datasets
+            bool continue_on_failure = true;                // Keep running subsequent jobs on failure
+            bool dry_run = false;                           // Inspect resolved jobs without running
+            int timeout_minutes = 0;                        // Timeout per job in minutes (0 = disabled)
+            std::filesystem::path summary_file;             // Path for batch_summary.json
+            std::filesystem::path report_file;              // Path for batch_report.txt
+            std::string log_level = "info";
+        };
+
+        struct VideoMaskParameters {
+            std::filesystem::path input_path, output_path, model_path;
+            std::vector<std::array<float, 3>> points;
+            std::optional<std::array<float, 4>> box;
+            std::array<double, 4> circle{0.5, 0.5, 0.0, 0.0};
+            int seed_frame = 0;
+            double fps = 1.0, start_time = 0.0, end_time = -1.0;
+            float fisheye_fov = 200, view_fov = 160;
+            int dilation = 12;
+            bool recenter = false, require_operator = false;
+            bool overwrite = false, no_download = false, download_only = false;
         };
 
         // Modern C++23 functions returning expected values
@@ -750,6 +896,9 @@ namespace lfs::core {
         LFS_CORE_API std::expected<TrainingParameters, lfs::Error> read_training_parameters_from_json(
             const std::filesystem::path& path,
             const TrainingParameters& defaults = {});
+        LFS_CORE_API std::expected<BatchTrainingParameters, lfs::Error> read_batch_training_parameters_from_json(
+            const std::filesystem::path& path,
+            const BatchTrainingParameters& defaults = {});
 
         // Save training parameters to JSON
         LFS_CORE_API std::expected<void, std::string> save_training_parameters_to_json(

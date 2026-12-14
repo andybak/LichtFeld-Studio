@@ -48,13 +48,13 @@ namespace lfs::vis {
         lfs::Result<FrameDiagnostics> frameDiagnostics(RenderTargetId) const;
         void setLodSettings(size_t pool_splats, float vram_fraction, uint32_t fade_frames);
         static bool supportsSelection(const core::SplatData&, const SceneRenderer::SelectionMaskRequest&);
-        lfs::Result<core::Tensor> buildSelectionMask(MetalViewportPresentation&, const core::SplatData&, const SceneRenderer::SelectionMaskRequest&);
+        lfs::Result<core::Tensor> buildSelectionMask(MetalViewportPresentation&, const core::SplatData&, const SceneRenderer::SelectionMaskRequest&, bool content_changed = false);
         static bool supportsPoints(const PointSceneRenderer::RenderRequest&);
         lfs::Result<PointSceneRenderer::RenderResult> renderPoints(
             MetalViewportPresentation&, const PointSceneRenderer::RenderRequest&, RenderTargetId);
         lfs::Result<SceneRenderer::RenderResult> render(
             MetalViewportPresentation&, const core::SplatData&, const rendering::ViewportRenderRequest&,
-            RenderTargetId, bool expected_depth = false, bool wait_for_pages = false);
+            RenderTargetId, bool expected_depth = false, bool wait_for_pages = false, bool content_changed = false);
         glm::ivec2 size(RenderTargetId) const;
 #ifndef LFS_GRAPHICS_VULKAN
         // Copies the latest output into contiguous [H,W,4] UInt8 color and
@@ -71,8 +71,11 @@ namespace lfs::vis {
         lfs::Result<float> readDepth(const SceneRenderer::DepthSampleRequest&) const;
         // Ticket storage retains GPU staging, never a host destination after abandon.
         static bool nativeTicket(uint64_t ticket) { return (ticket >> 63) != 0; }
+        // Color copies source rows [source_y, source_y + source_height) to (x, y);
+        // 0 height reads through the last row. Depth always copies the whole image.
         lfs::Result<uint64_t> submitReadback(RenderTargetId,
-                                             core::Tensor&, int x, int y, bool depth) const;
+                                             core::Tensor&, int x, int y, bool depth,
+                                             int source_y = 0, int source_height = 0) const;
         lfs::Result<SceneRenderer::ReadbackTicketStatus> pollReadback(uint64_t, bool wait) const;
         void abandonReadback(uint64_t) const;
         size_t outstandingReadbacks() const;

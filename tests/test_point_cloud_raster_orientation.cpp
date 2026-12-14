@@ -13,12 +13,14 @@
 #include <array>
 #include <cmath>
 #include <cuda_runtime.h>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace {
 
@@ -131,6 +133,125 @@ namespace {
                                                                                                                               : "Equirectangular";
             return std::string(name) + (transparent ? "Rgba" : "Rgb");
         });
+
+    // The kernel under test is CUDA's, so pin the CUDA backend like the orientation tests.
+    class PointCloudRasterTest : public lfs::test::CudaBackendTest {};
+
+    // Catches a CUDA point-cloud render (video export, Python rendering) that ignores a crop polygon or crops by its
+    // bounds: of an L outline only the point in its arm stays; the points in its notch and past its slab go.
+    TEST_F(PointCloudRasterTest, CropPolygonKeepsOnlyPointsInsideThePrism) {
+        constexpr int width = 64;
+        constexpr int height = 32;
+        // Red in the bottom arm, green in the notch, blue over the upper arm but past the slab.
+        auto positions = Tensor::from_vector({0.5f, -0.5f, -5.0f, 0.5f, 0.5f, -5.0f, -0.5f, 0.5f, -8.0f}, {3, 3}, Device::CUDA);
+        auto colors = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f}, {3, 3}, Device::CUDA);
+        const std::vector<glm::vec2> outline{{-1.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 1.0f}, {-1.0f, 1.0f}};
+        const glm::mat4 view(1.0f);
+        const auto projection = lfs::rendering::createProjectionMatrix({width, height}, 60.0f, false, 1.0f, 0.1f, 100.0f);
+        const auto seen = [&](const bool inverse) {
+            auto image = Tensor::empty({3, height, width}, Device::CUDA);
+            auto depth = Tensor::empty({1, height, width}, Device::CUDA);
+            lfs::rendering::pcraster::LaunchParams params{};
+            params.positions = positions.ptr<float>();
+            params.colors = colors.ptr<float>();
+            params.n_points = 3;
+            std::copy_n(glm::value_ptr(view), 16, params.view);
+            std::copy_n(glm::value_ptr(projection), 16, params.view_proj);
+            params.has_crop_polygon = true;
+            // The prism sits at z = -5 with |z| <= 1.
+            std::copy_n(glm::value_ptr(glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 5.0f))), 16,
+                        params.crop_polygon.to_local);
+            for (size_t i = 0; i < outline.size(); ++i) {
+                params.crop_polygon.vertices[2 * i] = outline[i].x;
+                params.crop_polygon.vertices[2 * i + 1] = outline[i].y;
+            }
+            params.crop_polygon.count = static_cast<int>(outline.size());
+            params.crop_polygon.half_depth = 1.0f;
+            params.crop_polygon.inverse = inverse;
+            params.width = width;
+            params.height = height;
+            params.channels = 3;
+            params.focal_y = height / 2.0f;
+            params.voxel_size = 0.05f;
+            params.scaling_modifier = 1.0f;
+            params.far_plane = 100.0f;
+            params.bg_a = 1.0f;
+            params.image = image.ptr<float>();
+            params.depth = depth.ptr<float>();
+            params.stream = image.stream();
+            EXPECT_EQ(lfs::rendering::pcraster::launchPointCloudRaster(params), cudaSuccess);
+            EXPECT_EQ(cudaStreamSynchronize(params.stream), cudaSuccess);
+            const auto rgb = image.cpu().to_vector();
+            std::array<bool, 3> visible{};
+            for (int channel = 0; channel < 3; ++channel)
+                visible[channel] = std::any_of(rgb.begin() + channel * width * height,
+                                               rgb.begin() + (channel + 1) * width * height,
+                                               [](const float value) { return value > 0.5f; });
+            return visible;
+        };
+        EXPECT_EQ(seen(false), (std::array<bool, 3>{true, false, false}));
+        EXPECT_EQ(seen(true), (std::array<bool, 3>{false, true, true}));
+    }
+
+    TEST_F(PointCloudRasterTest, ClippedTargetMatchesFullRenderColumns) {
+        constexpr int width = 64;
+        constexpr int height = 32;
+        constexpr int origin_x = 40;
+        std::vector<float> means;
+        std::vector<float> rgb;
+        for (int i = 0; i < 200; ++i) {
+            means.insert(means.end(), {static_cast<float>(i % 20) * 0.2f - 2.0f,
+                                       static_cast<float>(i / 20) * 0.2f - 1.0f,
+                                       -3.0f - static_cast<float>(i % 7) * 0.1f});
+            rgb.insert(rgb.end(), {static_cast<float>(i % 5) / 4.0f, static_cast<float>(i % 3) / 2.0f, 0.5f});
+        }
+        auto positions = Tensor::from_vector(means, {200, 3}, Device::CUDA);
+        auto colors = Tensor::from_vector(rgb, {200, 3}, Device::CUDA);
+        const glm::mat4 view(1.0f);
+        const auto projection = lfs::rendering::createProjectionMatrix(
+            {width, height}, 60.0f, false, 1.0f, 0.1f, 100.0f);
+        const auto render = [&](const int target_width, const int origin) {
+            auto image = Tensor::empty({3, height, static_cast<size_t>(target_width)}, Device::CUDA);
+            auto depth = Tensor::empty({1, height, static_cast<size_t>(target_width)}, Device::CUDA);
+            lfs::rendering::pcraster::LaunchParams params{};
+            params.positions = positions.ptr<float>();
+            params.colors = colors.ptr<float>();
+            params.n_points = 200;
+            std::copy_n(glm::value_ptr(view), 16, params.view);
+            std::copy_n(glm::value_ptr(projection), 16, params.view_proj);
+            params.width = target_width;
+            params.height = height;
+            params.camera_width = width;
+            params.camera_height = height;
+            params.origin_x = origin;
+            params.channels = 3;
+            params.focal_y = height / 2.0f;
+            params.voxel_size = 0.05f;
+            params.scaling_modifier = 1.0f;
+            params.far_plane = 100.0f;
+            params.bg_a = 1.0f;
+            params.image = image.ptr<float>();
+            params.depth = depth.ptr<float>();
+            params.stream = image.stream();
+            EXPECT_EQ(lfs::rendering::pcraster::launchPointCloudRaster(params), cudaSuccess);
+            EXPECT_EQ(cudaStreamSynchronize(params.stream), cudaSuccess);
+            return image.cpu().to_vector();
+        };
+        const auto full = render(width, 0);
+        const auto clipped = render(width - origin_x, origin_x);
+        int covered = 0;
+        for (int channel = 0; channel < 3; ++channel) {
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width - origin_x; ++x) {
+                    const float expected = full[(channel * height + y) * width + origin_x + x];
+                    ASSERT_EQ(clipped[(channel * height + y) * (width - origin_x) + x], expected)
+                        << "channel " << channel << " x " << x << " y " << y;
+                    covered += channel == 2 && expected > 0.0f;
+                }
+            }
+        }
+        EXPECT_GT(covered, 0);
+    }
 
     TEST(ViewportArtifactServiceTest, PointCloudDepthUsesTopDownRows) {
         int device_count = 0;

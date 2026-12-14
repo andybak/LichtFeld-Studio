@@ -13,6 +13,7 @@
 #include <cmath>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace lfs::app {
     namespace {
@@ -224,11 +225,20 @@ namespace lfs::app {
                     {"convert_hdr_to_sdr", boolean},
                     {"allow_hardware_decode", boolean},
                     {"format", {{"type", "string"}, {"enum", option_names<FrameFileFormat>()}}},
+                    {"tiff16_transfer", {{"type", "string"}, {"enum", {"linear", "srgb", "bt709"}}}},
+                    {"avif_quality", {{"type", "integer"}, {"minimum", 0}, {"maximum", 100}}},
+                    {"avif_speed", {{"type", "integer"}, {"minimum", 0}, {"maximum", 9}}},
+                    {"avif_depth", {{"type", "integer"}, {"enum", {8, 10, 12}}}},
+                    {"jxl_precision", {{"type", "string"}, {"enum", option_names<JxlPrecision>()}}},
+                    {"jxl_transfer", {{"type", "string"}, {"enum", {"linear", "srgb"}}}},
+                    {"jxl_distance", {{"type", "number"}, {"exclusiveMinimum", 0}, {"maximum", 25}}},
+                    {"jxl_effort", {{"type", "integer"}, {"minimum", 1}, {"maximum", 9}, {"description", "Lossless Float32 requires effort 4..9; UInt16 and lossy Float32 allow 1..9"}}},
                     {"jpeg_quality", integer},
                     {"exr_precision", {{"type", "string"}, {"enum", option_names<ExrPrecision>()}}},
                     {"exr_compression", {{"type", "string"}, {"enum", option_names<ExrCompression>()}}},
                     {"overwrite", boolean},
                     {"input_transfer", {{"type", "string"}, {"enum", option_names<ColorTransfer>()}}},
+                    {"float_profile", {{"type", "string"}, {"enum", option_names<FloatColorProfile>()}}},
                     {"input_primaries", {{"type", "string"}, {"enum", option_names<ColorPrimaries>()}}},
                     {"filename_pattern", {{"type", "string"}}},
                     {"write_metadata", boolean}};
@@ -285,7 +295,7 @@ namespace lfs::app {
             request.end_seconds = args.value("end_seconds", -1.0);
             request.convert_hdr_to_sdr = args.value("convert_hdr_to_sdr", false);
             request.allow_hardware_decode = args.value("allow_hardware_decode", true);
-            if (args.value("format", "png") == "exr")
+            if (args.value("format", "png") == "exr" || args.value("format", "png") == "tiff16" || args.value("format", "png") == "jxl" || args.value("format", "png") == "avif")
                 request.output_format = FramePixelFormat::RGBFloat32;
             const auto transfer = parseOutputOption<ColorTransfer>(args.value("input_transfer", "auto"));
             const auto primaries = parseOutputOption<ColorPrimaries>(args.value("input_primaries", "auto"));
@@ -295,6 +305,10 @@ namespace lfs::app {
                 throw Exception(primaries.error());
             request.input_color.transfer = *transfer;
             request.input_color.primaries = *primaries;
+            const auto profile = parseOutputOption<FloatColorProfile>(args.value("float_profile", "sdr"));
+            if (!profile)
+                throw Exception(profile.error());
+            request.float_color_profile = *profile;
             return request;
         }
     } // namespace
@@ -305,6 +319,17 @@ namespace lfs::app {
 
     void register_media_tools(mcp::ToolRegistry& registry) {
         registry.register_tool(mcp::McpTool{
+                                   .name = "media.source_exif",
+                                   .description = "Read original JPEG/PNG/primary HEIF EXIF, provider-decoded JPEG XL EXIF, or TIFF decoded tags and observed source ranges without decoding pixels; binary values use hex and MakerNotes remain opaque",
+                                   .input_schema = {.type = "object", .properties = {{"input", {{"type", "string"}}}}, .required = {"input"}},
+                                   .metadata = {.category = "media", .kind = "query", .runtime = "process"}},
+                               [](const json& args) {
+                                   if (const auto error = invalid_field(args, json{{"input", {{"type", "string"}}}}))
+                                       return mcp::invalid_argument_result(*error, "media.source_exif");
+                                   const auto result = MediaIngest::sourceExif(core::utf8_to_path(args.at("input").get<std::string>()));
+                                   return result ? json{{"success", true}, {"exif", json_detail::sourceExif(*result)}} : failure_json(result.error());
+                               });
+        registry.register_tool(mcp::McpTool{
                                    .name = "media.capabilities",
                                    .description = "Inspect the registered Media Ingest capabilities and codec build",
                                    .input_schema = {.type = "object", .properties = json::object(), .required = {}},
@@ -312,7 +337,7 @@ namespace lfs::app {
                                [](const json&) {
                                    const auto caps = MediaIngest::capabilities();
                                    const auto codecs = MediaIngest::codecBuildInfo();
-                                   return json{{"success", true}, {"software_decode", caps.software_decode}, {"rgb8", caps.rgb8}, {"png", caps.png}, {"jpeg", caps.jpeg}, {"hardware_decode", caps.hardware_decode}, {"hdr_to_sdr", caps.hdr_to_sdr}, {"rgb_float_sdr", caps.rgb_float_sdr}, {"exr", caps.exr}, {"float_sdr_profile", caps.float_sdr_profile}, {"ffmpeg_version", codecs.ffmpeg_version}, {"ffmpeg_license", codecs.ffmpeg_license}, {"ffmpeg_configuration", codecs.ffmpeg_configuration}};
+                                   return json{{"success", true}, {"software_decode", caps.software_decode}, {"rgb8", caps.rgb8}, {"png", caps.png}, {"jpeg", caps.jpeg}, {"hardware_decode", caps.hardware_decode}, {"hdr_to_sdr", caps.hdr_to_sdr}, {"rgb_float_sdr", caps.rgb_float_sdr}, {"exr", caps.exr}, {"tiff16", caps.tiff16}, {"jxl", caps.jxl}, {"avif", caps.avif}, {"float_sdr_profile", caps.float_sdr_profile}, {"rgb_float_pq", caps.rgb_float_pq}, {"float_pq_profile", caps.float_pq_profile}, {"rgb_float_hlg", caps.rgb_float_hlg}, {"float_hlg_profile", caps.float_hlg_profile}, {"ffmpeg_version", codecs.ffmpeg_version}, {"ffmpeg_license", codecs.ffmpeg_license}, {"ffmpeg_configuration", codecs.ffmpeg_configuration}};
                                });
         registry.register_tool(mcp::McpTool{
                                    .name = "media.probe",
@@ -341,8 +366,22 @@ namespace lfs::app {
                                    files.files.output_directory = core::utf8_to_path(args.at("output_directory").get<std::string>());
                                    const auto format = args.value("format", "png");
                                    const bool exr = format == "exr";
-                                   if ((!exr && (args.contains("exr_precision") || args.contains("exr_compression") || args.contains("overwrite") || args.contains("input_transfer") || args.contains("input_primaries"))) || (exr && (args.contains("jpeg_quality") || args.value("convert_hdr_to_sdr", false))))
-                                       return mcp::invalid_argument_result("EXR options require EXR; EXR does not accept JPEG quality or HDR to SDR", "media.extract");
+                                   const bool tiff = format == "tiff16";
+                                   const bool jxl = format == "jxl";
+                                   if (args.contains("jxl_effort") && (!args["jxl_effort"].is_number_integer() || args["jxl_effort"] < 1 || args["jxl_effort"] > 9))
+                                       return mcp::invalid_argument_result("JXL effort requires an integer in [1,9]; lossless Float32 requires [4,9]", "media.extract");
+
+                                   const bool avif = format == "avif";
+                                   for (const auto& [option, maximum] : {std::pair{"avif_quality", 100}, std::pair{"avif_speed", 9}, std::pair{"avif_depth", 12}})
+                                       if (args.contains(option) && (!args[option].is_number_integer() || args[option] < 0 || args[option] > maximum))
+                                           return mcp::invalid_argument_result("AVIF quality, speed and depth require integers within their declared ranges", "media.extract");
+                                   if ((!exr && (args.contains("exr_precision") || args.contains("exr_compression"))) ||
+                                       (!(exr || tiff || jxl || avif) && (args.contains("overwrite") || args.contains("input_transfer") || args.contains("input_primaries") || args.contains("float_profile"))) ||
+                                       ((exr || tiff || jxl || avif) && (args.contains("jpeg_quality") || args.value("convert_hdr_to_sdr", false))) ||
+                                       (!tiff && args.contains("tiff16_transfer")) ||
+                                       (!jxl && (args.contains("jxl_distance") || args.contains("jxl_effort") || args.contains("jxl_precision") || args.contains("jxl_transfer"))) ||
+                                       (!avif && (args.contains("avif_quality") || args.contains("avif_speed") || args.contains("avif_depth"))))
+                                       return mcp::invalid_argument_result("Image options must match EXR/TIFF16/JXL/AVIF format; float output does not accept JPEG quality or HDR to SDR", "media.extract");
                                    const auto parsed_format = parseOutputOption<FrameFileFormat>(format);
                                    const auto precision = parseOutputOption<ExrPrecision>(args.value("exr_precision", "half"));
                                    const auto compression = parseOutputOption<ExrCompression>(args.value("exr_compression", "zip"));
@@ -353,6 +392,34 @@ namespace lfs::app {
                                    if (!compression)
                                        throw Exception(compression.error());
                                    files.files.format = *parsed_format;
+                                   const auto tiff_transfer = parseOutputOption<ColorTransfer>(args.value("tiff16_transfer", "srgb"));
+                                   if (!tiff_transfer)
+                                       throw Exception(tiff_transfer.error());
+                                   files.files.tiff16.transfer = *tiff_transfer;
+                                   files.files.tiff16.overwrite = args.value("overwrite", false);
+                                   files.files.avif.overwrite = args.value("overwrite", false);
+                                   files.files.avif.lossless = !args.contains("avif_quality");
+                                   files.files.avif.quality = args.value("avif_quality", 90);
+                                   files.files.avif.speed = args.value("avif_speed", 8);
+                                   files.files.avif.bit_depth = args.value("avif_depth", 8);
+                                   if (avif)
+                                       if (const auto valid = validateAvifOutputOptions(files.files.avif); !valid)
+                                           return mcp::invalid_argument_result(std::string(valid.error().detail()), "media.extract");
+                                   files.files.jxl.overwrite = args.value("overwrite", false);
+                                   files.files.jxl.lossless = !args.contains("jxl_distance");
+                                   files.files.jxl.distance = args.value("jxl_distance", 1.f);
+                                   files.files.jxl.effort = args.value("jxl_effort", 4);
+                                   const auto jxl_precision = parseOutputOption<JxlPrecision>(args.value("jxl_precision", "float32"));
+                                   const auto jxl_transfer = parseOutputOption<ColorTransfer>(args.value("jxl_transfer", "linear"));
+                                   if (!jxl_precision)
+                                       throw Exception(jxl_precision.error());
+                                   if (!jxl_transfer)
+                                       throw Exception(jxl_transfer.error());
+                                   files.files.jxl.precision = *jxl_precision;
+                                   files.files.jxl.transfer = *jxl_transfer;
+                                   if (jxl)
+                                       if (const auto valid = validateJxlOutputOptions(files.files.jxl, FramePixelFormat::RGBFloat32); !valid)
+                                           return mcp::invalid_argument_result(std::string(valid.error().detail()), "media.extract");
                                    files.files.exr.precision = *precision;
                                    files.files.exr.compression = *compression;
                                    files.files.exr.overwrite = args.value("overwrite", false);

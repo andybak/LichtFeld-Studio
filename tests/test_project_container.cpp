@@ -8,10 +8,12 @@
 #include "io/project/crc32c.hpp"
 #include "io/project/project_container_internal.hpp"
 #include "io/project/project_filesystem.hpp"
+#include "io/project/project_framing.hpp"
 #include "io/project/project_path_utils.hpp"
 #include "io/project_container.hpp"
 #include "io/project_recovery.hpp"
 #include "licht_test_support.hpp"
+#include "long_path_test_support.hpp"
 
 #include <zstd.h>
 
@@ -51,6 +53,7 @@
 #include <sched.h>
 #include <sys/file.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -61,6 +64,10 @@
 namespace lfs::io::project::detail {
     void reset_framed_record_decode_calls_for_testing();
     std::uint64_t framed_record_decode_calls_for_testing();
+    void reset_framed_record_stored_cache_view_bytes_for_testing();
+    std::uint64_t framed_record_stored_cache_view_bytes_for_testing();
+    void reset_framed_record_stored_cache_nonalias_bytes_for_testing();
+    std::uint64_t framed_record_stored_cache_nonalias_bytes_for_testing();
 } // namespace lfs::io::project::detail
 
 namespace {
@@ -68,6 +75,7 @@ namespace {
     namespace fs = std::filesystem;
     using namespace lfs::io::project;
     using namespace lfs::test::licht;
+    using namespace lfs::test::long_paths;
     using namespace std::string_view_literals;
 
     constexpr std::uint64_t FIXED_CREATION_TIME_NS =
@@ -253,7 +261,7 @@ namespace {
                                    ? fs::path{"."}
                                    : original.parent_path();
         std::error_code error;
-        for (fs::directory_iterator iterator(directory, error), end;
+        for (std::filesystem::directory_iterator iterator(lfs::core::native_fs::traversal_path(directory), error), end;
              !error && iterator != end; iterator.increment(error)) {
             const auto name = iterator->path().filename().string();
             if (name.starts_with(prefix)) {
@@ -283,6 +291,49 @@ namespace {
         EXPECT_TRUE(detail::disk_full(std::make_error_code(std::errc::no_space_on_device)));
         EXPECT_TRUE(detail::disk_full(std::error_code(static_cast<int>(disk_full), std::system_category())));
         EXPECT_FALSE(detail::disk_full(std::make_error_code(std::errc::file_too_large)));
+    }
+
+#ifndef _WIN32
+    TEST(ProjectFileNativeFile, FileSizeLimitPreservesNativeErrorWithoutMemoryClassification) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "file-size-limit.licht";
+        const int status = run_child_process([&] {
+            struct rlimit limit {};
+            if (::getrlimit(RLIMIT_FSIZE, &limit) != 0 ||
+                std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR) {
+                ::_exit(1);
+            }
+            limit.rlim_cur = std::min<rlim_t>(4096, limit.rlim_max);
+            if (::setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+                ::_exit(2);
+            }
+            auto file = require_result(detail::NativeFile::create_new(path));
+            const std::array payload{std::byte{0x42}};
+            const auto written = file->write_exact(limit.rlim_cur, payload);
+            if (written || written.error().code() != lfs::ErrorCode::BoundsViolation ||
+                !written.error().native() || written.error().native()->code != EFBIG ||
+                lfs::core::is_disk_space_save_error(written.error().user_message())) {
+                ::_exit(3);
+            }
+        });
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 0);
+        EXPECT_TRUE(read_file_bytes(path).empty());
+    }
+#endif
+
+    TEST(ProjectContainerFormat, SupportedCapabilitiesIncludeTilesetsAndCollision) {
+        EXPECT_EQ(TILESET_REFERENCES, 10);
+        EXPECT_EQ(COLLISION_VOLUMES_V1, 11);
+        EXPECT_EQ(USER_SHADERS_V1, 12);
+        EXPECT_EQ(CAMERA_MASK_ASSETS_V1, 13);
+        const auto reader = supported_reader_capabilities();
+        const auto writer = supported_writer_capabilities();
+        for (std::uint8_t bit = 0; bit < 128; ++bit) {
+            const bool supported = bit <= USER_SHADERS_V1 || bit == CAMERA_MASK_ASSETS_V1;
+            EXPECT_EQ(reader.contains(bit), supported) << "reader bit " << int(bit);
+            EXPECT_EQ(writer.contains(bit), supported) << "writer bit " << int(bit);
+        }
     }
 
     TEST(ProjectContainerFormat, Crc32cKnownVector) {
@@ -489,6 +540,47 @@ namespace {
             const std::uint64_t offset = kInitialBytes + stripe * kStripeBytes;
             require_status(shared_file->read_exact(offset, tail));
             EXPECT_TRUE(has_pattern(tail, offset)) << "tail stripe " << stripe;
+        }
+    }
+
+    // macOS fails a single pread or pwrite of more than INT_MAX bytes with
+    // EINVAL, so NativeFile has to split such requests itself.
+    TEST(ProjectFileNativeFile, ReadsAndWritesMoreThanTwoGiBInOneCall) {
+        constexpr std::size_t kBytes = (std::size_t{1} << 31) + 8 * 1024;
+        constexpr std::size_t kMarkBytes = 4096;
+        TemporaryDirectory temporary;
+        std::error_code space_error;
+        const auto space = fs::space(temporary.path, space_error);
+        if (space_error || space.available < 2 * kBytes) {
+            GTEST_SKIP() << "needs " << 2 * kBytes << " bytes of free disk space";
+        }
+        const fs::path path = temporary.path / "native-file-over-2gib.licht";
+
+        const std::array<std::size_t, 3> marks{0, std::size_t{1} << 31, kBytes - kMarkBytes};
+        const auto mark = [](const std::size_t at) {
+            std::vector<std::byte> result(kMarkBytes);
+            for (std::size_t index = 0; index < result.size(); ++index) {
+                result[index] = static_cast<std::byte>((index * 131u + at / kMarkBytes + 17u) & 0xffu);
+            }
+            return result;
+        };
+        std::vector<std::byte> bytes(kBytes);
+        for (const auto at : marks) {
+            std::ranges::copy(mark(at), bytes.begin() + static_cast<std::ptrdiff_t>(at));
+        }
+
+        auto file = require_result(detail::NativeFile::create_new(path));
+        require_status(file->write_exact(0, bytes));
+        EXPECT_EQ(require_result(file->size()), kBytes);
+
+        std::memset(bytes.data(), 0xab, bytes.size());
+        require_status(file->read_exact(0, bytes));
+        for (const auto at : marks) {
+            EXPECT_TRUE(std::ranges::equal(std::span(bytes).subspan(at, kMarkBytes), mark(at)))
+                << "mark at " << at;
+        }
+        for (const std::size_t at : {kMarkBytes, std::size_t{1} << 30, (std::size_t{1} << 31) - 1}) {
+            EXPECT_EQ(bytes[at], std::byte{0}) << "offset " << at;
         }
     }
 
@@ -707,6 +799,8 @@ namespace {
             auto result = detail::decompress_framed_zstd_for_testing(
                 "framed-corruption.licht", 0, bytes, expected, 64ull * 1024 * 1024);
             EXPECT_FALSE(result);
+            EXPECT_FALSE(detail::verify_framed_zstd_for_testing(
+                "framed-corruption.licht", 0, bytes, expected));
         };
 
         auto bad_magic = raw_framed(1, {{1, 1}}, 1);
@@ -729,6 +823,11 @@ namespace {
             "framed-corruption.licht", 0, count_bomb, 1, 64ull * 1024 * 1024);
         ASSERT_FALSE(count_result);
         EXPECT_NE(lfs::format_for_developer(count_result.error()).find("invalid record count"),
+                  std::string::npos);
+        auto count_verified = detail::verify_framed_zstd_for_testing(
+            "framed-corruption.licht", 0, count_bomb, 1);
+        ASSERT_FALSE(count_verified);
+        EXPECT_NE(lfs::format_for_developer(count_verified.error()).find("invalid record count"),
                   std::string::npos);
 
         auto table_too_large = raw_framed(2, {}, 0);
@@ -1044,6 +1143,184 @@ namespace {
         require_status(writer.commit());
     }
 
+    std::vector<std::byte> reference_framed_zstd(
+        const std::span<const std::byte> input) {
+        constexpr std::size_t kStreamThreshold = 8ull * 1024 * 1024;
+        constexpr std::size_t kOutputWindow = 8ull * 1024 * 1024;
+        constexpr int kCompressionLevel = 1;
+        const auto record_count = detail::framed_record_count(input.size());
+        std::vector<std::vector<std::byte>> records(record_count);
+        for (std::size_t index = 0; index < record_count; ++index) {
+            const auto offset = index * detail::FRAMED_RECORD_TARGET_BYTES;
+            const auto size = std::min(detail::FRAMED_RECORD_TARGET_BYTES,
+                                       input.size() - offset);
+            const auto record = input.subspan(offset, size);
+            if (record.size() < kStreamThreshold) {
+                auto& compressed = records[index];
+                compressed.resize(ZSTD_compressBound(record.size()));
+                const auto written = ZSTD_compress(
+                    compressed.data(), compressed.size(), record.data(),
+                    record.size(), kCompressionLevel);
+                EXPECT_FALSE(ZSTD_isError(written));
+                compressed.resize(written);
+                continue;
+            }
+
+            ZSTD_CCtx* context = ZSTD_createCCtx();
+            EXPECT_NE(context, nullptr);
+            if (context == nullptr) {
+                return {};
+            }
+            EXPECT_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(
+                context, ZSTD_c_compressionLevel, kCompressionLevel)));
+            EXPECT_FALSE(ZSTD_isError(ZSTD_CCtx_setParameter(
+                context, ZSTD_c_contentSizeFlag, 1)));
+            EXPECT_FALSE(ZSTD_isError(
+                ZSTD_CCtx_setPledgedSrcSize(context, record.size())));
+            auto& compressed = records[index];
+            compressed.reserve(record.size());
+            std::vector<std::byte> output_window(kOutputWindow);
+            std::size_t input_offset = 0;
+            while (input_offset < record.size()) {
+                const auto chunk = std::min(kOutputWindow,
+                                            record.size() - input_offset);
+                ZSTD_inBuffer source{record.data() + input_offset, chunk, 0};
+                const auto mode = input_offset + chunk == record.size()
+                                      ? ZSTD_e_end
+                                      : ZSTD_e_continue;
+                std::size_t remaining = 1;
+                while (source.pos < source.size ||
+                       (mode == ZSTD_e_end && remaining != 0)) {
+                    ZSTD_outBuffer destination{output_window.data(),
+                                               output_window.size(), 0};
+                    remaining = ZSTD_compressStream2(
+                        context, &destination, &source, mode);
+                    EXPECT_FALSE(ZSTD_isError(remaining));
+                    compressed.insert(
+                        compressed.end(), output_window.begin(),
+                        output_window.begin() +
+                            static_cast<std::ptrdiff_t>(destination.pos));
+                    if (mode != ZSTD_e_end && source.pos == source.size) {
+                        break;
+                    }
+                }
+                input_offset += chunk;
+            }
+            ZSTD_freeCCtx(context);
+        }
+
+        const auto table_size = detail::FRAMED_HEADER_BYTES +
+                                record_count * detail::FRAMED_RECORD_BYTES;
+        std::size_t total = table_size;
+        for (const auto& record : records) {
+            total += record.size();
+        }
+        std::vector<std::byte> framed(total);
+        std::copy(detail::FRAMED_MAGIC.begin(), detail::FRAMED_MAGIC.end(),
+                  framed.begin());
+        const auto put_le = [&](const std::size_t offset,
+                                const std::uint64_t value,
+                                const std::size_t bytes) {
+            for (std::size_t byte = 0; byte < bytes; ++byte) {
+                framed[offset + byte] =
+                    static_cast<std::byte>(value >> (8 * byte));
+            }
+        };
+        put_le(8, detail::FRAMED_VERSION, 2);
+        put_le(12, record_count, 4);
+        std::size_t cursor = table_size;
+        for (std::size_t index = 0; index < record_count; ++index) {
+            const auto input_offset =
+                index * detail::FRAMED_RECORD_TARGET_BYTES;
+            const auto uncompressed = std::min(
+                detail::FRAMED_RECORD_TARGET_BYTES,
+                input.size() - input_offset);
+            const auto table_offset = detail::FRAMED_HEADER_BYTES +
+                                      index * detail::FRAMED_RECORD_BYTES;
+            put_le(table_offset, records[index].size(), 8);
+            put_le(table_offset + 8, uncompressed, 8);
+            std::copy(records[index].begin(), records[index].end(),
+                      framed.begin() + static_cast<std::ptrdiff_t>(cursor));
+            cursor += records[index].size();
+        }
+        return framed;
+    }
+
+    // f32-word byte planes: plane0 || plane1 || plane2 || plane3.
+    std::vector<std::byte> byte_planes(const std::span<const std::byte> words) {
+        const std::size_t n_words = words.size() / 4;
+        std::vector<std::byte> planes(words.size());
+        for (std::size_t w = 0; w < n_words; ++w)
+            for (std::size_t plane = 0; plane < 4; ++plane)
+                planes[plane * n_words + w] = words[w * 4 + plane];
+        return planes;
+    }
+
+    // Shuffled records are framed exactly like a ZstdFramed payload of the
+    // transposed bytes, whether a record lies in one plane or spans two.
+    TEST(ProjectContainerWriter, ByteShuffleRecordsMatchFramedPlanes) {
+        for (const std::size_t bytes : {2ull * 64ull * 1024ull * 1024ull + 32ull * 1024ull * 1024ull,
+                                        2ull * 64ull * 1024ull * 1024ull + 4ull * 1024ull * 1024ull + 12ull}) {
+            SCOPED_TRACE(bytes);
+            const auto payload = patterned_payload(bytes);
+            TemporaryDirectory temporary;
+            const fs::path path = temporary.path / "byteshuffle-records.licht";
+            write_framed_fixture(path, FOURCC_CKPT, 840, payload, Compression::ByteShuffleZstdFramed,
+                                 true, true, 840);
+            ProjectReader reader = require_result(ProjectReader::open(path));
+            const ChunkInfo& chunk = reader.chunks().front();
+            ASSERT_EQ(chunk.compression, Compression::ByteShuffleZstdFramed);
+            std::vector<std::byte> stored(chunk.stored_bytes);
+            require_status(reader.read_stored_at(chunk, 0, stored));
+            EXPECT_EQ(stored, reference_framed_zstd(byte_planes(payload)));
+            EXPECT_EQ(require_result(reader.read_chunk(chunk)), payload);
+        }
+    }
+
+    // A segmented payload is consumed while it is compressed. The stored
+    // bytes must match the contiguous path, including records that read
+    // several planes and records that span two.
+    TEST(ProjectContainerWriter, SegmentedPayloadStoresTheSameRecords) {
+        constexpr std::size_t MIB = 1024ull * 1024ull;
+        for (const std::size_t bytes : {160 * MIB, 132 * MIB + 12, 160 * MIB + 3, 40 * MIB}) {
+            SCOPED_TRACE(bytes);
+            const auto payload = patterned_payload(bytes);
+            auto segmented = require_result(SegmentedPayload::allocate(bytes));
+            ASSERT_EQ(segmented.segment_count(), (bytes + SegmentedPayload::SEGMENT_BYTES - 1) /
+                                                     SegmentedPayload::SEGMENT_BYTES);
+            for (std::size_t done = 0; done < bytes;) {
+                const auto window = segmented.window(done);
+                const std::size_t count = std::min(window.size(), bytes - done);
+                std::memcpy(window.data(), payload.data() + done, count);
+                done += count;
+            }
+            const ChunkWriteOptions options{
+                .chunk_version = 1,
+                .compression = Compression::ByteShuffleZstdFramed,
+                .tensor_payload = true,
+                .block_crcs = true,
+            };
+            const auto prepared = require_result(ProjectWriter::prepare_chunk(std::move(segmented), options));
+            EXPECT_EQ(prepared.logical_bytes(), bytes);
+            EXPECT_EQ(require_result(prepared.decode()), payload);
+
+            TemporaryDirectory temporary;
+            const fs::path path = temporary.path / "segmented.licht";
+            ProjectWriter writer = require_result(ProjectWriter::create(path, fixture_create_options(840)));
+            require_status(writer.plan_commit(fixture_commit_options(841, 842, 1)));
+            require_status(writer.preflight(prepared.stored_bytes()));
+            require_status(writer.write_prepared_chunk(
+                ChunkKey{.fourcc = FOURCC_CKPT, .instance_uuid = fixed_uuid(840)}, prepared));
+            require_status(writer.commit());
+            ProjectReader reader = require_result(ProjectReader::open(path));
+            const ChunkInfo& chunk = reader.chunks().front();
+            std::vector<std::byte> stored(chunk.stored_bytes);
+            require_status(reader.read_stored_at(chunk, 0, stored));
+            EXPECT_EQ(stored, reference_framed_zstd(bytes % 4 == 0 ? byte_planes(payload) : payload));
+            EXPECT_EQ(require_result(reader.read_chunk(chunk)), payload);
+        }
+    }
+
     TEST(ProjectContainerReader, BoundedStreamMatchesReadChunkForFramedPayloads) {
         constexpr std::size_t kBytes =
             2ull * 64ull * 1024ull * 1024ull + 32ull * 1024ull * 1024ull;
@@ -1070,6 +1347,11 @@ namespace {
             ASSERT_GE(record_count, 3u) << name;
             const auto materialized = require_result(reader.read_chunk(chunk));
             ASSERT_EQ(materialized, payload) << name;
+            if (compression == Compression::ZstdFramed) {
+                std::vector<std::byte> stored(chunk.stored_bytes);
+                require_status(reader.read_stored_at(chunk, 0, stored));
+                EXPECT_EQ(stored, reference_framed_zstd(payload));
+            }
             auto bounded = reader.open_bounded_stream(chunk);
             ASSERT_TRUE(bounded) << lfs::format_for_developer(bounded.error());
             expect_bounded_stream_matches(*bounded, materialized);
@@ -1191,6 +1473,176 @@ namespace {
         };
         check(Compression::ZstdFramed, "zstd-framed");
         check(Compression::ByteShuffleZstdFramed, "byteshuffle-framed");
+    }
+
+    // Every save that verifies its file goes through verify_chunk, which checks
+    // a payload-class chunk record by record: it passes above the materialize
+    // ceiling and still catches a changed byte.
+    TEST(ProjectContainerReader, VerifyChecksPayloadClassChunkBeyondMaterializeCap) {
+        const auto payload = patterned_payload(detail::FRAMED_RECORD_TARGET_BYTES + 4096);
+        std::uint64_t tag = 1300;
+        for (const auto compression : {Compression::ZstdFramed, Compression::ByteShuffleZstdFramed}) {
+            for (const bool block_crcs : {false, true}) {
+                const auto name = std::format("compression {}, block CRCs {}",
+                                              static_cast<int>(compression), block_crcs);
+                TemporaryDirectory temporary;
+                const fs::path path = temporary.path / "verify-beyond-cap.licht";
+                write_framed_fixture(path, FOURCC_CKPT, tag, payload, compression, true,
+                                     block_crcs, tag);
+                tag += 10;
+                ProjectReader reader = require_result(ProjectReader::open(path));
+                const ChunkInfo& chunk = reader.chunks().front();
+                EXPECT_EQ(chunk.compression, compression) << name;
+                EXPECT_EQ(chunk.block_crc_table.has_value(), block_crcs) << name;
+                const PayloadCapGuard cap(chunk.uncompressed_bytes - 1);
+                auto materialized = reader.read_chunk(chunk);
+                ASSERT_FALSE(materialized) << name;
+                EXPECT_EQ(materialized.error().code(), lfs::ErrorCode::ResourceExhausted) << name;
+                auto verified = reader.verify_chunk(chunk);
+                EXPECT_TRUE(verified)
+                    << name << ": " << (verified ? "" : lfs::format_for_developer(verified.error()));
+                EXPECT_TRUE(reader.verify_all()) << name;
+
+                const std::uint64_t corrupt_offset =
+                    chunk.payload_offset + chunk.stored_bytes - 2;
+                const auto original = read_file_range(path, corrupt_offset, 1);
+                write_file_range(path, corrupt_offset,
+                                 std::array{original.front() ^ std::byte{0x5a}});
+                auto corrupt = reader.verify_chunk(chunk);
+                ASSERT_FALSE(corrupt) << name;
+                EXPECT_EQ(corrupt.error().code(), lfs::ErrorCode::DataLoss) << name;
+            }
+        }
+    }
+
+    // The record-by-record check accepts and rejects exactly what the
+    // materializing decoder does, records of several input reads included.
+    TEST(ProjectContainerReader, RecordByRecordVerifyAgreesWithFramedDecoder) {
+        const auto compress = [](const std::span<const std::byte> piece) {
+            std::vector<std::byte> frame(ZSTD_compressBound(piece.size()));
+            const auto size = ZSTD_compress(frame.data(), frame.size(), piece.data(),
+                                            piece.size(), 3);
+            EXPECT_FALSE(ZSTD_isError(size));
+            frame.resize(ZSTD_isError(size) ? 0 : size);
+            return frame;
+        };
+        struct Record {
+            std::vector<std::byte> stored;
+            std::uint64_t decoded = 0;
+        };
+        const auto framed = [](const std::vector<Record>& records) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> table;
+            std::size_t tail = 0;
+            for (const auto& record : records) {
+                table.emplace_back(record.stored.size(), record.decoded);
+                tail += record.stored.size();
+            }
+            auto bytes = raw_framed(static_cast<std::uint32_t>(records.size()), table, tail);
+            auto cursor = bytes.begin() + 16 + 16 * static_cast<std::ptrdiff_t>(records.size());
+            for (const auto& record : records) {
+                cursor = std::copy(record.stored.begin(), record.stored.end(), cursor);
+            }
+            return bytes;
+        };
+        // The middle record stores more than one 4 MiB input read.
+        std::vector<std::byte> noise(5 * 1024 * 1024 + 3);
+        for (std::uint32_t state = 7; auto& value : noise) {
+            state = state * 1664525u + 1013904223u;
+            value = static_cast<std::byte>(state >> 24);
+        }
+        const std::array pieces{patterned_payload(300 * 1024), noise, patterned_payload(4096)};
+        std::vector<std::byte> logical;
+        std::vector<Record> valid;
+        for (const auto& piece : pieces) {
+            logical.insert(logical.end(), piece.begin(), piece.end());
+            valid.push_back({compress(piece), piece.size()});
+        }
+        ASSERT_GT(valid[1].stored.size(), 4u * 1024 * 1024);
+        const auto expect_agree = [&](const std::vector<Record>& records, const bool accepted,
+                                      const std::string_view name) {
+            const auto bytes = framed(records);
+            auto decoded = detail::decompress_framed_zstd_for_testing(
+                "framed-verify.licht", 0, bytes, logical.size(),
+                std::numeric_limits<std::uint64_t>::max());
+            auto verified = detail::verify_framed_zstd_for_testing(
+                "framed-verify.licht", 0, bytes, logical.size());
+            EXPECT_EQ(static_cast<bool>(decoded), accepted) << name;
+            EXPECT_EQ(static_cast<bool>(verified), accepted)
+                << name << ": " << (verified ? "" : lfs::format_for_developer(verified.error()));
+            if (decoded && accepted) {
+                EXPECT_EQ(*decoded, logical) << name;
+            }
+        };
+        expect_agree(valid, true, "valid");
+
+        auto skippable = valid;
+        const std::array skip_frame{std::byte{0x50}, std::byte{0x2a}, std::byte{0x4d},
+                                    std::byte{0x18}, std::byte{2}, std::byte{0},
+                                    std::byte{0}, std::byte{0}, std::byte{0xab},
+                                    std::byte{0xcd}};
+        skippable[1].stored.insert(skippable[1].stored.end(), skip_frame.begin(), skip_frame.end());
+        expect_agree(skippable, true, "skippable frame after a record's frame");
+
+        auto bad_magic = valid;
+        bad_magic[1].stored[0] ^= std::byte{0xff};
+        expect_agree(bad_magic, false, "frame magic");
+
+        auto size_mismatch = valid;
+        size_mismatch[0].decoded += 1;
+        size_mismatch[2].decoded -= 1;
+        expect_agree(size_mismatch, false, "table and frame disagree on a record's size");
+
+        auto truncated = valid;
+        truncated[1].stored.pop_back();
+        expect_agree(truncated, false, "truncated frame");
+
+        auto second_frame = valid;
+        const auto extra = compress(std::array{std::byte{7}});
+        second_frame[0].stored.insert(second_frame[0].stored.end(), extra.begin(), extra.end());
+        expect_agree(second_frame, false, "second frame in a record");
+
+        auto trailing = valid;
+        trailing[2].stored.push_back(std::byte{0});
+        expect_agree(trailing, false, "trailing byte after a frame");
+
+        // A zstd block decodes to at most 128 KiB from at least 4 bytes, so a
+        // record cannot declare more than 32768 times its stored size.
+        constexpr std::uint64_t max_expansion = ZSTD_BLOCKSIZE_MAX / 4;
+        const auto impossible = raw_framed(1, {{4, 5 * max_expansion}}, 4);
+        EXPECT_FALSE(detail::decompress_framed_zstd_for_testing(
+            "framed-verify.licht", 0, impossible, 5 * max_expansion,
+            std::numeric_limits<std::uint64_t>::max()));
+        for (const std::uint64_t declared : {5 * max_expansion, std::uint64_t{1} << 50}) {
+            auto refused = detail::verify_framed_zstd_for_testing(
+                "framed-verify.licht", 0, raw_framed(1, {{4, declared}}, 4), declared);
+            ASSERT_FALSE(refused) << declared;
+            const auto detail = lfs::format_for_developer(refused.error());
+            EXPECT_NE(detail.find("payload.framed.record"), std::string::npos) << detail;
+            EXPECT_NE(detail.find("invalid range"), std::string::npos) << detail;
+        }
+    }
+
+    // Payload-class chunks have no materialize ceiling in production; readers
+    // that can stream still prefer to above 16 GiB. The test hook sets one.
+    TEST(ProjectContainerReader, PayloadClassChunksHaveNoMaterializeCeiling) {
+        ChunkInfo checkpoint;
+        checkpoint.key.fourcc = FOURCC_CKPT;
+        ChunkInfo splat;
+        splat.key.fourcc = FOURCC_SPLT;
+        splat.flags = TENSOR_PAYLOAD;
+        ChunkInfo chapter;
+        chapter.key.fourcc = FOURCC_PROJ;
+        for (const auto* row : {&checkpoint, &splat}) {
+            EXPECT_EQ(detail::max_materialized_bytes_for(*row),
+                      std::numeric_limits<std::uint64_t>::max());
+            EXPECT_EQ(detail::preferred_materialized_bytes_for(*row), 16ull << 30);
+        }
+        EXPECT_EQ(detail::max_materialized_bytes_for(chapter), 512ull << 20);
+        EXPECT_EQ(detail::preferred_materialized_bytes_for(chapter), 512ull << 20);
+        const PayloadCapGuard cap(4096);
+        EXPECT_EQ(detail::max_materialized_bytes_for(checkpoint), 4096u);
+        EXPECT_EQ(detail::preferred_materialized_bytes_for(checkpoint), 4096u);
+        EXPECT_EQ(detail::max_materialized_bytes_for(chapter), 512ull << 20);
     }
 
     TEST(ProjectContainerReader, BoundedStreamRejectsNoTableFramedPayloadCrcMismatch) {
@@ -1466,6 +1918,11 @@ namespace {
             const ChunkInfo& chunk = reader.chunks().front();
             const auto records = read_framed_table(path, chunk);
             ASSERT_GE(records.size(), 3u) << name;
+            if (compression == Compression::ZstdFramed) {
+                std::vector<std::byte> stored(chunk.stored_bytes);
+                require_status(reader.read_stored_at(chunk, 0, stored));
+                EXPECT_EQ(stored, reference_framed_zstd(payload));
+            }
             const auto& victim = records[2];
             ASSERT_GT(victim.stored_bytes, 8u) << name;
             const std::uint64_t corrupt_rel =
@@ -1517,7 +1974,7 @@ namespace {
         check(Compression::ByteShuffleZstdFramed, "byteshuffle-framed");
     }
 
-    TEST(ProjectContainerReader, BoundedStreamSmallReadsDoNotRedecodeFramedRecords) {
+    TEST(ProjectContainerReader, BoundedStreamSmallReadsUseAliasedCacheSpans) {
         constexpr std::size_t kBytes =
             2ull * 64ull * 1024ull * 1024ull + 32ull * 1024ull * 1024ull;
         const auto payload = patterned_payload(kBytes);
@@ -1533,6 +1990,10 @@ namespace {
             EXPECT_EQ(chunk.compression, compression) << name;
             const auto records = read_framed_table(path, chunk);
             ASSERT_GE(records.size(), 3u) << name;
+            std::uint64_t expected_cached_bytes = 0;
+            for (const auto& record : records) {
+                expected_cached_bytes += record.stored_bytes;
+            }
             const auto materialized = require_result(reader.read_chunk(chunk));
             ASSERT_EQ(materialized, payload) << name;
 
@@ -1543,6 +2004,8 @@ namespace {
             const auto step = std::max<std::uint64_t>(
                 records.front().decoded_bytes / 4, 1);
             detail::reset_framed_record_decode_calls_for_testing();
+            detail::reset_framed_record_stored_cache_view_bytes_for_testing();
+            detail::reset_framed_record_stored_cache_nonalias_bytes_for_testing();
             std::vector<std::byte> got(payload.size());
             std::size_t filled = 0;
             while (filled < got.size()) {
@@ -1558,6 +2021,13 @@ namespace {
             EXPECT_EQ(detail::framed_record_decode_calls_for_testing(),
                       records.size())
                 << name;
+            EXPECT_EQ(detail::framed_record_stored_cache_view_bytes_for_testing(),
+                      expected_cached_bytes)
+                << name << " cache-hit spans did not cover each stored record";
+            // Cache-hit bytes alone do not prove the span aliases the cache buffer.
+            EXPECT_EQ(detail::framed_record_stored_cache_nonalias_bytes_for_testing(),
+                      0u)
+                << name << " cache-hit spans must alias the stored cache buffers";
         };
         check(Compression::ZstdFramed, "zstd-framed");
         check(Compression::ByteShuffleZstdFramed, "byteshuffle-framed");
@@ -3732,6 +4202,146 @@ namespace {
         }
     };
 
+    TEST(ProjectContainerWriter, LegacyAutosaveAtComponentLimitIsStillRecoverable) {
+        LongPathTemporaryDirectory temporary;
+        const auto master = temporary.path / (std::string(240, 'x') + ".licht");
+        create_single_chunk_fixture(master, 8001, 8002, 8003, fixed_key("SCNG", 8004), recoverable_scene_graph_payload());
+        auto legacy = master;
+        legacy += ".autosave";
+        ASSERT_EQ(legacy.filename().native().size(), 255u);
+        publish_complete_sidecar(master, legacy, 1, 8005, 8006, 8007);
+        EXPECT_EQ(autosave_sidecar_path(master), legacy);
+        auto recovery = require_result(inspect_autosave_recovery(master));
+        EXPECT_EQ(recovery.disposition, RecoveryDisposition::Offer);
+        ASSERT_TRUE(recovery.selected_path);
+        EXPECT_EQ(*recovery.selected_path, legacy);
+        auto lease = require_result(WriterLockLease::acquire(legacy));
+        EXPECT_TRUE(lease.valid());
+        EXPECT_LE(detail::project_lock_path(legacy).filename().native().size(), 255u);
+    }
+
+    TEST(ProjectContainerWriter, QuarantineCollisionStaysWithinComponentLimit) {
+        LongPathTemporaryDirectory temporary;
+        const std::string suffix = ".corrupt-1700000000";
+        const auto source = temporary.path / std::string(255 - suffix.size(), 'q');
+        write_file_bytes(detail::project_fs::native_path(source), byte_vector("quarantine source"));
+        auto existing = source;
+        existing += suffix;
+        write_file_bytes(detail::project_fs::native_path(existing), byte_vector("existing aside"));
+        const auto aside = require_result(detail::quarantine_project_artifact_with_suffix(source, suffix));
+        EXPECT_LE(aside.filename().native().size(), 255u);
+        EXPECT_TRUE(lfs::core::path_to_utf8(aside.filename()).ends_with("-1"));
+        EXPECT_EQ(read_file_bytes(detail::project_fs::native_path(aside)), byte_vector("quarantine source"));
+    }
+
+#ifdef _WIN32
+    TEST(ProjectContainerWriter, CaseSensitiveDirectoryKeepsDistinctBoundedSiblingKeys) {
+        LongPathTemporaryDirectory temporary;
+        const auto directory = detail::project_fs::native_path(temporary.path);
+        const HANDLE handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+        FILE_CASE_SENSITIVE_INFO info{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+        const bool enabled = SetFileInformationByHandle(handle, FileCaseSensitiveInfo, &info, sizeof(info)) != FALSE;
+        const auto error = GetLastError();
+        CloseHandle(handle);
+        if (!enabled)
+            GTEST_SKIP() << "Directory case-sensitive mode unavailable: " << error;
+        const auto lower = temporary.path / (std::string(249, 'x') + ".licht");
+        const auto upper = temporary.path / (std::string(249, 'X') + ".LICHT");
+        EXPECT_NE(detail::project_lock_path(lower), detail::project_lock_path(upper));
+        EXPECT_NE(autosave_sidecar_path(lower), autosave_sidecar_path(upper));
+        create_single_chunk_fixture(lower, 7931, 7932, 7933, fixed_key("PROJ", 7934), R"({"master":"lower"})");
+        create_single_chunk_fixture(upper, 7941, 7942, 7943, fixed_key("PROJ", 7944), R"({"master":"upper"})");
+        EXPECT_FALSE(detail::project_fs::equivalent(lower, upper));
+        auto first = require_result(WriterLockLease::acquire(lower));
+        auto second = require_result(WriterLockLease::acquire(upper));
+        require_status(require_result(ProjectReader::open(lower)).verify_all());
+        require_status(require_result(ProjectReader::open(upper)).verify_all());
+    }
+    TEST(ProjectContainerWriter, ValidUnicodeArtifactNamesKeepTheirExistingSpelling) {
+        LongPathTemporaryDirectory temporary;
+        auto master = temporary.path / fs::path(std::wstring(100, L'\u6e2c') + L".licht");
+        auto expected_lock = master;
+        expected_lock += ".lock";
+        auto expected_sidecar = master;
+        expected_sidecar += ".autosave";
+        EXPECT_EQ(detail::project_lock_path(master), expected_lock);
+        EXPECT_EQ(autosave_sidecar_path(master), expected_sidecar);
+        create_single_chunk_fixture(master, 7921, 7922, 7923, fixed_key("PROJ", 7924), R"({"master":"unicode"})");
+        require_status(require_result(ProjectReader::open(master)).verify_all());
+        const auto lowercase = temporary.path / (std::string(249, 'x') + ".licht");
+        const auto uppercase = temporary.path / (std::string(249, 'X') + ".LICHT");
+        EXPECT_EQ(detail::project_lock_path(lowercase), detail::project_lock_path(uppercase));
+        EXPECT_EQ(autosave_sidecar_path(lowercase), autosave_sidecar_path(uppercase));
+    }
+#endif
+
+#ifndef _WIN32
+    TEST(ProjectContainerWriter, ArtifactPathsPreserveDistinctNonUtf8NativeNames) {
+        TemporaryDirectory temporary;
+        for (const size_t padding : {0u, 245u}) {
+            const auto first = temporary.path / fs::path(std::string(padding, 'x') + "caf\xe9.licht");
+            const auto second = temporary.path / fs::path(std::string(padding, 'x') + "caf\xe8.licht");
+            const auto first_lock = detail::project_lock_path(first);
+            const auto second_lock = detail::project_lock_path(second);
+            EXPECT_NE(first_lock, second_lock);
+            EXPECT_NE(autosave_sidecar_path(first), autosave_sidecar_path(second));
+            if (!padding) {
+                auto expected_lock = first;
+                expected_lock += ".lock";
+                auto expected_sidecar = first;
+                expected_sidecar += ".autosave";
+                EXPECT_EQ(first_lock, expected_lock);
+                EXPECT_EQ(autosave_sidecar_path(first), expected_sidecar);
+#ifndef __APPLE__ // APFS rejects file names that are not valid UTF-8.
+                auto first_lease = require_result(WriterLockLease::acquire(first));
+                auto second_lease = require_result(WriterLockLease::acquire(second));
+                EXPECT_FALSE(WriterLockLease::acquire(first));
+                EXPECT_FALSE(WriterLockLease::acquire(second));
+#endif
+            }
+            EXPECT_LE(first_lock.filename().native().size(), 255u);
+            EXPECT_LE(autosave_sidecar_path(first).filename().native().size(), 255u);
+        }
+    }
+#endif
+
+    TEST(ProjectContainerWriter, MaximumLengthNameSupportsLocksAutosaveAndQuarantine) {
+        LongPathTemporaryDirectory temporary;
+        const auto master = temporary.path / (std::string(249, 'x') + ".licht");
+        const auto other = temporary.path / (std::string(249, 'y') + ".licht");
+        ASSERT_EQ(master.filename().native().size(), 255u);
+        create_single_chunk_fixture(master, 7901, 7902, 7903, fixed_key("PROJ", 7904), R"({"master":"bounded"})");
+        const auto lock_path = detail::project_lock_path(master);
+        EXPECT_LE(lfs::core::path_to_utf8(lock_path.filename()).size(), 255u);
+        EXPECT_NE(lock_path, detail::project_lock_path(other));
+        {
+            auto lease = require_result(WriterLockLease::acquire(master));
+            EXPECT_TRUE(detail::project_fs::exists(lock_path));
+            EXPECT_FALSE(WriterLockLease::acquire(master));
+            sweep_stale_licht_artifacts_for_known_masters({master});
+            EXPECT_TRUE(detail::project_fs::exists(lock_path));
+        }
+        const auto sidecar = autosave_sidecar_path(master);
+        EXPECT_LE(lfs::core::path_to_utf8(sidecar.filename()).size(), 250u);
+        EXPECT_NE(sidecar, autosave_sidecar_path(other));
+        create_single_chunk_fixture(sidecar, 7911, 7912, 7913, fixed_key("PROJ", 7914), R"({"autosave":"bounded"})");
+        require_status(require_result(ProjectReader::open(sidecar)).verify_all());
+        const auto aside = require_result(quarantine_project_artifact(master));
+        EXPECT_LE(lfs::core::path_to_utf8(aside.filename()).size(), 255u);
+        EXPECT_FALSE(detail::project_fs::exists(master));
+        EXPECT_TRUE(detail::project_fs::exists(aside));
+        require_status(require_result(ProjectReader::open(aside)).verify_all());
+        // Preserve the names used by existing projects and their locks.
+        const auto short_master = temporary.path / "ordinary.licht";
+        EXPECT_EQ(detail::project_lock_path(short_master).filename().string(), "ordinary.licht.lock");
+        EXPECT_EQ(autosave_sidecar_path(short_master).filename().string(), "ordinary.licht.autosave");
+        const auto formerly_supported = temporary.path / (std::string(244, 'z') + ".licht");
+        EXPECT_EQ(detail::project_lock_path(formerly_supported), fs::path(formerly_supported.string() + ".lock"));
+    }
+
     TEST(ProjectContainerWriter, LongFilenameAtomicReplacementCanRollbackAndFinish) {
         LongPathTemporaryDirectory temporary;
         const auto destination = temporary.path / (std::string(234, 'x') + ".licht");
@@ -3762,6 +4372,56 @@ namespace {
         EXPECT_EQ(reader.commit().commit_uuid, fixed_uuid(1232));
         require_status(reader.verify_all());
     }
+
+#ifndef _WIN32
+    TEST(ProjectContainerWriter, ReplacementWithoutHardLinksPublishesInOneRename) {
+        TemporaryDirectory temporary;
+        const auto destination = temporary.path / "project.licht";
+        const auto replacement = temporary.path / "replacement.licht";
+        create_single_chunk_fixture(destination, 1251, 1252, 1253, fixed_key("PROJ", 1254), R"({"version":"original"})");
+        create_single_chunk_fixture(replacement, 1261, 1262, 1263, fixed_key("PROJ", 1264), R"({"version":"replacement"})");
+        auto retained = require_result(ProjectReader::open(destination));
+        auto replaced = require_result(detail::replace_without_backup(replacement, destination));
+        EXPECT_FALSE(replaced.backup_path);
+        EXPECT_FALSE(detail::project_fs::exists(replacement));
+        require_status(detail::finish_atomic_replace(replaced, destination));
+        auto reader = require_result(ProjectReader::open(destination));
+        EXPECT_EQ(reader.commit().commit_uuid, fixed_uuid(1262));
+        require_status(reader.verify_all());
+        EXPECT_EQ(retained.commit().commit_uuid, fixed_uuid(1252));
+        require_status(retained.verify_all());
+    }
+
+    TEST(ProjectContainerWriter, ReplacementWithoutHardLinksSurvivesProcessTermination) {
+        for (const bool publish : {false, true}) {
+            TemporaryDirectory temporary;
+            const auto destination = temporary.path / "project.licht";
+            const auto replacement = temporary.path / "replacement.licht";
+            create_single_chunk_fixture(destination, 1281, 1282, 1283, fixed_key("PROJ", 1284), R"({"version":"original"})");
+            create_single_chunk_fixture(replacement, 1291, 1292, 1293, fixed_key("PROJ", 1294), R"({"version":"replacement"})");
+            const auto status = run_child_process([&] {
+                if (publish)
+                    (void)require_result(detail::replace_without_backup(replacement, destination));
+                ::kill(::getpid(), SIGKILL);
+            });
+            ASSERT_TRUE(WIFSIGNALED(status));
+            EXPECT_EQ(WTERMSIG(status), SIGKILL);
+            auto reader = require_result(ProjectReader::open(destination));
+            EXPECT_EQ(reader.commit().commit_uuid, fixed_uuid(publish ? 1292 : 1282));
+            require_status(reader.verify_all());
+        }
+    }
+
+    TEST(ProjectContainerWriter, ReplacementWithoutHardLinksFailurePreservesDestination) {
+        TemporaryDirectory temporary;
+        const auto destination = temporary.path / "project.licht";
+        create_single_chunk_fixture(destination, 1281, 1282, 1283, fixed_key("PROJ", 1284), R"({"version":"original"})");
+        ASSERT_FALSE(detail::replace_without_backup(temporary.path / "missing.licht", destination));
+        auto reader = require_result(ProjectReader::open(destination));
+        EXPECT_EQ(reader.commit().commit_uuid, fixed_uuid(1282));
+        require_status(reader.verify_all());
+    }
+#endif
 
     TEST(ProjectContainerWriter, ShortenedTempsAreSweptOnlyUnderTheirMastersLock) {
         LongPathTemporaryDirectory temporary;
@@ -3814,8 +4474,121 @@ namespace {
         require_result(detail::NativeFile::create_new(stale)).reset();
         sweep_stale_licht_artifacts_for_known_masters({destination});
         EXPECT_FALSE(detail::project_fs::exists(stale));
-        EXPECT_EQ(detail::project_fs::weakly_canonical(destination, error), fs::absolute(destination));
-        EXPECT_FALSE(error);
+        // Canonicalization expands an 8.3 temporary root (C:\Users\RUNNER~1 on CI), so the root is checked by file
+        // identity. Paths are compared as UTF-8: gtest prints fs::path through the ANSI code page, which throws on 保存.
+        const auto canonical = detail::project_fs::weakly_canonical(destination, error);
+        ASSERT_FALSE(error) << error.message();
+        const auto canonical_text = lfs::core::path_to_utf8(canonical);
+        EXPECT_FALSE(canonical.native().starts_with(L"\\\\?\\")) << canonical_text;
+        const auto tail = fs::path(std::string(100, 'a')) / std::string(100, 'b') / lfs::core::utf8_to_path("保存") / "copy.licht";
+        EXPECT_TRUE(canonical_text.ends_with(lfs::core::path_to_utf8(tail))) << canonical_text;
+        EXPECT_TRUE(fs::equivalent(detail::project_fs::native_path(canonical), detail::project_fs::native_path(destination), error))
+            << error.message();
+    }
+#endif
+
+    void save_and_verify(const fs::path& destination, const std::uint64_t tag) {
+        std::error_code error;
+        detail::project_fs::create_directories(destination.parent_path(), error);
+        ASSERT_FALSE(error) << error.message();
+        create_single_chunk_fixture(destination, tag, tag + 1, tag + 2, fixed_key("PROJ", tag + 3), R"({"saved":true})");
+        auto reader = require_result(ProjectReader::open(destination));
+        EXPECT_EQ(reader.commit().commit_uuid, fixed_uuid(tag + 1));
+        require_status(reader.verify_all());
+    }
+
+    TEST(ProjectPathResolution, MatchesStandardResolutionForShortPaths) {
+        TemporaryDirectory temporary;
+        const auto root = temporary.path / lfs::core::utf8_to_path("проект 保存 é 🙂");
+        fs::create_directories(root / "existing");
+        write_file_bytes(root / "existing" / "scene.licht", byte_vector("scene"));
+        std::vector<fs::path> paths{
+            fs::path{},
+            root,
+            root / "existing",
+            root / "existing" / "scene.licht",
+            root / "existing" / "missing.licht",
+            root / "missing" / "deeper" / "scene.licht",
+            root / "missing" / ".." / "existing" / "scene.licht",
+            root / "." / "existing" / "." / "missing.licht",
+            root / "existing" / ".." / "missing.licht",
+        };
+#ifndef _WIN32
+        fs::create_directory_symlink(root / "existing", root / "link");
+        paths.push_back(root / "link" / "missing.licht");
+        paths.push_back(root / "link" / ".." / "missing.licht");
+#endif
+        for (const auto& path : paths) {
+            const auto text = lfs::core::path_to_utf8(path);
+            std::error_code project_error;
+            std::error_code standard_error;
+            const auto resolved = detail::project_fs::weakly_canonical(path, project_error);
+            const auto expected = fs::weakly_canonical(path, standard_error);
+            ASSERT_FALSE(project_error) << text << ": " << project_error.message();
+            ASSERT_FALSE(standard_error) << text << ": " << standard_error.message();
+            EXPECT_EQ(lfs::core::path_to_utf8(resolved), lfs::core::path_to_utf8(expected.lexically_normal())) << text;
+        }
+    }
+
+    TEST(ProjectPathResolution, UnicodeProjectsSaveOnBothSidesOfTheExtendedPathSwitch) {
+        LongPathTemporaryDirectory temporary;
+        const auto leaf = lfs::core::utf8_to_path("scène 🙂.licht");
+        std::uint64_t tag = 7100;
+        for (const auto length : kLengthsAroundExtendedPathSwitch) {
+            const auto directory = temporary.path / lfs::core::utf8_to_path("проект 保存 🙂") / std::to_string(length);
+            const auto destination = with_native_length(directory, length, leaf);
+            ASSERT_EQ(destination.native().size(), length);
+            save_and_verify(destination, tag += 10);
+            std::error_code error;
+            const auto resolved = lfs::core::path_to_utf8(detail::project_fs::weakly_canonical(destination, error));
+            ASSERT_FALSE(error) << length << ": " << error.message();
+            EXPECT_FALSE(resolved.starts_with(R"(\\?\)")) << resolved;
+            EXPECT_TRUE(resolved.ends_with(lfs::core::path_to_utf8(destination.lexically_relative(temporary.path)))) << resolved;
+            auto lease = require_result(WriterLockLease::acquire(destination));
+            const auto parent = destination.parent_path();
+            auto second = detail::WriterLock::acquire(parent / ".." / parent.filename() / leaf);
+            ASSERT_FALSE(second) << length;
+            EXPECT_EQ(second.error().code(), lfs::ErrorCode::Unavailable) << length;
+        }
+    }
+
+#ifdef _WIN32
+    TEST(ProjectPathResolution, NetworkProjectsSaveOnBothSidesOfTheExtendedPathSwitch) {
+        const auto share = network_share();
+        if (!share) {
+            if (network_share_required()) {
+                FAIL() << "LFS_TEST_UNC_ROOT and LFS_TEST_UNC_LOCAL must name a reachable network share";
+            }
+            GTEST_SKIP() << "No network share provisioned (LFS_TEST_UNC_ROOT, LFS_TEST_UNC_LOCAL)";
+        }
+        LongPathDirectory run(share->local);
+        const fs::path local_root = run.path;
+        const fs::path network_root = share->network / run.path.filename();
+        std::error_code error;
+        const auto leaf = lfs::core::utf8_to_path("scène 🙂.licht");
+        std::uint64_t tag = 7300;
+        for (const auto length : kLengthsAroundExtendedPathSwitch) {
+            const auto directory = network_root / lfs::core::utf8_to_path("проект 保存 🙂") / std::to_string(length);
+            const auto network = with_native_length(directory, length, leaf);
+            ASSERT_EQ(network.native().size(), length);
+            const auto tail = network.lexically_relative(network_root);
+            const auto local = local_root / tail;
+            save_and_verify(network, tag += 10);
+            for (const auto& spelling : {network, detail::project_fs::native_path(network)}) {
+                const auto resolved = lfs::core::path_to_utf8(detail::project_fs::weakly_canonical(spelling, error));
+                ASSERT_FALSE(error) << length << ": " << error.message();
+                EXPECT_FALSE(resolved.starts_with(R"(\\?\)")) << resolved;
+                EXPECT_TRUE(resolved.ends_with(lfs::core::path_to_utf8(tail))) << resolved;
+            }
+            {
+                auto reader = require_result(ProjectReader::open(local));
+                EXPECT_EQ(reader.commit().commit_uuid, fixed_uuid(tag + 1));
+            }
+            auto lease = require_result(WriterLockLease::acquire(network));
+            auto local_writer = detail::WriterLock::acquire(local);
+            ASSERT_FALSE(local_writer) << length;
+            EXPECT_EQ(local_writer.error().code(), lfs::ErrorCode::Unavailable) << length;
+        }
     }
 #endif
 

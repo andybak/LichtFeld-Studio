@@ -176,7 +176,7 @@
                            data-style-decorator="asset.thumbnail_decorator" data-style-height="asset_card_thumbnail_height">
                         <span class="asset-health-badge" data-if="asset.health_badge" data-attr-class="'asset-health-badge ' + asset.health_tone" data-attr-title="asset.health_label"><span>!</span></span>
                         <span class="gallery-activity" data-if="asset.gallery_ring" data-attr-title="asset.gallery_tooltip"><img src="../icon/gallery-progress-ring.png"/><progress direction="clockwise" start-edge="top" data-attr-value="asset.gallery_progress_value"/></span>
-                        <span class="asset-thumbnail-placeholder" data-attr-title="asset.display_name" data-if="asset.shows_placeholder" aria-hidden="true"><img src="../icon/scene/splat.png" alt=""/></span>
+                        <span class="asset-thumbnail-placeholder" data-attr-title="asset.display_name" data-if="asset.shows_placeholder" aria-hidden="true"><img src="../icon/lichtfeld.png" alt=""/></span>
                       </div>
                       <div class="asset-card-body">
                         <div class="asset-card-title-row"><span class="asset-card-title" data-attr-title="asset.display_name">{{asset.display_name}}</span></div>
@@ -213,7 +213,7 @@
                       <div class="asset-list-thumb asset-thumb-project" data-style-decorator="asset.thumbnail_decorator">
                         <span class="asset-health-badge" data-if="asset.health_badge" data-attr-class="'asset-health-badge ' + asset.health_tone" data-attr-title="asset.health_label"><span>!</span></span>
                         <span class="gallery-activity" data-if="asset.gallery_ring" data-attr-title="asset.gallery_tooltip"><img src="../icon/gallery-progress-ring.png"/><progress direction="clockwise" start-edge="top" data-attr-value="asset.gallery_progress_value"/></span>
-                        <span class="asset-thumbnail-placeholder" data-attr-title="asset.display_name" data-if="asset.shows_placeholder" aria-hidden="true"><img src="../icon/scene/splat.png" alt=""/></span>
+                        <span class="asset-thumbnail-placeholder" data-attr-title="asset.display_name" data-if="asset.shows_placeholder" aria-hidden="true"><img src="../icon/lichtfeld.png" alt=""/></span>
                       </div>
                       <span class="asset-col asset-col-name">
                         <span class="asset-list-primary" data-attr-title="asset.display_name">{{asset.display_name}}</span>
@@ -347,10 +347,10 @@
                         <span class="contents-tag" data-if="part.current">@tr:projects.contents.current</span>
                         <span class="contents-tag" data-if="part.autosave">@tr:projects.contents.autosave</span>
                         <span class="contents-size" data-attr-title="part.size">{{part.size}}</span>
-                        <button class="btn btn--secondary contents-action" data-if="part.has_action" data-attr-disabled="part.disabled || part.action_disabled" data-event-click="contents_action(part.id, part.action)" data-attr-title="part.action_tooltip"><span>{{part.action_label}}</span></button>
-                        <button class="btn btn--secondary contents-action" data-if="part.has_secondary" data-attr-disabled="part.disabled" data-event-click="contents_action(part.id, part.secondary)" data-attr-title="part.secondary_label"><span>{{part.secondary_label}}</span></button>
-                        <button class="asset-button asset-button--small-icon contents-remove" data-if="part.removable" data-attr-disabled="part.disabled || part.remove_disabled" data-event-click="contents_action(part.id, 'remove')" data-attr-title="part.remove_label"><span class="asset-button-glyph">&#215;</span></button>
-                        <button class="asset-button asset-button--small-icon contents-remove" data-if="part.undo" data-attr-disabled="part.disabled" data-event-click="contents_action(part.id, 'undo_remove')" data-attr-title="contents_undo_label"><img src="../icon/undo.png"/></button>
+                        <button class="btn btn--secondary contents-action" data-if="part.has_action" data-attrif-disabled="part.disabled || part.action_disabled" data-event-click="contents_action(part.id, part.action)" data-attr-title="part.action_tooltip"><span>{{part.action_label}}</span></button>
+                        <button class="btn btn--secondary contents-action" data-if="part.has_secondary" data-attrif-disabled="part.disabled" data-event-click="contents_action(part.id, part.secondary)" data-attr-title="part.secondary_label"><span>{{part.secondary_label}}</span></button>
+                        <button class="asset-button asset-button--small-icon contents-remove" data-if="part.removable" data-attrif-disabled="part.disabled || part.remove_disabled" data-event-click="contents_action(part.id, 'remove')" data-attr-title="part.remove_label"><span class="asset-button-glyph">&#215;</span></button>
+                        <button class="asset-button asset-button--small-icon contents-remove" data-if="part.undo" data-attrif-disabled="part.disabled" data-event-click="contents_action(part.id, 'undo_remove')" data-attr-title="contents_undo_label"><img src="../icon/undo.png"/></button>
                        </div>
                        <span class="contents-detail text-muted" data-if="part.has_detail" data-attr-title="part.detail">{{part.detail}}</span>
                        <span class="contents-error status-error" data-if="part.has_error" data-attr-title="part.error">{{part.error}}</span>
@@ -394,7 +394,7 @@
           </div>
           <div class="asset-quick-look-thumb asset-thumb-project"
                data-style-decorator="quick_look_thumbnail">
-            <span class="asset-thumbnail-placeholder" data-attr-title="selected_asset_name" data-if="!quick_look_has_thumbnail" aria-hidden="true"><img src="../icon/scene/splat.png" alt=""/></span>
+            <span class="asset-thumbnail-placeholder" data-attr-title="selected_asset_name" data-if="!quick_look_has_thumbnail" aria-hidden="true"><img src="../icon/lichtfeld.png" alt=""/></span>
           </div>
           <div class="asset-quick-look-facts">
             <span>{{selected_asset_size}}</span><span>{{selected_asset_modified}}</span>

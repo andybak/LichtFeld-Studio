@@ -8,6 +8,7 @@
 #include "core/tensor.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "gui/rmlui/rml_image_file.hpp"
+#include "gui/rmlui/rml_preview_texture.hpp"
 #include "gui/rmlui/tensor_frosted_glass.hpp"
 #include "gui/ui_texture.hpp"
 #include "rendering/tensor_frame_uploads.hpp"
@@ -51,6 +52,7 @@ namespace lfs::vis::gui {
             std::string name;
             // Generated textures (glyph atlases) sample nearest, like the Vulkan renderer.
             bool linear = true;
+            bool preview = false;
         };
         struct Layer {
             Tensor image;
@@ -130,7 +132,6 @@ namespace lfs::vis::gui {
         std::optional<Module::Scissor> context_clip;
         std::optional<Module::Scissor> capture_area;
         bool mask_enabled = false;
-        bool transformed_scissor = false;
         std::vector<Rml::LayerHandle> layer_stack{0};
         std::unordered_map<Rml::LayerHandle, std::unique_ptr<Layer>> layers;
         Rml::LayerHandle next_layer = 1;
@@ -139,6 +140,7 @@ namespace lfs::vis::gui {
         TensorFrostedGlassBackdrop frosted_glass;
         uint64_t texture_generation = 0;
         bool preview_used = false;
+        PreviewTextureLoader previews;
 
         // Draws into one target are submitted together. Each entry owns its
         // tensors, so geometry and textures may be released before the flush.
@@ -198,7 +200,7 @@ namespace lfs::vis::gui {
             Module::Scissor rect{0, 0, width, height};
             if (context_clip)
                 rect = intersect(rect, *context_clip);
-            if (rml_scissor_enabled && !transformed_scissor)
+            if (rml_scissor_enabled)
                 rect = intersect(rect, rml_scissor);
             if (capture_area)
                 rect = intersect(rect, *capture_area);
@@ -288,7 +290,7 @@ namespace lfs::vis::gui {
                 return false;
             if (pending_target != &destination || clear)
                 flush();
-            const bool masked = fragment == "uiFragment" && (mask_enabled || transformed_scissor) && ensureMask();
+            const bool masked = fragment == "uiFragment" && mask_enabled && ensureMask();
             PendingDraw entry;
             auto& parameters = entry.parameters;
             const auto matrix = Rml::Matrix4f::ProjectOrtho(
@@ -310,6 +312,8 @@ namespace lfs::vis::gui {
                         texture->image = std::move(current);
                         preview_used = true;
                     }
+            if (texture && texture->preview)
+                preview_used = true;
             if (texture && texture->image && texture->image->is_valid()) {
                 parameters.texture_size = {uint32_t(texture->image->size(1)),
                                            uint32_t(texture->image->size(0))};
@@ -387,6 +391,7 @@ namespace lfs::vis::gui {
     void TensorRmlUiRenderer::shutdown() {
         if (!impl_)
             return;
+        impl_->previews.stop();
         impl_->pending.clear();
         impl_->pending_target = nullptr;
         for (const auto& quad : impl_->texture_quads)
@@ -410,6 +415,24 @@ namespace lfs::vis::gui {
         if (!impl_->graphics || !impl_->draw_program || !impl_->composite_program ||
             !impl_->mask_program)
             return false;
+        impl_->previews.uploadReady([this](Rml::TextureHandle handle, const Rml::String& source,
+                                           PreviewTexturePixels& pixels) {
+            auto* texture = reinterpret_cast<Texture*>(handle);
+            try {
+                auto image = std::make_shared<Tensor>(impl_->uploads.upload(
+                    std::as_bytes(std::span(pixels.pixels)),
+                    {std::size_t(pixels.height), std::size_t(pixels.width), 4}, DataType::UInt8));
+                image->set_name("ui.preview_texture");
+                if (texture->image)
+                    impl_->texture_bytes -= std::min(impl_->texture_bytes, texture->image->bytes());
+                impl_->texture_bytes += image->bytes();
+                texture->image = std::move(image);
+                return true;
+            } catch (const std::exception& error) {
+                LOG_ERROR("Could not upload tensor RmlUi preview texture '{}': {}", source, error.what());
+                return false;
+            }
+        });
         impl_->base = impl_->graphics->finalImageTensor(frame);
         impl_->layer_stack = {0};
         impl_->pending.clear();
@@ -436,7 +459,6 @@ namespace lfs::vis::gui {
         impl_->context_offset = {0, 0};
         impl_->context_clip.reset();
         impl_->rml_scissor_enabled = false;
-        impl_->transformed_scissor = false;
         impl_->mask_enabled = false;
     }
     void TensorRmlUiRenderer::setContextOffset(float x, float y) {
@@ -532,6 +554,21 @@ namespace lfs::vis::gui {
 
     Rml::TextureHandle TensorRmlUiRenderer::LoadTexture(Rml::Vector2i& dimensions,
                                                         const Rml::String& source) {
+        if (isPreviewTextureSource(source)) {
+            const auto request = parsePreviewTextureRequest(source);
+            if (!request)
+                return {};
+            dimensions = request->layoutDimensions();
+            static constexpr Rml::byte transparent_pixel[4] = {0, 0, 0, 0};
+            const auto handle = GenerateTexture({transparent_pixel, sizeof(transparent_pixel)}, {1, 1});
+            auto* texture = reinterpret_cast<Texture*>(handle);
+            if (!texture)
+                return {};
+            texture->linear = true;
+            texture->preview = true;
+            impl_->previews.load(handle, source, *request);
+            return handle;
+        }
         if (const auto id = tensorUrlId(source)) {
             auto image = uiTextureImage(*id);
             if (!image)
@@ -553,42 +590,19 @@ namespace lfs::vis::gui {
     }
 
     void TensorRmlUiRenderer::ReleaseTexture(Rml::TextureHandle handle) {
+        impl_->previews.cancel(handle);
         std::unique_ptr<Texture> texture(reinterpret_cast<Texture*>(handle));
         if (texture && texture->image)
             impl_->texture_bytes -= std::min(impl_->texture_bytes, texture->image->bytes());
     }
 
-    void TensorRmlUiRenderer::EnableScissorRegion(bool enable) {
-        impl_->rml_scissor_enabled = enable;
-        if (!enable)
-            impl_->transformed_scissor = false;
-    }
+    void TensorRmlUiRenderer::EnableScissorRegion(bool enable) { impl_->rml_scissor_enabled = enable; }
+    // RmlUi 6 passes the scissor in window space and clips transformed elements
+    // with clip masks, so the scissor stays a rectangle under any transform.
     void TensorRmlUiRenderer::SetScissorRegion(Rml::Rectanglei region) {
-        if (!impl_->rml_scissor_enabled)
-            return;
-        if (!impl_->transform_enabled) {
-            impl_->transformed_scissor = false;
-            impl_->rml_scissor = impl_->clampedRect(
-                float(region.Left()) + impl_->context_offset.x, float(region.Top()) + impl_->context_offset.y,
-                float(region.Right()) + impl_->context_offset.x, float(region.Bottom()) + impl_->context_offset.y);
-            return;
-        }
-        // A transformed region is a quad, not a rectangle. Like the Vulkan
-        // stencil path it replaces the clip mask with the region's coverage.
-        std::array<Rml::Vertex, 4> vertices{};
-        vertices[0].position = Rml::Vector2f(region.TopLeft());
-        vertices[1].position = Rml::Vector2f(region.TopRight());
-        vertices[2].position = Rml::Vector2f(region.BottomRight());
-        vertices[3].position = Rml::Vector2f(region.BottomLeft());
-        constexpr std::array indices{0, 2, 1, 0, 3, 2};
-        impl_->transformed_scissor = false;
-        const bool mask_enabled = impl_->mask_enabled;
-        if (const auto geometry = CompileGeometry({vertices.data(), vertices.size()}, {indices.data(), indices.size()})) {
-            RenderToClipMask(Rml::ClipMaskOperation::Set, geometry, {});
-            ReleaseGeometry(geometry);
-        }
-        impl_->mask_enabled = mask_enabled;
-        impl_->transformed_scissor = true;
+        impl_->rml_scissor = impl_->clampedRect(
+            float(region.Left()) + impl_->context_offset.x, float(region.Top()) + impl_->context_offset.y,
+            float(region.Right()) + impl_->context_offset.x, float(region.Bottom()) + impl_->context_offset.y);
     }
     void TensorRmlUiRenderer::EnableClipMask(bool enable) { impl_->mask_enabled = enable; }
 
@@ -802,9 +816,15 @@ namespace lfs::vis::gui {
         impl_->capture_area.reset();
     }
     uint64_t TensorRmlUiRenderer::previewTextureGeneration() const {
-        return impl_->texture_generation + uiTextureGeneration();
+        return impl_->texture_generation + uiTextureGeneration() + impl_->previews.generation();
     }
     bool TensorRmlUiRenderer::currentContextUsedPreviewTexture() const { return impl_->preview_used; }
+    PreviewTextureStatus TensorRmlUiRenderer::previewTextureStatus(const std::string& source) const {
+        return impl_->previews.status(source);
+    }
+    void TensorRmlUiRenderer::setPreviewMemoryProvider(PreviewMemoryProvider provider) {
+        impl_->previews.setMemoryProvider(std::move(provider));
+    }
     UiRendererMemoryStatistics TensorRmlUiRenderer::memoryStatistics() const {
         const std::size_t backdrop_bytes = impl_->frosted_glass.bytes();
         std::size_t layer_bytes = 0;

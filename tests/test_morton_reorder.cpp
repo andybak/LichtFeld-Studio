@@ -5,6 +5,7 @@
 #include "core/cuda/sh_layout.cuh"
 #include "core/error.hpp"
 #include "core/event_bridge/control_boundary.hpp"
+#include "core/memory_pressure.hpp"
 #include "core/parameters.hpp"
 #include "core/scene.hpp"
 #include "core/sh_value_quant.hpp"
@@ -18,6 +19,7 @@
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/live_model_mutation_guard.hpp"
 #include "lfs/training/morton_reorder.hpp"
+#include "lfs/training/ops/registry.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "optimizer/adam_optimizer.hpp"
@@ -252,6 +254,53 @@ TEST(MortonReorderTest, CadenceMatchesStopRefineAndZeroDisables) {
     EXPECT_FALSE(morton::should_reorder(4999, 5000, 25000));
 }
 
+// A few splats far outside the scene must not stretch the grid until the rest shares one Morton cell: equal codes
+// would keep the near points in their (random) input order, and neighbouring rows would sit far apart in space.
+// Runs on the selected tensor backend through its Morton ops.
+TEST(MortonReorderTest, DistantOutliersKeepTheNearPointsSpreadOverManyCells) {
+    if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend()))
+        GTEST_SKIP() << "GPU tensor backend unavailable";
+    constexpr size_t kNear = 32768;
+    constexpr size_t kFar = 8;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    std::vector<float> means;
+    means.reserve((kNear + kFar) * 3);
+    for (size_t i = 0; i < kNear * 3; ++i)
+        means.push_back(unit(rng));
+    for (size_t i = 0; i < kFar; ++i) {
+        const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+        means.insert(means.end(), {sign * 1e5f, sign * 2e5f * static_cast<float>(i + 1), -sign * 5e4f});
+    }
+    const auto n = kNear + kFar;
+    const auto perm = lfs::training::training_morton_ops()
+                          .permutation(Tensor::from_vector(means, {n, size_t{3}}, Device::GPU))
+                          .to(DataType::Float32)
+                          .cpu()
+                          .to_vector();
+    ASSERT_EQ(perm.size(), n);
+
+    double step_sum = 0.0;
+    size_t steps = 0;
+    int64_t previous = -1;
+    for (const float value : perm) {
+        const auto row = static_cast<int64_t>(value);
+        if (row >= static_cast<int64_t>(kNear))
+            continue;
+        if (previous >= 0) {
+            const float* a = means.data() + previous * 3;
+            const float* b = means.data() + row * 3;
+            step_sum += std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) +
+                                  (a[2] - b[2]) * (a[2] - b[2]));
+            ++steps;
+        }
+        previous = row;
+    }
+    ASSERT_EQ(steps, kNear - 1);
+    // Unsorted, consecutive near points lie about 0.66 apart; sorted over a fine grid a few hundredths.
+    EXPECT_LT(step_sum / static_cast<double>(steps), 0.1);
+}
+
 class MortonReorderCudaTest : public lfs::test::CudaBackendTest {};
 
 TEST_F(MortonReorderCudaTest, PreservesPerRowAttributesAndAdamMoments) {
@@ -369,6 +418,48 @@ TEST_F(MortonReorderCudaTest, PreservesPerRowAttributesAndAdamMoments) {
     }
 
     ASSERT_TRUE(splat.shN_value_quantized());
+}
+
+// Three bound blocks leave the q16 SH bounds two floats past a float4
+// boundary; the Adam bounds the reorder takes after them must stay aligned.
+TEST_F(MortonReorderCudaTest, OddBoundBlockCountKeepsAdamMomentsAligned) {
+    const ShValueQuantGuard quant_guard{true};
+    constexpr size_t n = 3 * joint_adam::kBlockSize - 100;
+    auto splat = make_mixed_splat(n, 3);
+    ASSERT_TRUE(sh_value::apply_shN_value_quant(splat));
+
+    AdamConfig cfg;
+    cfg.initial_capacity = n;
+    AdamOptimizer opt(splat, cfg);
+    opt.allocate_gradients(n);
+    auto* means_state = opt.get_state_mutable(ParamType::Means);
+    ASSERT_NE(means_state, nullptr);
+    fill_joint_contiguous(
+        *means_state, n, 3,
+        [](size_t i, int a) { return 0.01f * static_cast<float>(i + 1) * static_cast<float>(a + 1); },
+        [](size_t i, int a) { return 1.0e-4f * static_cast<float>(i + 1) * static_cast<float>(a + 1); });
+    std::vector<float> m_before;
+    std::vector<float> v_before;
+    decode_joint_contiguous_host(*means_state, n, 3, m_before, v_before);
+
+    const auto result = morton::apply_morton_reorder(splat, &opt);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_TRUE(result.applied);
+    const auto perm = result.permutation.cpu().contiguous();
+    const auto* ip = perm.ptr<std::int64_t>();
+
+    std::vector<float> m_after;
+    std::vector<float> v_after;
+    decode_joint_contiguous_host(*opt.get_state(ParamType::Means), n, 3, m_after, v_after);
+    for (size_t i = 0; i < n; ++i) {
+        const auto src = static_cast<size_t>(ip[i]);
+        for (int a = 0; a < 3; ++a) {
+            const size_t di = i * 3 + static_cast<size_t>(a);
+            const size_t si = src * 3 + static_cast<size_t>(a);
+            EXPECT_NEAR(m_after[di], m_before[si], std::max(0.02f, 2.0e-4f * std::abs(m_before[si]))) << i;
+            EXPECT_NEAR(v_after[di], v_before[si], std::max(0.01f, 2.0e-4f * std::abs(v_before[si]))) << i;
+        }
+    }
 }
 
 TEST_F(MortonReorderCudaTest, FrozenRangesSkipLeavesRowsUntouched) {
@@ -892,6 +983,7 @@ TEST_F(MortonReorderCudaTest, ArenaScratchMatchesAllocationFallbackBytewise) {
     EXPECT_EQ(device_bytes(arena_splat.shN()), device_bytes(fallback_splat.shN()));
     EXPECT_EQ(device_bytes(arena_splat.shN_value_bounds()), device_bytes(fallback_splat.shN_value_bounds()));
     EXPECT_EQ(device_bytes(arena_splat.means()), device_bytes(fallback_splat.means()));
+    EXPECT_EQ(device_bytes(arena_splat.rotation_raw()), device_bytes(fallback_splat.rotation_raw()));
     for (const auto type : AdamOptimizer::all_param_types()) {
         const auto* a = arena_opt.get_state(type);
         const auto* f = fallback_opt.get_state(type);

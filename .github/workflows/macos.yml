@@ -82,7 +82,7 @@ jobs:
           git clone --filter=blob:none https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
           # The vcpkg tool checkout must include the versions used by our overlays;
           # vcpkg.json separately pins the baseline for registry dependencies.
-          git -C "$VCPKG_ROOT" checkout dc1232a6e05dcc49703091e83743e3b4df9b9b7c
+          git -C "$VCPKG_ROOT" checkout 9eec002df1cd109f8f104cd966a763daf9751489
           "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
 
       - name: Configure
@@ -123,6 +123,12 @@ jobs:
               print(f"{binary.name}: macOS deployment baseline verified")
           PYTHON
 
+      - name: Run shared tensor operation CPU contracts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cmake --build build-macos-release --target tensor_operation_contracts training_hip_contracts tensor_backend_selftest_args --parallel 2
+          ctest --test-dir build-macos-release --output-on-failure --no-tests=error -R '^(TensorOperationContracts[.](CPU|Runner)|TrainingBackendContracts[.]CPU|TensorBackendSelftestArgs[.]CPU)$'
+
       - name: Check native Finder drag-and-drop event bridge (no GPU)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -141,6 +147,14 @@ jobs:
           icd="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json"
           test -f "$icd"
           VK_DRIVER_FILES="$icd" ctest --test-dir build-macos-release -R '^lichtfeld_tests$' --no-tests=error --verbose
+
+      - name: Run tensor rasterizer polygon and projection contracts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          icd="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json"
+          test -f "$icd"
+          VK_DRIVER_FILES="$icd" ctest --test-dir build-macos-release \
+            -R '^TensorRasterizerContracts$' --no-tests=error --verbose
 
       - name: Check Vulkan HiGS depth independently of Metal tensors
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

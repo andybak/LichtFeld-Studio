@@ -171,7 +171,7 @@ TEST_F(DualRepOptimizer, CheckpointRoundtripAfterFusedPrepareWithQuantOn) {
 
     ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
                     temp_dir, past_warmup, strategy, params,
-                    nullptr, nullptr, nullptr, nullptr)
+                    nullptr, nullptr, nullptr)
                     .has_value());
 
     auto target_model = std::make_unique<SplatData>(make_sh_splat(1, sh_degree));
@@ -180,7 +180,7 @@ TEST_F(DualRepOptimizer, CheckpointRoundtripAfterFusedPrepareWithQuantOn) {
     auto load_params = params;
     const auto loaded = load_checkpoint(
         lfs::test::checkpoint_fixture_path(temp_dir), target,
-        load_params, nullptr, nullptr, nullptr, nullptr);
+        load_params, nullptr, nullptr, nullptr);
     ASSERT_TRUE(loaded.has_value()) << loaded.error()
                                     << " — save→load after fused prepare must not throw "
                                        "'state size does not match model'";
@@ -387,6 +387,51 @@ TEST_F(DualRepOptimizer, JointAddNewParamsGatherShNGrowsMoments) {
         << "joint gather must grow packed moment buffer";
 }
 
+// q16 growth stages its fp32 rows a few blocks at a time; the encoded result
+// must be the same as staging every new row at once.
+TEST_F(DualRepOptimizer, QuantizedShNGatherInPiecesMatchesOnePass) {
+    CodecsOnGuard guard;
+    constexpr size_t n0 = 300001;
+    constexpr size_t n_new = 900003;
+    std::vector<int> host_indices(n_new);
+    for (size_t i = 0; i < n_new; ++i) {
+        host_indices[i] = static_cast<int>((i * 7919u + 13u) % n0);
+    }
+    const auto indices =
+        Tensor::from_vector(host_indices, TensorShape({n_new}), Device::GPU).to(DataType::Int64);
+    const auto grow_rows = [](SplatData& splat) {
+        for (auto* t : {&splat.means(), &splat.sh0(), &splat.scaling_raw(), &splat.rotation_raw(),
+                        &splat.opacity_raw()}) {
+            t->reserve(n0 + n_new);
+            t->append_zeros(n_new);
+        }
+    };
+
+    auto pieces = make_sh_splat(n0, 3);
+    ASSERT_TRUE(sh_value::apply_shN_value_quant(pieces));
+    AdamOptimizer opt(pieces, make_cfg(n0 + n_new));
+    opt.allocate_gradients(n0 + n_new);
+    grow_rows(pieces);
+    opt.add_new_params_gather(ParamType::ShN, indices);
+
+    auto one_pass = make_sh_splat(n0, 3);
+    ASSERT_TRUE(sh_value::apply_shN_value_quant(one_pass));
+    grow_rows(one_pass);
+    auto canonical = Tensor::zeros({n_new, one_pass.max_sh_coeffs_rest(), size_t{3}}, Device::GPU);
+    sh_value::gather_shN_to_canonical(one_pass, indices, canonical, n0);
+    sh_value::append_canonical_to_shN(one_pass, canonical, n0);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    ASSERT_TRUE(pieces.shN_value_quantized());
+    const auto bytes_of = [](const Tensor& t) {
+        const auto host = t.cpu();
+        const auto* p = static_cast<const unsigned char*>(host.data_ptr());
+        return std::vector<unsigned char>(p, p + host.bytes());
+    };
+    EXPECT_EQ(bytes_of(pieces.shN()), bytes_of(one_pass.shN()));
+    EXPECT_EQ(bytes_of(pieces.shN_value_bounds()), bytes_of(one_pass.shN_value_bounds()));
+}
+
 // ---------------------------------------------------------------------------
 // n_primitives set; N%256≠0 prepare does not set q16 OOB conditions
 // ---------------------------------------------------------------------------
@@ -590,7 +635,7 @@ TEST_F(DualRepOptimizer, MCMC_QuantOn_MidRunSaveLoadResume) {
 
     ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
                     temp_dir, mid_iter, strategy, params,
-                    nullptr, nullptr, nullptr, nullptr)
+                    nullptr, nullptr, nullptr)
                     .has_value());
 
     auto target_model = std::make_unique<SplatData>(make_sh_splat(1, sh_degree));
@@ -599,7 +644,7 @@ TEST_F(DualRepOptimizer, MCMC_QuantOn_MidRunSaveLoadResume) {
     auto load_params = params;
     const auto loaded = load_checkpoint(
         lfs::test::checkpoint_fixture_path(temp_dir), target,
-        load_params, nullptr, nullptr, nullptr, nullptr);
+        load_params, nullptr, nullptr, nullptr);
     ASSERT_TRUE(loaded.has_value()) << loaded.error()
                                     << " — quantized mid-run resume must load";
     EXPECT_EQ(*loaded, mid_iter);

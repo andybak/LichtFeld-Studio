@@ -7,6 +7,7 @@
 #include "../dataset.hpp"
 #include "core/error.hpp"
 #include "core/nn/models/lpips.hpp"
+#include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
@@ -14,10 +15,12 @@
 #include "lfs/training/ops/loss.hpp"
 #include "lfs/training/ops/raster.hpp"
 #include "training/optimizer/render_output.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -58,11 +61,66 @@ namespace lfs::training {
         float compute(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
                       const lfs::core::Tensor& mask = {});
 
+        // Preserve complete-window scoring where available; normalize partial windows. Complete windows read the
+        // unmasked SSIM map, which shared_map keeps across calls on the same image pair when given.
+        float compute_evaluation(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
+                                 const lfs::core::Tensor& mask, bool complete_windows_only,
+                                 std::string_view camera_name, lfs::core::Tensor* shared_map = nullptr);
+
     private:
+        float compute_impl(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
+                           const lfs::core::Tensor& mask, bool normalize_windows,
+                           lfs::core::Tensor* shared_map = nullptr);
         bool apply_valid_padding_;
         const lfs::gpu_ops::PhotometricOps* ops_ = nullptr;
         lfs::gpu_ops::PhotoSaved saved_{};
     };
+
+    // Scores of one pixel set listed in eval_mask_report.
+    struct MaskSetMetrics {
+        std::optional<float> psnr;
+        std::optional<float> ssim;
+        std::optional<float> lpips;
+        std::optional<float> flip;
+        float evaluated_pixel_fraction = 0.0f;
+        std::string skipped_reason;
+        // With calibration correction, the headline set's scores after aligning the render onto the photograph.
+        std::optional<float> psnr_aligned;
+        std::optional<float> ssim_aligned;
+        std::optional<float> lpips_aligned;
+    };
+
+    // The scores of every scored pixel set, the headline set's included.
+    struct PixelSetScores {
+        std::array<std::optional<MaskSetMetrics>, lfs::core::param::kEvalPixelSets.size()> by_set;
+
+        [[nodiscard]] std::optional<MaskSetMetrics>& operator[](const lfs::core::param::EvalPixelSet set) {
+            return by_set[static_cast<size_t>(set)];
+        }
+        [[nodiscard]] const std::optional<MaskSetMetrics>& operator[](const lfs::core::param::EvalPixelSet set) const {
+            return by_set[static_cast<size_t>(set)];
+        }
+        [[nodiscard]] bool any() const {
+            return std::ranges::any_of(by_set, [](const auto& set) { return set.has_value(); });
+        }
+    };
+
+    // Key of a pixel set's object in per_image_metrics.json and compare.json.
+    [[nodiscard]] inline constexpr std::string_view pixel_set_json_key(const lfs::core::param::EvalPixelSet set) {
+        return set == lfs::core::param::EvalPixelSet::Mask ? "masked" : lfs::core::param::eval_pixel_set_name(set);
+    }
+
+    [[nodiscard]] inline constexpr std::string_view pixel_set_label(const lfs::core::param::EvalPixelSet set) {
+        switch (set) {
+        case lfs::core::param::EvalPixelSet::Mask:
+            return "Mask";
+        case lfs::core::param::EvalPixelSet::Unmasked:
+            return "Unmasked";
+        case lfs::core::param::EvalPixelSet::Inverted:
+            return "Inverted";
+        }
+        return "Mask";
+    }
 
     struct ViewMetrics {
         int index = 0;
@@ -78,6 +136,11 @@ namespace lfs::training {
         float evaluated_pixel_fraction = 0.0f;
         bool validity_mask_applied = false;
         std::string skipped_reason;
+        PixelSetScores sets;
+        // With calibration correction, the scores after aligning the render onto the photograph.
+        std::optional<float> psnr_aligned;
+        std::optional<float> ssim_aligned;
+        std::optional<float> lpips_aligned;
     };
 
     struct EvalMetrics {
@@ -89,6 +152,7 @@ namespace lfs::training {
         int num_gaussians = 0;
         int iteration = 0;
         bool valid = false;
+        bool cancelled = false;
         std::optional<float> normal_angle_deg;
         std::optional<float> depth_absrel;
         float bias_r = 0.0f;
@@ -97,14 +161,28 @@ namespace lfs::training {
         float bias_corr_r = 0.0f;
         float bias_corr_g = 0.0f;
         float bias_corr_b = 0.0f;
+        // With scored pixel sets, the fields above are the headline set's.
+        lfs::core::param::EvalPixelSet headline = lfs::core::param::EvalPixelSet::Mask;
+        PixelSetScores sets;
         std::vector<ViewMetrics> views;
+        // With calibration correction, the mean scores after aligning each render onto its photograph; the scores
+        // above stay the plain ones.
+        std::optional<float> psnr_aligned;
+        std::optional<float> ssim_aligned;
+        std::optional<float> lpips_aligned;
+        std::string alignment_summary;
 
         [[nodiscard]] std::string to_string() const {
+            if (cancelled) {
+                return "Evaluation stopped";
+            }
             if (!valid) {
                 return "No valid evaluation images";
             }
             std::stringstream ss;
             ss << std::fixed << std::setprecision(4);
+            if (sets.any())
+                ss << pixel_set_label(headline) << " ";
             ss << "PSNR: " << psnr
                << ", SSIM: " << ssim;
             if (lpips && std::isfinite(*lpips)) {
@@ -126,11 +204,40 @@ namespace lfs::training {
             return ss.str();
         }
 
-        static std::string to_csv_header() {
-            return "iteration,psnr,ssim,lpips,time_per_image,num_gaussians,normal_angle_deg,depth_absrel,bias_r,bias_g,bias_b,bias_corr_r,bias_corr_g,bias_corr_b,flip";
+        // "PSNR: ..., SSIM: ..., LPIPS: ..." of the aligned scores, empty without them.
+        [[nodiscard]] std::string aligned_scores() const {
+            if (!psnr_aligned && !ssim_aligned && !lpips_aligned)
+                return {};
+            const auto score = [](const std::optional<float>& value) {
+                return value && std::isfinite(*value) ? std::format("{:.4f}", *value) : std::string("-");
+            };
+            return std::format("PSNR: {}, SSIM: {}, LPIPS: {}", score(psnr_aligned), score(ssim_aligned),
+                               score(lpips_aligned));
         }
 
-        [[nodiscard]] std::string to_csv_row() const {
+        [[nodiscard]] std::vector<std::string> mask_set_summaries() const {
+            const auto score = [](const std::optional<float>& value) {
+                return value && std::isfinite(*value) ? std::format("{:.4f}", *value) : std::string("-");
+            };
+            std::vector<std::string> lines;
+            for (const auto pixel_set : lfs::core::param::kEvalPixelSets) {
+                const auto& set = sets[pixel_set];
+                if (set && pixel_set != headline)
+                    lines.push_back(std::format("{} PSNR: {}, SSIM: {}, LPIPS: {}{}, pixels: {:.1f}%",
+                                                pixel_set_label(pixel_set), score(set->psnr), score(set->ssim),
+                                                score(set->lpips), set->flip ? ", FLIP: " + score(set->flip) : "",
+                                                100.0f * set->evaluated_pixel_fraction));
+            }
+            return lines;
+        }
+
+        // The aligned scores are appended last, so the columns before them keep their positions.
+        static std::string to_csv_header(const bool aligned = false) {
+            return std::string("iteration,psnr,ssim,lpips,time_per_image,num_gaussians,normal_angle_deg,depth_absrel,bias_r,bias_g,bias_b,bias_corr_r,bias_corr_g,bias_corr_b,flip") +
+                   (aligned ? ",psnr_aligned,ssim_aligned,lpips_aligned" : "");
+        }
+
+        [[nodiscard]] std::string to_csv_row(const bool aligned = false) const {
             std::stringstream ss;
             ss << iteration << ","
                << std::fixed << std::setprecision(6)
@@ -153,6 +260,13 @@ namespace lfs::training {
                << "," << bias_corr_r << "," << bias_corr_g << "," << bias_corr_b << ",";
             if (flip && std::isfinite(*flip)) {
                 ss << *flip;
+            }
+            if (aligned) {
+                for (const auto& score : {psnr_aligned, ssim_aligned, lpips_aligned}) {
+                    ss << ",";
+                    if (score && std::isfinite(*score))
+                        ss << *score;
+                }
             }
             return ss.str();
         }
@@ -191,6 +305,9 @@ namespace lfs::training {
         EvaluationViewInputs inputs;
         RenderOutput output;
         lfs::core::Tensor raw_image;
+        // With calibration correction, output.image before it is put on the reference's grid, so the aligned scores
+        // round their render once, after aligning it.
+        lfs::core::Tensor unrounded_image;
         lfs::core::Tensor metric_mask;
         lfs::core::Tensor validity_mask; // [H,W] where the render warped to the source grid has a pixel
         EvaluationRenderGeometry render_geometry;
@@ -210,14 +327,12 @@ namespace lfs::training {
         lfs::core::Tensor means; // [N,3] GPU Float32 in the training world frame
         int radius = 2;
         int close = 3;
-        bool invert = false;
     };
 
     // A splat whose rendered coverage selects the evaluated pixels.
     struct EvaluationSplat {
         lfs::core::SplatData model; // GPU, SH degree 0, in the training world frame
         float opacity = 0.85f;      // rendered opacity a pixel needs to count as covered
-        bool invert = false;
     };
 
     struct EvaluationMaskSources {
@@ -228,7 +343,7 @@ namespace lfs::training {
     };
 
     [[nodiscard]] lfs::Result<EvaluationMesh> load_evaluation_mesh(
-        const std::filesystem::path& path, const std::array<float, 3>& training_origin, bool invert);
+        const std::filesystem::path& path, const std::array<float, 3>& training_origin);
 
     // A splat PLY moved into the training frame, kept with its geometry and opacity only.
     [[nodiscard]] lfs::Result<lfs::core::SplatData> load_evaluation_splat(
@@ -245,6 +360,23 @@ namespace lfs::training {
 
     using EvaluationRenderFn =
         std::function<lfs::Result<EvaluationRenderResult>(lfs::core::Camera&, float)>;
+    // Receives the dataset view and the camera to render it with, which differs once undistorted or resized.
+    using EvaluationViewRenderFn =
+        std::function<lfs::Result<EvaluationRenderResult>(lfs::core::Camera&, lfs::core::Camera&, float)>;
+
+    // Renders warped into a distorted lens are made at this multiple of the warp's pinhole grid.
+    inline constexpr int kEvaluationWarpSupersample = 2;
+
+    // What MetricsEvaluator::evaluate_views scores against each view's reference image.
+    struct EvaluationViewSource {
+        EvaluationViewRenderFn render;
+        int num_gaussians = 0;
+        // Images that exist at one size, like files, are warped at that size.
+        int warp_supersample = kEvaluationWarpSupersample;
+        std::filesystem::path image_dir;                                   // Where images are saved; empty = <output>/eval_step_<iteration>
+        std::array<std::string, 2> image_labels{"Ground Truth", "Render"}; // Captions in saved images, left first
+        bool report_scores = true;                                         // False: only the caller sees the scores, not the report or the GUI
+    };
 
     [[nodiscard]] lfs::Error evaluation_error(std::string detail, lfs::core::SourceSite site);
 
@@ -259,7 +391,18 @@ namespace lfs::training {
         const EvaluationViewInputs* cached_inputs = nullptr,
         lfs::io::PipelinedImageLoader* image_loader = nullptr,
         const EvaluationMaskSources& mask_sources = {},
-        const lfs::core::Tensor& background = {});
+        const lfs::core::Tensor& background = {},
+        int warp_supersample = kEvaluationWarpSupersample);
+
+    // A loader sized for decoding one evaluation image at a time.
+    [[nodiscard]] std::unique_ptr<lfs::io::PipelinedImageLoader> make_eval_image_loader(
+        const lfs::core::param::TrainingParameters& params);
+
+    // Load parameters that decode path the way camera's reference image is decoded for evaluation, so identical
+    // files score identically. undistort=false keeps the image in its own lens when the reference is undistorted.
+    [[nodiscard]] lfs::io::LoadParams evaluation_load_params_like_reference(
+        const std::filesystem::path& path, const lfs::core::Camera& camera,
+        const lfs::core::param::TrainingParameters& params, bool undistort);
 
     [[nodiscard]] std::optional<float> mean_normal_angle_deg(
         const lfs::core::Tensor& rendered_normal,
@@ -282,14 +425,16 @@ namespace lfs::training {
 
     // Adds this step's result for one image to the per-image document, which maps
     // image names to their size and evaluations. An earlier entry for the same
-    // step and split is replaced; entries stay sorted by step.
+    // step and split is replaced; entries stay sorted by step. With `pixel_sets` (the run scored extra pixel sets)
+    // the scores of each set sit under its own key: masked, unmasked, inverted.
     [[nodiscard]] nlohmann::json add_view_evaluation(nlohmann::json document, const ViewMetrics& view, int step,
-                                                     std::string_view split);
+                                                     std::string_view split, bool pixel_sets);
 
     // Metrics reporter class
     class MetricsReporter {
     public:
-        explicit MetricsReporter(const std::filesystem::path& output_dir);
+        // `aligned_scores` adds the aligned score columns to a new metrics.csv; an existing file keeps its columns.
+        explicit MetricsReporter(const std::filesystem::path& output_dir, bool aligned_scores = false);
 
         void add_metrics(const EvalMetrics& metrics);
 
@@ -308,6 +453,7 @@ namespace lfs::training {
         const std::filesystem::path csv_path_;
         const std::filesystem::path txt_path_;
         const std::filesystem::path per_image_path_;
+        bool aligned_columns_ = false;
     };
 
     // Main evaluator class that handles all metrics computation and visualization
@@ -338,8 +484,8 @@ namespace lfs::training {
         void set_appearance(AppearanceFn fn) { appearance_ = std::move(fn); }
         [[nodiscard]] bool has_appearance() const { return static_cast<bool>(appearance_); }
 
-        void set_lpips_weights_path(std::optional<std::filesystem::path> path) {
-            _lpips_weights_path = std::move(path);
+        void set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer) {
+            _lpips_weights_preparer = std::move(preparer);
             _lpips_metric.reset();
             _lpips_load_attempted = false;
         }
@@ -352,6 +498,10 @@ namespace lfs::training {
         }
         void set_eval_points(EvaluationPoints points) { _eval_points = std::move(points); }
         void set_eval_splat(EvaluationSplat splat) { _eval_splat = std::move(splat); }
+        // Installs the configured eval_mask when it is a splat or point PLY, a mask folder, a box or a mesh, with
+        // files in a frame whose origin is training_origin. False for masks that need the trained scene: the crop
+        // box, the initial points and depth.
+        [[nodiscard]] lfs::Result<bool> install_eval_mask_source(const std::array<float, 3>& training_origin);
         [[nodiscard]] EvaluationMaskSources mask_sources() const {
             return {.mesh = eval_mesh(),
                     .points = _eval_points ? &*_eval_points : nullptr,
@@ -377,7 +527,19 @@ namespace lfs::training {
                              const lfs::core::SplatData& splatData,
                              std::shared_ptr<CameraDataset> val_dataset,
                              lfs::core::Tensor& background,
-                             lfs::io::PipelinedImageLoader* image_loader = nullptr);
+                             lfs::io::PipelinedImageLoader* image_loader = nullptr,
+                             std::function<bool()> on_view_boundary = {});
+
+        // Where a green infill's mesh sits relative to the training model.
+        void set_training_origin(const std::array<float, 3>& origin) { _training_origin = origin; }
+
+        // Scores what source.render returns for each view against the view's reference image.
+        EvalMetrics evaluate_views(int iteration,
+                                   std::shared_ptr<CameraDataset> val_dataset,
+                                   const EvaluationViewSource& source,
+                                   const lfs::core::Tensor& background,
+                                   lfs::io::PipelinedImageLoader* image_loader = nullptr,
+                                   std::function<bool()> on_view_boundary = {});
 
         // Save final report
         void save_report() const {
@@ -392,6 +554,7 @@ namespace lfs::training {
         }
 
     private:
+        std::array<float, 3> _training_origin{0.0f, 0.0f, 0.0f};
         [[nodiscard]] std::string_view evaluated_split() const {
             return _params.optimization.eval_all ? "train" : "test";
         }
@@ -404,7 +567,7 @@ namespace lfs::training {
         std::unique_ptr<PSNR> _psnr_metric;
         std::unique_ptr<SSIM> _ssim_metric;
         std::optional<lfs::core::nn::models::Lpips> _lpips_metric;
-        std::optional<std::filesystem::path> _lpips_weights_path;
+        std::function<std::optional<core::nn::WeightFile>()> _lpips_weights_preparer;
         bool _lpips_load_attempted = false;
         std::unique_ptr<MetricsReporter> _reporter;
         AppearanceFn appearance_;

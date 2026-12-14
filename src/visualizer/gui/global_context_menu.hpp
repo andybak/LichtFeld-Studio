@@ -28,6 +28,7 @@ namespace lfs::vis::gui {
 
     struct PanelInputState;
     class RmlUIManager;
+    class SequencerExportWorkflowTest;
 
     struct ContextMenuItem {
         std::string label{};
@@ -36,6 +37,7 @@ namespace lfs::vis::gui {
         bool is_label = false;
         bool is_submenu_item = false;
         bool is_active = false;
+        bool is_disabled = false;
         std::string icon = {};
         std::string shortcut = {};
     };
@@ -63,6 +65,7 @@ namespace lfs::vis::gui {
         void preload();
 
     private:
+        friend class SequencerExportWorkflowTest;
         void initContext();
         bool syncTheme();
         void hide();

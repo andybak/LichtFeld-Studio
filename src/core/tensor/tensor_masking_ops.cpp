@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "backend/backend_driver.hpp"
 #include "core/cuda_error.hpp"
 #include "core/detail/tensor_half.hpp"
 #include "core/device_fault.hpp"
@@ -134,6 +135,13 @@ namespace lfs::core {
         void assert_async_index_tensor(const Tensor& indices, size_t upper_bound,
                                        std::string_view operation, bool check_bounds,
                                        const bool allow_negative = false) {
+            // These native adapters validate bounds in their kernels and report
+            // faults at synchronization. Int64 clamp/wrap never narrows first.
+            if (indices.device() == Device::GPU &&
+                (operation == "gather" || operation == "index_select_into" || operation == "index_copy_" || operation == "index_add_")) {
+                assert_index_tensor_host_only(indices, upper_bound, operation);
+                return;
+            }
 #ifdef NDEBUG
             if (indices.device() == Device::GPU) {
                 assert_index_tensor_host_only(indices, upper_bound, operation);
@@ -141,6 +149,10 @@ namespace lfs::core {
             }
 #endif
             assert_index_tensor(indices, upper_bound, operation, check_bounds, allow_negative);
+        }
+
+        bool needs_int32_index_cast(const Tensor& indices, const Tensor& consumer) {
+            return consumer.device() != Device::GPU && indices.dtype() == DataType::Int64;
         }
 
         Tensor index_cast(const Tensor& indices, const Tensor& consumer, size_t extent, BoundaryMode mode = BoundaryMode::Assert) {
@@ -177,11 +189,7 @@ namespace lfs::core {
 
         // §1.9 host entry: reject graph capture before checked index_select launch.
         void reject_index_select_graph_capture(const Tensor& tensor, const cudaStream_t stream) {
-            if (internal::backend_ops_for(tensor).stream_is_capturing(internal::ExecContext{stream})) {
-#if LFS_HAS_CUDA
-                throw_device_fault_graph_capture_error(stream, LFS_SOURCE_SITE_CURRENT());
-#endif
-            }
+            internal::backend_ops_for(tensor).validate_checked_index_execution(internal::ExecContext{stream});
         }
     } // namespace
 
@@ -530,8 +538,8 @@ namespace lfs::core {
 
         auto indices_same_device = ensure_same_device(indices);
 
-        // Keep Int64 indices, don't convert to Int32 (causes corruption)
-        bool is_int64 = indices_same_device.dtype() == DataType::Int64;
+        // GPU adapters accept native Int32/Int64 indices.
+        const bool is_int64 = needs_int32_index_cast(indices_same_device, *this);
         Tensor indices_int32;
         if (is_int64) {
             // Only convert for the kernel call, not in-place
@@ -567,14 +575,7 @@ namespace lfs::core {
                 internal::ExecContext{execution_stream});
 #ifndef NDEBUG
             if (device_fault_assert_path) {
-                if (internal::gpu_backend_tag(*this) != GpuBackend::CUDA) {
-                    internal::backend_ops_for(*this).synchronize_stream(
-                        internal::ExecContext{execution_stream});
-                } else {
-                    lfs::core::device_fault_await_and_consume_or_throw(
-                        execution_stream, "tensor.masking.index_select.assert",
-                        LFS_SOURCE_SITE_CURRENT());
-                }
+                internal::backend_driver(*gpu_backend_of(*this)).complete_checked_index(execution_stream, LFS_SOURCE_SITE_CURRENT());
             }
 #endif
         } else {
@@ -683,7 +684,7 @@ namespace lfs::core {
                 *this, indices.shape(), dtype_);
         }
         auto indices_same_device = ensure_same_device(indices);
-        const bool is_int64 = indices_same_device.dtype() == DataType::Int64;
+        const bool is_int64 = needs_int32_index_cast(indices_same_device, *this);
         Tensor indices_int32;
         if (is_int64) {
             indices_int32 = index_cast(indices_same_device, result, shape_[dim], mode);
@@ -697,7 +698,7 @@ namespace lfs::core {
             internal::backend_ops_for(*this).gather(
                 internal::storage_ref(*this), internal::storage_ref(kernel_index),
                 internal::storage_ref(result), internal::strided_layout(*this),
-                internal::strided_layout(indices),
+                internal::strided_layout(kernel_index),
                 internal::IndexProgram{
                     .dim = dim,
                     .boundary_mode = static_cast<int>(mode),
@@ -1080,6 +1081,12 @@ namespace lfs::core {
                            dtype_ == DataType::Bool || dtype_ == DataType::UInt8,
                        "index_copy_ encountered an unsupported dtype");
 
+        if (shares_storage_with(src) || shares_storage_with(idx)) {
+            Tensor stable_source = shares_storage_with(src) ? src.clone() : src;
+            Tensor stable_indices = shares_storage_with(idx) ? idx.clone() : idx;
+            return index_copy_(dim, stable_indices, stable_source);
+        }
+
         if (!is_contiguous()) {
             return mutate_logical_view(
                 [&](Tensor& materialized) {
@@ -1110,7 +1117,7 @@ namespace lfs::core {
         auto idx_same_device = ensure_same_device(idx);
         auto src_same_device = ensure_same_device(src);
 
-        const bool is_int64 = idx_same_device.dtype() == DataType::Int64;
+        const bool is_int64 = needs_int32_index_cast(idx_same_device, *this);
         Tensor idx_int32;
         if (is_int64) {
             idx_int32 = index_cast(idx_same_device, *this, shape_[dim]);
@@ -1192,6 +1199,12 @@ namespace lfs::core {
         LFS_ASSERT_MSG(dtype_ == DataType::Float32 || dtype_ == DataType::Int32,
                        "index_add_ currently supports only Float32 and Int32");
 
+        if (shares_storage_with(src) || shares_storage_with(idx)) {
+            Tensor stable_source = shares_storage_with(src) ? src.clone() : src;
+            Tensor stable_indices = shares_storage_with(idx) ? idx.clone() : idx;
+            return index_add_(dim, stable_indices, stable_source);
+        }
+
         if (!is_contiguous()) {
             return mutate_logical_view(
                 [&](Tensor& materialized) {
@@ -1222,7 +1235,7 @@ namespace lfs::core {
 
             if (device_ == Device::GPU) {
                 // Convert int64 indices to int32 for kernel (kernel expects int* not int64_t*)
-                auto idx_int32 = (idx_same_device.dtype() == DataType::Int64)
+                auto idx_int32 = needs_int32_index_cast(idx_same_device, *this)
                                      ? index_cast(idx_same_device, *this, shape_[dim])
                                      : idx_same_device;
                 pin_operands({this, &idx_int32, &src_same_device});
@@ -1313,7 +1326,7 @@ namespace lfs::core {
 
         if (device_ == Device::GPU) {
             // Convert int64 indices to int32 for kernel (kernel expects int* not int64_t*)
-            auto idx_int32 = (idx_same_device.dtype() == DataType::Int64)
+            auto idx_int32 = needs_int32_index_cast(idx_same_device, *this)
                                  ? index_cast(idx_same_device, *this, shape_[dim])
                                  : idx_same_device;
             pin_operands({this, &idx_int32, &src_same_device});
@@ -1522,8 +1535,17 @@ namespace lfs::core {
         // flat view. Duplicate targets keep the last value on Vulkan and
         // Metal; CUDA keeps any one of them.
         if (gpu_scatter) {
-            LFS_ASSERT_MSG(numel() <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
-                           std::format("index_put_ addresses its destination in int32 (numel={})", numel()));
+            // The indices are int32. A flat position counts elements, so the whole tensor must fit. A row index counts
+            // rows: where the backend reports that its index_copy addresses the destination row in 64 bits, only the
+            // rows must fit; otherwise the element bound stays.
+            const bool rows_addressed_in_64_bits =
+                is_row_assignment && internal::backend_ops_for(*this).index_copy_rows_in_64_bits();
+            if (rows_addressed_in_64_bits)
+                LFS_ASSERT_MSG(shape_[0] <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+                               std::format("index_put_ addresses its destination rows in int32 (rows={})", shape_[0]));
+            else
+                LFS_ASSERT_MSG(numel() <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+                               std::format("index_put_ addresses its destination in int32 (numel={})", numel()));
             Tensor idx_int32 = idx_same_device;
             Tensor destination = *this;
             Tensor source = vals_same_device;
@@ -1878,45 +1900,26 @@ namespace lfs::core {
 
         // Special case for 1D tensors
         if (n_dims == 1) {
-            // Allocate MAXIMUM size to prevent buffer overflow from Thrust/CUB mismatch
+            // count_nonzero and the selection use the same `!= 0` predicate, so
+            // the result holds exactly `count` indices. A numel()-sized buffer
+            // kept 8 bytes per input element alive for a sparse mask.
             auto temp = internal::allocate_like(
-                *this, TensorShape{numel()}, DataType::Int64);
-            size_t actual_count = count; // Start with Thrust's count
+                *this, TensorShape{count}, DataType::Int64);
 
             if (device_ == Device::GPU) {
-                if (is_bool_like(dtype_)) {
-                    actual_count = internal::backend_ops_for(*this).nonzero_bool(
-                        internal::storage_ref(*this), internal::storage_ref(temp),
-                        internal::MaskProgram{
-                            .count = numel(),
-                            .selected_count = numel(),
-                        },
-                        internal::ExecContext{stream()});
-                } else {
-                    actual_count = internal::backend_ops_for(*this).nonzero(
-                        internal::storage_ref(*this), internal::storage_ref(temp),
-                        internal::MaskProgram{
-                            .count = numel(),
-                            .selected_count = numel(),
-                        },
-                        internal::ExecContext{stream()});
-                }
-
-                // DEBUG: Check count mismatch
-                if (actual_count != count) {
-                    LOG_DEBUG("nonzero() count mismatch: Thrust={}, CUB={}, numel={}", count, actual_count, numel());
-                }
-
-                // Slice to actual size - slice is [start, end) exclusive on end
-                if (actual_count < numel()) {
-                    if (actual_count > 0) {
-                        temp = temp.slice(0, 0, actual_count);
-                    } else {
-                        temp = internal::allocate_like(
-                            *this, TensorShape{0}, DataType::Int64);
-                    }
-                }
-                // No sync - tensor operation
+                const internal::MaskProgram program{
+                    .count = numel(),
+                    .selected_count = count,
+                };
+                const size_t selected =
+                    is_bool_like(dtype_)
+                        ? internal::backend_ops_for(*this).nonzero_bool(
+                              internal::storage_ref(*this), internal::storage_ref(temp), program,
+                              internal::ExecContext{stream()})
+                        : internal::backend_ops_for(*this).nonzero(
+                              internal::storage_ref(*this), internal::storage_ref(temp), program,
+                              internal::ExecContext{stream()});
+                LFS_ASSERT_MSG(selected == count, "nonzero selected a different count than count_nonzero");
             } else {
                 int64_t* indices = reinterpret_cast<int64_t*>(temp.data_ptr());
                 size_t write_idx = 0;
@@ -1944,22 +1947,11 @@ namespace lfs::core {
                     }
                 }
 
-                // Update actual_count from write_idx (CPU path)
-                actual_count = write_idx;
+                LFS_ASSERT_MSG(write_idx == count, "nonzero selected a different count than count_nonzero");
             }
 
-            // Slice to actual size (same as CUDA path does at lines 948-954)
-            if (actual_count < numel()) {
-                if (actual_count > 0) {
-                    temp = temp.slice(0, 0, actual_count);
-                } else {
-                    temp = internal::allocate_like(
-                        *this, TensorShape{0}, DataType::Int64);
-                }
-            }
-
-            // Reshape to (actual_count, 1) to match PyTorch
-            return temp.reshape({static_cast<int>(actual_count), 1});
+            // Reshape to (count, 1) to match PyTorch
+            return temp.reshape({static_cast<int>(count), 1});
         }
 
         // Multi-dimensional case
@@ -2451,6 +2443,7 @@ namespace lfs::core {
         LFS_ASSERT_MSG(new_size <= state_->capacity,
                        std::format("append_gather needs capacity {}, but only {} is reserved",
                                    new_size, state_->capacity));
+        commit_rows(new_size);
 
         // Calculate row size (all elements in dims 1+)
         size_t row_size = 1;
@@ -2575,6 +2568,7 @@ namespace lfs::core {
                 "append_zeros() requires sufficient capacity: current={}, n_rows={}, new_size={}, capacity={}",
                 current_size, n_rows, new_size, state_->capacity));
         }
+        commit_rows(new_size);
 
         // Calculate row size in elements
         size_t row_size = 1;
@@ -2649,6 +2643,24 @@ namespace lfs::core {
         LOG_DEBUG("append_zeros: grew tensor from {} to {} rows (capacity: {})",
                   state_->logical_size - n_rows, state_->logical_size, state_->capacity);
 
+        return *this;
+    }
+
+    Tensor& Tensor::truncate_rows(const size_t n_rows) {
+        materialize_if_deferred();
+        LFS_ASSERT_MSG(is_valid() && shape_.rank() > 0 && n_rows <= shape_[0] && is_contiguous(),
+                       std::format("truncate_rows({}) needs a contiguous tensor with at least that many rows "
+                                   "(shape={})",
+                                   n_rows, shape_.str()));
+        if (n_rows == shape_[0]) {
+            return *this;
+        }
+        if (state_->logical_size > 0) {
+            state_->logical_size = n_rows;
+        }
+        auto new_shape = shape_.dims();
+        new_shape[0] = n_rows;
+        shape_ = TensorShape(new_shape);
         return *this;
     }
 

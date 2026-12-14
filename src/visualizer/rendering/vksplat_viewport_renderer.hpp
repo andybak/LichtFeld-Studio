@@ -4,11 +4,14 @@
 
 #pragma once
 
+#include "core/export.hpp"
+
 #include "core/error.hpp"
 #include "core/export.hpp"
 #include "core/exportable_storage.hpp"
 #include "core/rad_pool_quant.hpp"
 #include "core/splat_data.hpp"
+#include "dirty_flags.hpp"
 #include "gpu_lod_target_feedback.hpp"
 #include "lod_page_cache.hpp"
 #include "lod_upload_engine.hpp"
@@ -42,15 +45,30 @@
 #include <utility>
 #include <vector>
 
+namespace lfs::vis::shaders {
+    struct ShaderPrograms;
+} // namespace lfs::vis::shaders
+
 namespace lfs::vis {
+
+    namespace detail {
+        // The custom effect tail (custom_effect_layout.inc) that follows VkSplat's
+        // overlay table in a custom effect draw, with `camera` the draw's projection camera.
+        [[nodiscard]] LFS_VIS_API lfs::Result<std::vector<float>> buildCustomEffectTail(
+            const lfs::rendering::ViewportRenderRequest& request,
+            const VulkanGSRendererUniforms& camera);
+    } // namespace detail
 
     // Starts with file-only work: shader blobs are cached for the first
     // renderer initialization without touching Vulkan.
     LFS_VIS_API void preloadVkSplatSpirvFiles();
 
     class VksplatViewportRenderer {
+        friend struct UserShaderTestAccess;
         friend struct VksplatScratchReleaseTestAccess;
         friend struct SplitOutputLifetimeTestAccess;
+        friend struct HiGSExportTestAccess;
+        friend struct StochasticHistoryTestAccess;
 
     public:
         using RenderResult = SceneRenderer::RenderResult;
@@ -113,7 +131,7 @@ namespace lfs::vis {
             RenderTargetId target,
             bool synchronize_input_upload = false,
             bool deterministic_export = false);
-        [[nodiscard]] std::expected<RenderResult, std::string> rerenderSelectionOverlay(
+        [[nodiscard]] LFS_VIS_API std::expected<RenderResult, std::string> rerenderSelectionOverlay(
             VulkanContext& context,
             const lfs::core::SplatData& splat_data,
             const lfs::rendering::ViewportRenderRequest& request,
@@ -152,6 +170,7 @@ namespace lfs::vis {
         // While the camera moves during training, the viewer and training take
         // turns on the shared scratch (see kTrainingFramesPerNavigationRender).
         void setCameraNavigating(bool navigating);
+        LFS_VIS_API void invalidateStochasticHistory(DirtyMask dirty_flags = DirtyFlag::ALL);
 
         // Invoked with the completion value immediately after each live-model
         // submit, BEFORE the shared arena frame is released — the trainer's
@@ -168,13 +187,13 @@ namespace lfs::vis {
         [[nodiscard]] LFS_VIS_API std::expected<std::shared_ptr<lfs::core::Tensor>, std::string> readOutputImage(
             VulkanContext& context,
             RenderTargetId target) const;
-        [[nodiscard]] std::expected<std::shared_ptr<lfs::core::Tensor>, std::string> readOutputImageRgba(
+        [[nodiscard]] LFS_VIS_API std::expected<std::shared_ptr<lfs::core::Tensor>, std::string> readOutputImageRgba(
             VulkanContext& context,
             RenderTargetId target) const;
         [[nodiscard]] LFS_VIS_API std::expected<std::shared_ptr<lfs::core::Tensor>, std::string> readOutputImageRgb8(
             VulkanContext& context,
             RenderTargetId target) const;
-        [[nodiscard]] std::expected<std::shared_ptr<lfs::core::Tensor>, std::string> readOutputImageRgba8(
+        [[nodiscard]] LFS_VIS_API std::expected<std::shared_ptr<lfs::core::Tensor>, std::string> readOutputImageRgba8(
             VulkanContext& context,
             RenderTargetId target) const;
         // Reads the most recent render's raw per-pixel linear depth (the
@@ -202,7 +221,7 @@ namespace lfs::vis {
             lfs::core::Tensor& destination,
             int destination_x,
             int destination_y) const;
-        [[nodiscard]] std::expected<float, std::string> sampleDepthAtPixel(
+        [[nodiscard]] LFS_VIS_API std::expected<float, std::string> sampleDepthAtPixel(
             VulkanContext& context,
             const DepthSampleRequest& request) const;
 
@@ -214,7 +233,9 @@ namespace lfs::vis {
             RenderTargetId target,
             lfs::core::Tensor& destination,
             int destination_x,
-            int destination_y) const;
+            int destination_y,
+            int source_y = 0,
+            int source_height = 0) const;
         [[nodiscard]] std::expected<std::uint64_t, std::string> submitReadOutputDepthImageTicket(
             VulkanContext& context,
             RenderTargetId target,
@@ -243,6 +264,31 @@ namespace lfs::vis {
         [[nodiscard]] LFS_VIS_API std::shared_ptr<void> retainOutputImage(VkImageView view);
         void releaseSceneResources();
         void reset();
+
+        auto initializePrograms(VulkanContext& context) { return ensureInitialized(context); }
+        using ProgramSetHandle = VulkanGSRenderer::ProgramSetHandle;
+        struct PreparedDraw {
+            VulkanGSRenderer::HostInputs inputs;
+            VulkanGSRenderer::HostPlan hosts;
+            std::uint64_t device_generation = 0;
+            bool stochastic = false, warmup = false;
+        };
+        // `deterministic_export` is render()'s parameter of that name: the draw's band decision depends on it.
+        [[nodiscard]] LFS_VIS_API std::expected<PreparedDraw, std::string> prepare(VulkanContext&, const core::SplatData&,
+                                                                                   const rendering::ViewportRenderRequest&, RenderTargetId, bool synchronize_input_upload = false,
+                                                                                   bool capture = false, bool deterministic_export = false);
+        [[nodiscard]] PreparedDraw prepareDecision(const rendering::ViewportRenderRequest&, RenderTargetId, bool synchronize_input_upload,
+                                                   bool capture = false, bool deterministic_export = false);
+        [[nodiscard]] VulkanGSRenderer::HostPlan hostsFor(const VulkanGSRenderer::HostInputs& inputs) { return renderer_.hostsFor(inputs); }
+        [[nodiscard]] lfs::Result<bool> preparePrograms(const std::shared_ptr<const shaders::ShaderPrograms>&,
+                                                        ProgramSetHandle&, std::function<void()> finished, bool live = false);
+        void usePrograms(const ProgramSetHandle& handle) {
+            std::erase_if(program_sets_, [](const auto& entry) { return entry.second.first.expired(); });
+            renderer_.useProgramSet(handle);
+        }
+        [[nodiscard]] std::uint64_t deviceGeneration() const { return renderer_.deviceGeneration(); }
+        [[nodiscard]] std::uint64_t programSetSerial() const { return renderer_.programSetSerial(); }
+        std::function<Status(const PreparedDraw&, const rendering::ViewportRenderRequest&)> prepare_custom;
         [[nodiscard]] std::optional<LodPageCache::Snapshot> ensureLodPageCacheSnapshot(
             const lfs::core::SplatData& splat_data);
         // VRAM page-pool budget in splats for RAD-backed LoD streaming; 0 = full residency.
@@ -344,7 +390,8 @@ namespace lfs::vis {
             const lfs::rendering::ViewportRenderRequest& request,
             std::size_t num_splats,
             std::size_t ring_slot,
-            RenderTargetId target);
+            RenderTargetId target,
+            std::span<const float> custom_tail = {});
         [[nodiscard]] lfs::Status ensureOutputImages(
             VulkanContext& context,
             glm::ivec2 size,
@@ -362,7 +409,61 @@ namespace lfs::vis {
             bool depth_view,
             float depth_min,
             float depth_max,
-            lfs::rendering::DepthVisualizationMode depth_visualization_mode);
+            lfs::rendering::DepthVisualizationMode depth_visualization_mode,
+            bool normal_view = false,
+            const _VulkanBuffer* color_override = nullptr);
+
+        // The custom effect a stochastic frame projects with: the program set
+        // and the effect's inputs. Default draws have none.
+        struct StochasticEffect {
+            std::uint64_t program_set = 0;
+            std::optional<lfs::rendering::GaussianCustomEffectState> state;
+            bool operator==(const StochasticEffect&) const = default;
+        };
+        struct StochasticHistory {
+            VulkanGSStochasticBuffers buffers;
+            VulkanGSRendererUniforms camera{};
+            const lfs::core::SplatData* model = nullptr;
+            StochasticEffect effect;
+            std::uint64_t generation = 0;
+            std::uint32_t samples = 0;
+            std::size_t last_color = 0;
+            bool valid = false;
+        };
+        struct StochasticFrame {
+            VulkanGSRendererUniforms camera{};
+            const lfs::core::SplatData* model = nullptr;
+            StochasticEffect effect;
+            std::uint64_t generation = 0;
+            std::uint32_t samples = 0;
+            std::size_t output_color = 0;
+            bool history_valid = false;
+            bool enabled = false;
+        };
+        // Projection scratch is shared by all views. Only the last submitted
+        // projection can be reused, even when another view still has color history.
+        struct StochasticProjectionCache {
+            StochasticFrame frame;
+            RenderTargetId slot{};
+            std::uint64_t first_submission = 0;
+            std::uint64_t last_submission = 0;
+            std::size_t wave_count = 0;
+            std::optional<VulkanGSRenderer::StochasticTileState> tiles;
+        };
+        [[nodiscard]] LFS_VIS_API static bool canReuseStochasticProjection(
+            const StochasticFrame& frame, RenderTargetId slot, const StochasticProjectionCache& cache);
+        LFS_VIS_API static void updateStochasticProjectionStats(
+            StochasticProjectionCache& cache, const VulkanGSRenderer::TileInstanceStats& stats);
+        [[nodiscard]] LFS_VIS_API StochasticFrame prepareStochasticFrame(
+            VulkanGSRendererUniforms& uniforms, const lfs::core::SplatData& model,
+            RenderTargetId slot, bool content_changed, StochasticEffect effect);
+        [[nodiscard]] const _VulkanBuffer* resolveStochasticFrame(
+            const VulkanGSRendererUniforms& uniforms, const StochasticFrame& frame,
+            RenderTargetId slot, const glm::vec3& background);
+        LFS_VIS_API void commitStochasticFrame(const StochasticFrame& frame, RenderTargetId slot);
+        void retireStochasticBuffer(_VulkanBuffer& buffer, bool destroy_now);
+        LFS_VIS_API void releaseUnusedStochasticBuffers(RenderTargetId slot, std::uint32_t mode);
+        void releaseStochasticBuffers();
         [[nodiscard]] lfs::Status waitForRingSlot(
             std::size_t ring_slot,
             std::string_view reason);
@@ -648,6 +749,13 @@ namespace lfs::vis {
         LodPageInputStorage lod_page_inputs_;
         std::unique_ptr<ComposePipeline> compose_;
         static constexpr std::size_t kFrameRingSize = OutputSlotRing::kFrameRingSize;
+        std::unordered_map<RenderTargetId, StochasticHistory, RenderTargetIdHash> stochastic_histories_;
+        std::uint64_t stochastic_history_generation_ = 1;
+        std::unordered_map<RenderTargetId, std::uint32_t, RenderTargetIdHash> stochastic_sample_serials_;
+        StochasticProjectionCache stochastic_projection_cache_;
+        // Stochastic frames keep depth keys alive, so the sort-index copy owns
+        // its own allocation instead of aliasing them.
+        bool stochastic_sort_indices_owned_ = false;
         OutputSlotRing ring_{};
         mutable std::recursive_mutex target_mutex_;
         RenderTargetId rendering_target_{};
@@ -678,6 +786,9 @@ namespace lfs::vis {
         bool last_render_used_macro_chain_ = false;
         std::size_t resident_depth_wave_armed_ = 0;
         int resident_sort_bits_ = 0;
+        bool resident_projection_custom_ = false;
+        // Program sets of linked shader programs, reused while those programs live.
+        std::unordered_map<const shaders::ShaderPrograms*, std::pair<std::weak_ptr<const shaders::ShaderPrograms>, ProgramSetHandle>> program_sets_;
         // The first frame after an input reset remains on the legacy chain;
         // it uses the same fixed-K wave machinery as every other legacy frame.
         bool macro_chain_warmup_pending_ = true;
@@ -693,6 +804,21 @@ namespace lfs::vis {
         lfs::core::GpuBackend active_tensor_backend_ = lfs::core::GpuBackend::Vulkan;
 #endif
         std::size_t last_vram_report_signature_ = 0;
+
+        struct ModelBounds {
+            const void* means = nullptr;
+            std::size_t count = 0;
+            std::uint64_t deleted_version = 0;
+            bool valid = false;
+            bool has_bounds = false;
+            glm::vec3 min{0.0f};
+            glm::vec3 max{0.0f};
+        };
+        ModelBounds orthographic_bounds_;
+        [[nodiscard]] float orthographicEyeSetback(const lfs::rendering::FrameView& frame_view,
+                                                   const lfs::core::SplatData& splat_data,
+                                                   const lfs::rendering::GaussianSceneState& scene,
+                                                   bool content_changed);
 
         struct SharedScratchArena {
             std::shared_ptr<lfs::core::ExportableBlock> block;

@@ -5,11 +5,15 @@
 
 #include "app/headless_recovery_document.hpp"
 #include "core/image_io.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "core/utc_time.hpp"
 #include "cuda_backend_test.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/embedded_dataset.hpp"
 #include "io/formats/transforms.hpp"
 #include "io/loaders/loader_utils.hpp"
+#include "io/project/collision_serialization.hpp"
 #include "io/project/project_container_internal.hpp"
 #include "io/project/span_streambuf.hpp"
 #include "io/project_document.hpp"
@@ -21,6 +25,8 @@
 #include "training/checkpoint.hpp"
 #include "training/project_snapshot_chapters.hpp"
 #include "training/strategies/mcmc.hpp"
+#include "training/training_setup.hpp"
+#include "user_shader_sources.hpp"
 #include "visualizer/core/parameter_manager.hpp"
 
 #include <gtest/gtest.h>
@@ -37,6 +43,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <iostream>
 #include <iterator>
@@ -54,8 +61,6 @@
 #include <unordered_set>
 #include <vector>
 
-#include <cuda_runtime.h>
-
 #if defined(__linux__)
 #include <csignal>
 #include <fcntl.h>
@@ -64,6 +69,18 @@
 #endif
 
 namespace {
+    TEST(ProjectDocumentTime, FileClockConversionPreservesUnixEpochAndSubseconds) {
+        for (const auto seconds : {-1LL, 0LL, 1'700'000'000LL}) {
+            const auto expected = std::chrono::sys_seconds{std::chrono::seconds{seconds}} +
+                                  std::chrono::microseconds{123456};
+#if defined(_MSC_VER)
+            const auto file_time = std::chrono::clock_cast<std::filesystem::file_time_type::clock>(expected);
+#else
+            const auto file_time = std::filesystem::file_time_type::clock::from_sys(expected);
+#endif
+            EXPECT_EQ(lfs::core::file_time_to_system_clock(file_time), expected);
+        }
+    }
 
     namespace fs = std::filesystem;
     using lfs::core::DataType;
@@ -171,6 +188,219 @@ namespace {
         ASSERT_TRUE(cleared.save(path, save_options(19'163, 400)));
         EXPECT_TRUE(stored());
         EXPECT_EQ(trees(), Json::array());
+    }
+
+    auto make_camera_mask_document() {
+        const auto asset = fixed_uuid(19501);
+        auto document = make_empty_document(fixed_uuid(19500), 100);
+        CameraRecord camera;
+        camera.mask_asset_uuid = asset;
+        camera.image_name = "frame.png";
+        camera.mask_path = "";
+        camera.rotation = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        camera.focal_x = camera.focal_y = 1;
+        camera.camera_width = camera.camera_height = camera.image_width = camera.image_height = 1;
+        require_status(document->edit_scene_graph().upsert_node(SceneNodeRecord{
+            .uuid = fixed_uuid(19502),
+            .type = "camera",
+            .name = "frame.png",
+            .camera = camera}));
+        require_status(document->set_dataset_source(asset, require_result(LazyChunkValue::from_owned(one_pixel_png(), asset))));
+        return document;
+    }
+
+    TEST(CameraMaskAssetTest, PngSurvivesSaveReopenAndCopyWithoutItsSource) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "mask.licht";
+        const auto asset = fixed_uuid(19501);
+        const auto png = one_pixel_png();
+        auto document = make_camera_mask_document();
+        ASSERT_TRUE(document->save(path, save_options(19503, 200)));
+        auto reader = require_result(ProjectReader::open(path));
+        EXPECT_TRUE(reader.commit().required_reader_capabilities.contains(CAMERA_MASK_ASSETS_V1));
+        EXPECT_TRUE(reader.commit().required_writer_capabilities.contains(CAMERA_MASK_ASSETS_V1));
+        ReaderOptions old;
+        old.reader_capabilities.set(CAMERA_MASK_ASSETS_V1, false);
+        EXPECT_FALSE(ProjectReader::open(path, old));
+        auto reopened = require_result_ptr(ProjectDocument::open(path));
+        auto nodes = require_result(reopened->scene_graph().nodes());
+        ASSERT_EQ(nodes.size(), 1);
+        ASSERT_TRUE(nodes[0].camera);
+        EXPECT_EQ(nodes[0].camera->mask_asset_uuid, asset);
+        EXPECT_TRUE(nodes[0].camera->mask_path.empty());
+        auto materialized = require_result(reopened->materialize_embedded_asset(asset, "png"));
+        EXPECT_EQ(read_file_bytes(materialized), png);
+        const auto copy = temporary.path / "copy.licht";
+        ASSERT_TRUE(reopened->save_as(copy, save_options(19504, 300)));
+        reopened.reset();
+        EXPECT_FALSE(lfs::core::native_fs::exists(materialized));
+        auto copied = require_result_ptr(ProjectDocument::open(copy));
+        EXPECT_EQ(read_file_bytes(require_result(copied->materialize_embedded_asset(asset, "png"))), png);
+        ASSERT_TRUE(copied->remove_dataset_source(asset));
+        EXPECT_FALSE(copied->save(copy, save_options(19505, 400)));
+        EXPECT_TRUE(ProjectDocument::open(copy));
+    }
+
+    TEST(CameraMaskAssetTest, PruningRetainsUndoStorageAndUnrelatedDatasetSources) {
+        TemporaryDirectory temporary;
+        auto document = make_empty_document(fixed_uuid(19510), 100);
+        const auto mask = fixed_uuid(19511);
+        const auto other = fixed_uuid(19512);
+        const auto png = one_pixel_png();
+        ASSERT_TRUE(document->set_dataset_source(mask, require_result(LazyChunkValue::from_owned(png, mask))));
+        ASSERT_TRUE(document->set_dataset_source(other, require_result(LazyChunkValue::from_owned(png, other))));
+        // A snapshot shares payload ownership before the cache file exists.
+        std::optional<LazyChunkValue> retained;
+        retained.emplace(require_result(document->find_dataset_source(mask)->share()));
+        const auto cached = require_result(document->resolve_camera_mask(mask)).path;
+        document->remove_geometry_payloads_not_bound_by_scene();
+        EXPECT_EQ(document->find_dataset_source(mask), nullptr);
+        EXPECT_NE(document->find_dataset_source(other), nullptr);
+        EXPECT_TRUE(lfs::core::native_fs::exists(cached));
+        const auto path = temporary.path / "pruned-mask.licht";
+        ASSERT_TRUE(document->save(path, save_options(19513, 200)));
+        const auto reopened = require_result_ptr(ProjectDocument::open(path));
+        EXPECT_EQ(reopened->find_dataset_source(mask), nullptr);
+        EXPECT_NE(reopened->find_dataset_source(other), nullptr);
+        retained.reset();
+        EXPECT_FALSE(lfs::core::native_fs::exists(cached));
+    }
+
+    TEST(ProjectDocumentTest, ShaderCapabilitiesFollowEffectiveChaptersAcrossSaveAndCopy) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "shaders.licht";
+        auto document = make_empty_document(fixed_uuid(19100), 100);
+        ASSERT_TRUE(document->save(path, save_options(19101, 200)));
+        auto reader = require_result(ProjectReader::open(path));
+        ASSERT_EQ(reader.commit().generation, 1);
+        EXPECT_FALSE(reader.find(FOURCC_SHDR, document->project_uuid()));
+        EXPECT_FALSE(reader.commit().required_writer_capabilities.contains(USER_SHADERS_V1));
+        const auto id = fixed_uuid(19102).to_string();
+        ASSERT_TRUE(document->edit_shaders().dom().set_json("assets", lfs::io::JsonChapterDom::Json::array({{{"uuid", id}, {"name", "Generated"}, {"language", "slang"}, {"source", lfs::test::kIdentity}, {"parameters", {{"gain", 2}}}, {"extension", {{"retained", true}}}}})));
+        ASSERT_TRUE(document->save(path, save_options(19103, 300)));
+        reader = require_result(ProjectReader::open(path));
+        EXPECT_TRUE(reader.find(FOURCC_SHDR, document->project_uuid()));
+        EXPECT_TRUE(reader.commit().required_writer_capabilities.contains(USER_SHADERS_V1));
+        EXPECT_TRUE(reader.commit().required_writer_capabilities.contains(OPAQUE_CHUNK_PRESERVATION));
+        EXPECT_FALSE(reader.commit().required_reader_capabilities.contains(USER_SHADERS_V1));
+        ProjectDocumentOpenOptions old;
+        old.reader.reader_capabilities.set(USER_SHADERS_V1, false);
+        old.reader.writer_capabilities.set(USER_SHADERS_V1, false);
+        auto legacy = ProjectDocument::open(path, old);
+        ASSERT_TRUE(legacy);
+        EXPECT_FALSE(legacy->source_reader()->write_compatibility().safe);
+        const auto before = read_file_bytes(path);
+        EXPECT_FALSE(legacy->save(path));
+        EXPECT_EQ(read_file_bytes(path), before);
+        ASSERT_TRUE(document->edit_sequencer().dom().set_json("timeline.reveal_clip",
+                                                              {{"effect", 12}, {"shader_id", id}, {"start", 0}, {"end", 1}, {"softness", 0.1}}));
+        ASSERT_TRUE(document->save(path, save_options(19104, 400)));
+        auto unsupported = ProjectReader::open(path, old.reader);
+        ASSERT_FALSE(unsupported);
+        // A newer unsupported head beside a supported head must not roll back.
+        EXPECT_EQ(unsupported.error().code(), lfs::ErrorCode::DataLoss);
+        EXPECT_NE(lfs::format_for_developer(unsupported.error()).find("heads.newer_unsupported_head"), std::string::npos);
+        const auto copy = temporary.path / "copy.licht";
+        ASSERT_TRUE(document->save_as(copy, save_options(19105, 500)));
+        auto unsupported_copy = ProjectReader::open(copy, old.reader);
+        ASSERT_FALSE(unsupported_copy);
+        EXPECT_EQ(unsupported_copy.error().code(), lfs::ErrorCode::Unsupported);
+        auto reopened = require_result(ProjectDocument::open(copy));
+        EXPECT_EQ(reopened.shaders().to_bytes(), document->shaders().to_bytes());
+        auto copy_reader = require_result(ProjectReader::open(copy));
+        const auto shader_offset = copy_reader.find(FOURCC_SHDR, reopened.project_uuid())->payload_offset;
+        ASSERT_TRUE(reopened.save(copy, save_options(19107, 510)));
+        EXPECT_EQ(require_result(ProjectReader::open(copy)).find(FOURCC_SHDR, reopened.project_uuid())->payload_offset, shader_offset);
+        const auto restored_copy = temporary.path / "restored-copy.licht";
+        const auto selected = require_result(restore_save(path, 2, restored_copy));
+        auto restored = require_result(ProjectDocument::open(restored_copy));
+        EXPECT_NE(restored.project_uuid(), document->project_uuid());
+        EXPECT_EQ(restored.shaders().to_bytes(), document->shaders().to_bytes());
+        EXPECT_TRUE(restored.source_reader()->find(FOURCC_SHDR, selected.project_uuid));
+        ASSERT_TRUE(ProjectWriter::compact(restored_copy, CompactionOptions{.disk_reserve_bytes = 0}));
+        EXPECT_EQ(require_result(ProjectDocument::open(restored_copy)).shaders().to_bytes(), document->shaders().to_bytes());
+        static_cast<void>(require_result(restore_save(path, 1, path)));
+        auto restored_empty = require_result(ProjectReader::open(path, old.reader));
+        EXPECT_TRUE(restored_empty.write_compatibility().safe);
+        const auto* restored_deleted = restored_empty.find(FOURCC_SHDR, document->project_uuid());
+        ASSERT_NE(restored_deleted, nullptr);
+        EXPECT_EQ(restored_deleted->row_kind, RowKind::Tombstone);
+        EXPECT_FALSE(restored_empty.commit().required_writer_capabilities.contains(USER_SHADERS_V1));
+        EXPECT_FALSE(restored_empty.commit().required_reader_capabilities.contains(USER_SHADERS_V1));
+        auto restored_legacy = require_result(ProjectDocument::open(path, old));
+        ASSERT_TRUE(restored_legacy.save(path));
+        ASSERT_TRUE(ProjectWriter::compact(path, CompactionOptions{.disk_reserve_bytes = 0}));
+        restored_empty = require_result(ProjectReader::open(path, old.reader));
+        EXPECT_FALSE(restored_empty.find(FOURCC_SHDR, document->project_uuid()));
+        ASSERT_TRUE(reopened.edit_sequencer().dom().remove("timeline.reveal_clip"));
+        reopened.edit_shaders() = ShaderLibraryChapter{};
+        ASSERT_TRUE(reopened.save(copy, save_options(19106, 600)));
+        auto downgraded = ProjectReader::open(copy, old.reader);
+        ASSERT_TRUE(downgraded) << lfs::format_for_developer(downgraded.error());
+        EXPECT_TRUE(downgraded->write_compatibility().safe);
+        const auto* deleted = downgraded->find(FOURCC_SHDR, reopened.project_uuid());
+        ASSERT_NE(deleted, nullptr);
+        EXPECT_EQ(deleted->row_kind, RowKind::Tombstone);
+        EXPECT_FALSE(downgraded->commit().required_writer_capabilities.contains(USER_SHADERS_V1));
+        EXPECT_FALSE(downgraded->commit().required_reader_capabilities.contains(USER_SHADERS_V1));
+        auto downgraded_legacy = require_result(ProjectDocument::open(copy, old));
+        ASSERT_TRUE(downgraded_legacy.save(copy));
+        ASSERT_TRUE(ProjectWriter::compact(copy, CompactionOptions{.disk_reserve_bytes = 0}));
+        EXPECT_FALSE(require_result(ProjectReader::open(copy, old.reader)).find(FOURCC_SHDR, reopened.project_uuid()));
+    }
+
+    TEST(ProjectDocumentTest, ShaderCapabilitiesAreRecomputedWhenSaveRewritesContainer) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "rewrite.licht";
+        auto document = make_empty_document(fixed_uuid(19120), 100);
+        const auto id = fixed_uuid(19121).to_string();
+        ASSERT_TRUE(document->edit_shaders().dom().set_json("assets", lfs::io::JsonChapterDom::Json::array({{{"uuid", id}, {"name", "Generated"}, {"language", "slang"}, {"source", lfs::test::kIdentity}, {"parameters", lfs::io::JsonChapterDom::Json::object()}}})));
+        ASSERT_TRUE(document->edit_sequencer().dom().set_json("timeline.reveal_clip",
+                                                              {{"effect", 12}, {"shader_id", id}, {"start", 0}, {"end", 1}, {"softness", 0.1}}));
+        ASSERT_TRUE(document->save(path, save_options(19122, 200)));
+        const auto shaded = require_result(ProjectReader::open(path));
+        ASSERT_TRUE(shaded.commit().required_reader_capabilities.contains(USER_SHADERS_V1));
+        ASSERT_TRUE(shaded.commit().required_writer_capabilities.contains(USER_SHADERS_V1));
+        ASSERT_TRUE(document->edit_sequencer().dom().remove("timeline.reveal_clip"));
+        document->edit_shaders() = ShaderLibraryChapter{};
+        // A missing destination is recreated from the source reader.
+        ASSERT_TRUE(lfs::core::native_fs::remove(path));
+        EXPECT_TRUE(require_result(document->save(path, save_options(19123, 300))).rewrote_container);
+        ReaderOptions old;
+        old.reader_capabilities.set(USER_SHADERS_V1, false);
+        old.writer_capabilities.set(USER_SHADERS_V1, false);
+        const auto rewritten = require_result(ProjectReader::open(path, old));
+        EXPECT_TRUE(rewritten.write_compatibility().safe);
+        EXPECT_FALSE(rewritten.commit().required_reader_capabilities.contains(USER_SHADERS_V1));
+        EXPECT_FALSE(rewritten.commit().required_writer_capabilities.contains(USER_SHADERS_V1));
+    }
+
+    TEST(ProjectDocumentTest, ShaderAutosaveCarriesOverridesAndDraftOnlyNeedsRetainedFields) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "draft.licht";
+        auto document = make_empty_document(fixed_uuid(19110), 100);
+        ASSERT_TRUE(document->edit_editor().dom().set_json("open_files", lfs::io::JsonChapterDom::Json::array({{{"locator", "untitled://shader"}, {"kind", "shader"}, {"target", {{"kind", "global"}}}, {"modified", true}, {"embedded_buffer", "draft"}, {"share_warning", true}}})));
+        ASSERT_TRUE(document->edit_editor().dom().set("contains_embedded_secrets", true));
+        ASSERT_TRUE(document->save(path, save_options(19111, 200)));
+        auto base = require_result(ProjectReader::open(path));
+        EXPECT_TRUE(base.commit().required_writer_capabilities.contains(RETAINED_JSON_FIELDS));
+        EXPECT_FALSE(base.commit().required_writer_capabilities.contains(USER_SHADERS_V1));
+        ASSERT_TRUE(document->edit_shaders().dom().set_json("assets", lfs::io::JsonChapterDom::Json::array({{{"uuid", fixed_uuid(19112).to_string()}, {"name", "Generated"}, {"language", "future"}, {"source", "not compiled"}, {"parameters", {{"pending", lfs::io::JsonChapterDom::Json::array({1, 2, 3})}}}}})));
+        const auto sidecar = autosave_sidecar_path(path);
+        ASSERT_TRUE(document->save_autosave(sidecar, ProjectDocumentAutosaveOptions{
+                                                         .file_uuid = fixed_uuid(19113),
+                                                         .base_explicit_commit_uuid = base.commit().commit_uuid,
+                                                         .autosave_sequence = 1,
+                                                         .snapshot_uuid = {},
+                                                         .index_compression = IndexCompression::StoredForDeterministicTests,
+                                                         .disk_reserve_bytes = 0}));
+        auto overlay = require_result(ProjectReader::open(sidecar));
+        const auto* row = overlay.find(FOURCC_SHDR, document->project_uuid());
+        ASSERT_NE(row, nullptr);
+        auto chapter = require_result(ShaderLibraryChapter::from_bytes(require_result(overlay.read_chunk(*row))));
+        EXPECT_EQ(chapter.to_bytes(), document->shaders().to_bytes());
+        EXPECT_TRUE(document->dirty());
+        EXPECT_FALSE(base.find(FOURCC_SHDR, document->project_uuid()));
     }
 
     TEST(ProjectDocumentTest, SaveAsAcceptsLongDestinationFilename) {
@@ -448,7 +678,7 @@ namespace {
         return result;
     }
 
-    void write_phase_a_fixture(const fs::path& path) {
+    void write_phase_a_fixture(const fs::path& path, Scene* collision_scene = nullptr) {
         const Uuid project_uuid = fixed_uuid(950);
         const Uuid root_uuid = fixed_uuid(951);
         const Uuid splat_uuid = fixed_uuid(952);
@@ -577,6 +807,26 @@ namespace {
                             PointCloud,
                     .mask = {4, 0},
                 }));
+        if (collision_scene) {
+            require_status(hydrate_scene_graph(scene, *collision_scene, {.splat = [](const auto&) { return make_splat(3); }, .point_cloud = [](const auto&) { return make_point_cloud(2); }, .mesh = [](const auto&) { return make_triangle_mesh(); }}));
+            const auto parent = collision_scene->addGroup("Parent");
+            collision_scene->setNodeTransform(parent, glm::translate(glm::mat4(1), {4, 5, 6}));
+            auto volume = std::make_shared<lfs::core::CollisionVolume>(*collision_test::box({1, 2, 3}, {3, 1, 2}, .0125f));
+            volume->settings = {.0125f, .35f, 2.5f, true, true};
+            for (int i = 0; i < 13; ++i) {
+                const auto id = collision_scene->addCollision(std::to_string(i), i < 12 ? volume : collision_test::box({}, {1, 1, 1}), parent);
+                collision_scene->setNodeTransform(id, glm::translate(glm::mat4(1), {float(i), 2, 3}));
+                collision_scene->setNodeVisibility(id, i != 0);
+            }
+            ScenePayloadBindings bindings;
+            for (const auto& node : require_result(document->scene_graph().nodes()))
+                if (node.payload)
+                    bindings.emplace(node.uuid, *node.payload);
+            auto captured = require_result(capture_scene_graph_state(*collision_scene, bindings));
+            for (const auto& [uuid, volume] : captured.collisions)
+                require_status(document->set_collision(uuid, volume));
+            document->edit_scene_graph() = require_result(materialize_scene_graph_chapter(std::move(captured)));
+        }
         const auto saved =
             document->save(path, save_options(960, 200));
         ASSERT_TRUE(saved)
@@ -1099,6 +1349,73 @@ namespace {
         EXPECT_NE(live.getNode("Existing"), nullptr);
     }
 
+    TEST(SceneChapterAdapterTest, CropPolygonSurvivesCaptureAndHydrationUnderItsSplat) {
+        Scene scene;
+        const auto splat = scene.addSplat("Model", make_splat(3));
+        lfs::core::CropPolygonData data;
+        data.vertices = {{-1.0f, -0.5f}, {1.0f, -0.5f}, {1.0f, 0.5f}, {0.25f, 0.5f}, {0.25f, 0.0f}, {-1.0f, 0.0f}};
+        data.half_depth = 2.5f;
+        data.inverse = true;
+        data.color = {0.2f, 0.4f, 0.6f};
+        data.line_width = 3.0f;
+        const glm::mat4 transform =
+            glm::scale(glm::rotate(glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 2.0f, 3.0f)),
+                                   glm::radians(30.0f), glm::vec3(0.0f, 1.0f, 0.0f)),
+                       glm::vec3(1.0f, 2.0f, 0.5f));
+        const auto polygon = scene.addCropPolygon("Model_crop_polygon", splat, data, transform);
+        ASSERT_NE(polygon, lfs::core::NULL_NODE);
+        const auto splat_uuid = scene.getNodeUuid(splat);
+        const auto polygon_uuid = scene.getNodeUuid(polygon);
+
+        const ScenePayloadBindings bindings{{splat_uuid, PayloadBinding{.fourcc = "DSRC",
+                                                                        .instance_uuid = splat_uuid,
+                                                                        .reference_uuid = std::nullopt,
+                                                                        .source_kind = "ply"}}};
+        auto captured = capture_scene_graph(scene, bindings);
+        ASSERT_TRUE(captured) << lfs::format_for_developer(captured.error());
+        auto decoded = SceneGraphChapter::from_bytes(captured->to_bytes());
+        ASSERT_TRUE(decoded) << lfs::format_for_developer(decoded.error());
+        const auto record = require_result(decoded->find(polygon_uuid));
+        ASSERT_TRUE(record && record->crop_polygon);
+        EXPECT_EQ(record->type, "crop_polygon");
+
+        Scene restored;
+        const ScenePayloadResolver resolver{
+            .splat = [](const PayloadBinding&) -> lfs::Result<std::unique_ptr<lfs::core::SplatData>> {
+                return make_splat(3);
+            }};
+        auto hydrated = hydrate_scene_graph(*decoded, restored, resolver);
+        ASSERT_TRUE(hydrated) << lfs::format_for_developer(hydrated.error());
+        const auto* node = restored.getNodeByUuid(polygon_uuid);
+        ASSERT_NE(node, nullptr);
+        EXPECT_EQ(node->type, NodeType::CROP_POLYGON);
+        EXPECT_EQ(node->parent_id, restored.getNodeIdByUuid(splat_uuid));
+        EXPECT_EQ(node->local_transform.get(), transform);
+        ASSERT_TRUE(node->crop_polygon);
+        EXPECT_EQ(node->crop_polygon->vertices, data.vertices);
+        EXPECT_EQ(node->crop_polygon->half_depth, data.half_depth);
+        EXPECT_TRUE(node->crop_polygon->inverse);
+        EXPECT_TRUE(node->crop_polygon->enabled);
+        EXPECT_EQ(node->crop_polygon->color, data.color);
+        EXPECT_EQ(node->crop_polygon->line_width, data.line_width);
+
+        // A polygon record on any other node type is refused before the live scene changes.
+        SceneGraphChapter mismatched;
+        require_status(mismatched.upsert_node(SceneNodeRecord{
+            .uuid = fixed_uuid(940),
+            .type = "group",
+            .name = "Malformed group",
+            .child_order = 0,
+            .crop_polygon = *record->crop_polygon,
+        }));
+        Scene live;
+        ASSERT_NE(live.addGroup("Existing"), lfs::core::NULL_NODE);
+        auto refused = hydrate_scene_graph(mismatched, live, ScenePayloadResolver{});
+        ASSERT_FALSE(refused);
+        EXPECT_EQ(refused.error().code(), lfs::ErrorCode::DataLoss);
+        EXPECT_NE(live.getNode("Existing"), nullptr);
+    }
+
     TEST(SceneChapterAdapterTest,
          ChildOrderSortsSiblingsWhenDomArrayIsShuffled) {
         SceneGraphChapter chapter;
@@ -1152,6 +1469,27 @@ namespace {
     class SceneChapterAdapterGpuTest : public lfs::test::CudaBackendTest {
         void SetUp() override { LFS_CUDA_BACKEND_OR_RETURN(); }
     };
+
+    TEST_F(SceneChapterAdapterGpuTest, HydratedMaskCacheOutlivesItsDocumentUntilLastCameraRelease) {
+        TemporaryDirectory temporary;
+        auto document = make_camera_mask_document();
+        const auto path = temporary.path / "camera-lease.licht";
+        ASSERT_TRUE(document->save(path, save_options(19506, 200)));
+        std::filesystem::path leased;
+        {
+            Scene live;
+            auto staged = document->stage_hydration(live);
+            ASSERT_TRUE(staged) << lfs::format_for_developer(staged.error());
+            static_cast<void>(ProjectDocument::commit_hydration(live, std::move(*staged)));
+            const auto cameras = live.getAllCameras();
+            ASSERT_EQ(cameras.size(), 1u);
+            leased = cameras.front()->mask_path();
+            EXPECT_TRUE(cameras.front()->mask_asset_owner());
+            document.reset();
+            EXPECT_EQ(read_file_bytes(leased), one_pixel_png());
+        }
+        EXPECT_FALSE(lfs::core::native_fs::exists(leased));
+    }
 
     std::shared_ptr<lfs::core::Camera> make_adapter_test_camera(
         const std::string& image_name, const int uid, const bool distorted = false) {
@@ -1508,6 +1846,51 @@ namespace {
         EXPECT_TRUE(std::ranges::any_of(active, [](const auto& camera) {
             return camera && camera->uid() == 3;
         }));
+    }
+
+    TEST_F(SceneChapterAdapterGpuTest, FileMaskReplacesMemoryMaskAndSurvivesTrainingDecodeAfterReopen) {
+        lfs::io::CacheLoader::getInstance(false);
+        lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
+            return lfs::io::CacheLoader::getInstance().load_cached_image(p.path,
+                                                                         {.resize_factor = p.resize_factor, .max_width = p.max_width, .cuda_stream = p.stream, .output_uint8 = p.output_uint8, .skip_blob_cache = p.skip_blob_cache, .mask_grayscale = p.mask_grayscale});
+        });
+        TemporaryDirectory temporary;
+        const auto png_path = temporary.path / "source-mask.png";
+        std::vector<std::uint8_t> pixels(64 * 64);
+        for (size_t i = 0; i < pixels.size(); ++i)
+            pixels[i] = i % 64 < 32 ? 0 : 255;
+        ASSERT_TRUE(lfs::core::save_png(png_path, pixels.data(), 64, 64, 1, 8, 1));
+        Scene source;
+        const auto camera = make_adapter_test_camera("frame.png", 1);
+        camera->set_image_dimensions(64, 64);
+        camera->set_mask_tensor(Tensor::ones({64, 64}, Device::CPU));
+        const auto asset = fixed_uuid(19511);
+        camera->set_mask_path(png_path, asset);
+        EXPECT_FALSE(camera->has_in_memory_mask());
+        EXPECT_EQ(camera->mask_asset_uuid(), asset);
+        source.addCamera("frame.png", source.addGroup("Cameras"), camera);
+        auto document = make_empty_document(fixed_uuid(19510), 100);
+        auto png = LazyChunkValue::from_owned(read_file_bytes(png_path), asset);
+        ASSERT_TRUE(png);
+        ASSERT_TRUE(document->set_dataset_source(asset, std::move(*png)));
+        document->edit_scene_graph() = require_result(capture_scene_graph(source, {}));
+        const auto path = temporary.path / "mask.licht";
+        ASSERT_TRUE(document->save(path, save_options(19512, 200)));
+        ASSERT_TRUE(lfs::core::native_fs::remove(png_path));
+        auto reopened = require_result_ptr(ProjectDocument::open(path));
+        Scene restored;
+        ASSERT_TRUE(reopened->hydrate(restored));
+        const auto& mask_camera = restored.getNode("frame.png")->camera;
+        ASSERT_TRUE(mask_camera->has_mask());
+        EXPECT_EQ(mask_camera->mask_asset_uuid(), asset);
+        EXPECT_NE(mask_camera->mask_path(), png_path);
+        const auto decoded = mask_camera->load_and_get_mask(-1, 0, false, 0.5f, true, false).cpu().to_vector_uint8();
+        ASSERT_EQ(decoded.size(), pixels.size());
+        for (size_t i = 0; i < pixels.size(); ++i)
+            ASSERT_EQ(decoded[i], pixels[i] ? 1 : 0) << i;
+        auto shell = reopened->stage_shell(restored);
+        ASSERT_TRUE(shell);
+        EXPECT_EQ((*shell)->getNode("frame.png")->camera->mask_asset_uuid(), asset);
     }
 
     TEST_F(SceneChapterAdapterGpuTest, PreparedCameraRoundTripPreservesSourceCalibration) {
@@ -1892,8 +2275,7 @@ namespace {
 
         std::ostringstream stream(std::ios::binary | std::ios::out);
         auto serialized = lfs::training::serialize_checkpoint(
-            stream, 11, strategy, parameters, nullptr, nullptr, nullptr,
-            nullptr);
+            stream, 11, strategy, parameters, nullptr, nullptr, nullptr);
         ASSERT_TRUE(serialized)
             << lfs::format_for_developer(serialized.error());
         const auto encoded = stream.str();
@@ -1937,7 +2319,8 @@ namespace {
         TemporaryDirectory temporary;
         const fs::path path =
             temporary.path / "phase-a-fixture.licht";
-        write_phase_a_fixture(path);
+        Scene collision_scene;
+        write_phase_a_fixture(path, &collision_scene);
 
         enum class Injection {
             Proj,
@@ -2091,6 +2474,56 @@ namespace {
             ASSERT_FALSE(staged);
             EXPECT_TRUE(witness_scene(live) == before);
         }
+        auto document = require_result(ProjectDocument::open(path));
+        const auto baseline = read_file_bytes(path);
+        {
+            const PayloadCapGuard cap(1);
+            auto limited = ProjectDocument::open(path);
+            ASSERT_FALSE(limited);
+            EXPECT_EQ(limited.error().code(), lfs::ErrorCode::ResourceExhausted);
+        }
+        const auto volume = collision_scene.getNode("0")->collision;
+        const auto bytes = encodeCollision(*volume);
+        collision_test::expectError([&] { decodeCollision(std::span(bytes).first(bytes.size() - 1)); }, "collision.data_invalid");
+        lfs::core::CollisionVolume padded{.dimensions = {1, 3, 3}, .edge = 4, .occupied_count = 4, .words = {lfs::core::CollisionVolume::brick_tag | 1, 0x00110011, 0}};
+        ASSERT_NO_THROW(padded.validate());
+        padded.words[1] |= 2;
+        collision_test::expectError([&] { padded.validate(); }, "collision.data_invalid");
+        auto invalid = std::make_shared<lfs::core::CollisionVolume>(*volume);
+        invalid->words.front() = 0xffffffff;
+        const auto rejected = document.set_collision(collision_scene.getNode("0")->uuid, invalid);
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(lfs::core::collisionErrorField(rejected.error(), "message_key"), "collision.data_invalid");
+        EXPECT_NE(rejected.error().detail().find("Invalid collision"), std::string_view::npos);
+        fs::create_directory(temporary.path / "directory");
+        EXPECT_FALSE(document.save(temporary.path / "directory"));
+        EXPECT_EQ(read_file_bytes(path), baseline);
+        for (const bool erase : {false, true}) {
+            auto reader = require_result(ProjectReader::open(path));
+            auto writer = require_result(ProjectWriter::append(path));
+            require_status(writer.plan_commit());
+            auto corrupt = bytes;
+            corrupt[0] = std::byte{0};
+            require_status(writer.preflight(corrupt.size()));
+            for (const auto& row : reader.chunks()) {
+                if (!row.is_live())
+                    continue;
+                if (row.key.fourcc == FOURCC_COLV)
+                    require_status(erase ? writer.erase(row.key) : writer.write_chunk(row.key, corrupt));
+                else
+                    require_status(writer.reuse_if_clean(require_result(reader.make_clean_proof(row, 1)), 1));
+            }
+            require_status(writer.commit());
+            auto failed = ProjectDocument::open(path);
+            ASSERT_FALSE(failed);
+            EXPECT_EQ(failed.error().code(), lfs::ErrorCode::DataLoss);
+        }
+        Scene unchanged;
+        const auto retained = unchanged.addGroup("Retained");
+        const std::array omitted{fixed_uuid(951), fixed_uuid(952), fixed_uuid(953), fixed_uuid(954)};
+        EXPECT_FALSE(hydrate_scene_graph(require_result(capture_scene_graph(collision_scene, {}, omitted)), unchanged, {}));
+        EXPECT_EQ(unchanged.getNodes().size(), 1);
+        EXPECT_NE(unchanged.getNodeById(retained), nullptr);
     }
 
     TEST(ProjectDocumentTest,
@@ -2164,6 +2597,49 @@ namespace {
             ASSERT_NE(point->point_cloud, nullptr);
             EXPECT_EQ(point->point_cloud->size(), 2u);
         }
+    }
+
+    TEST(ProjectDocumentTest, EmptySelectionChapterRestoresDefaultGroupWithoutDirty) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "empty-selection.licht";
+        auto created = make_empty_document(fixed_uuid(156001), 100);
+        const auto saved = created->save(path, save_options(156001, 200));
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+
+        auto reopened = require_result_ptr(ProjectDocument::open(path));
+        EXPECT_FALSE(reopened->dirty());
+        auto reader = require_result(ProjectReader::open(path));
+        const auto* row = reader.find(FOURCC_SELM, reopened->project_uuid());
+        ASSERT_NE(row, nullptr);
+        auto decoded = require_result(decode_selection_chapter(
+            require_result(reader.read_chunk(*row))));
+        EXPECT_TRUE(decoded.groups().empty());
+        EXPECT_EQ(decoded.active_group_id(), 0);
+
+        Scene live;
+        auto shell = reopened->stage_shell(live);
+        ASSERT_TRUE(shell) << lfs::format_for_developer(shell.error());
+        live.commitRestoreStage(std::move(*shell));
+        const Scene fresh;
+        ASSERT_EQ(live.getSelectionGroups().size(), fresh.getSelectionGroups().size());
+        ASSERT_FALSE(live.getSelectionGroups().empty());
+        EXPECT_EQ(live.getActiveSelectionGroup(), fresh.getActiveSelectionGroup());
+        EXPECT_EQ(live.getSelectionGroups().front().id, fresh.getSelectionGroups().front().id);
+        EXPECT_EQ(live.getSelectionGroups().front().name, fresh.getSelectionGroups().front().name);
+        EXPECT_FLOAT_EQ(live.getSelectionGroups().front().color.x, fresh.getSelectionGroups().front().color.x);
+        EXPECT_FLOAT_EQ(live.getSelectionGroups().front().color.y, fresh.getSelectionGroups().front().color.y);
+        EXPECT_FLOAT_EQ(live.getSelectionGroups().front().color.z, fresh.getSelectionGroups().front().color.z);
+        EXPECT_FALSE(reopened->dirty());
+
+        auto captured = require_result(capture_selection_chapter(live, {}));
+        EXPECT_EQ(
+            require_result(encode_selection_chapter(captured)),
+            require_result(encode_selection_chapter(reopened->selection())));
+
+        auto again = reopened->save(path, save_options(156002, 300));
+        ASSERT_TRUE(again) << lfs::format_for_developer(again.error());
+        EXPECT_EQ(again->rewritten_chunks, 1u);
+        EXPECT_FALSE(reopened->dirty());
     }
 
     TEST(ProjectDocumentTest,
@@ -2957,7 +3433,8 @@ namespace {
             temporary.path / "source.licht";
         const auto destination =
             temporary.path / "destination.licht";
-        write_phase_a_fixture(source);
+        Scene collision_scene;
+        write_phase_a_fixture(source, &collision_scene);
         {
             std::ofstream existing(
                 destination,
@@ -2966,11 +3443,35 @@ namespace {
             existing << "replace me";
         }
 
+        auto pinned = require_result(ProjectReader::open(source));
+        const auto verify_capabilities = [](const ProjectReader& reader) {
+            for (const auto& bits : {reader.commit().required_reader_capabilities, reader.commit().required_writer_capabilities}) {
+                EXPECT_TRUE(bits.contains(11));
+                EXPECT_FALSE(bits.contains(10));
+            }
+        };
+        verify_capabilities(pinned);
+        ReaderOptions old_reader;
+        old_reader.reader_capabilities.set(11, false);
+        auto incompatible = ProjectReader::open(source, old_reader);
+        ASSERT_FALSE(incompatible);
+        EXPECT_EQ(incompatible.error().code(), lfs::ErrorCode::Unsupported) << lfs::format_for_developer(incompatible.error());
+        EXPECT_NE(incompatible.error().user_message().find("newer LichtFeld"), std::string_view::npos);
+        ASSERT_TRUE(pinned.validate_source_identity());
+        auto newer = require_result(ProjectDocument::open(source));
+        ASSERT_TRUE(newer.set_collision(collision_scene.getNode("0")->uuid, collision_test::box({}, {1, 1, 1})));
+        ASSERT_TRUE(newer.save(source));
+        EXPECT_FALSE(pinned.validate_source_identity());
+        const auto retained = temporary.path / "retained.licht";
+        fs::rename(source, retained);
         auto document = require_result_ptr(ProjectDocument::open(
-            source,
-            ProjectDocumentOpenOptions{
-                .defer_geometry_payloads = true,
-            }));
+            source, {.defer_geometry_payloads = true, .retained_source = &pinned}));
+        EXPECT_EQ(document->source_commit_uuid(), pinned.commit().commit_uuid);
+        ScenePayloadBindings bindings;
+        for (const auto& node : require_result(document->scene_graph().nodes()))
+            if (node.payload)
+                bindings.emplace(node.uuid, *node.payload);
+        const auto expected = require_result(capture_scene_graph(collision_scene, bindings)).to_bytes();
         const auto project_uuid =
             document->project_uuid();
         auto saved = document->save_as(
@@ -2981,9 +3482,8 @@ namespace {
         ASSERT_TRUE(document->source_path());
         EXPECT_EQ(
             *document->source_path(),
-            std::filesystem::absolute(
-                destination)
-                .lexically_normal());
+            std::filesystem::weakly_canonical(
+                std::filesystem::absolute(destination)));
 
         auto reader =
             ProjectReader::open(destination);
@@ -3005,6 +3505,47 @@ namespace {
             reader->find(
                 FOURCC_MESH, fixed_uuid(954)),
             nullptr);
+        for (const bool deferred : {true, false}) {
+            SCOPED_TRACE(deferred);
+            if (!deferred)
+                ASSERT_TRUE(document->save_as(destination));
+            const auto saved_reader = require_result(ProjectReader::open(destination));
+            verify_capabilities(saved_reader);
+            EXPECT_EQ(std::ranges::count_if(saved_reader.chunks(), [](const auto& row) {
+                          return row.is_live() && row.key.fourcc == FOURCC_COLV;
+                      }),
+                      2);
+            for (const auto& state : document->payload_states())
+                if (state.fourcc == FOURCC_COLV)
+                    EXPECT_EQ(state.loaded, !deferred);
+            document = require_result_ptr(ProjectDocument::open(destination, {.defer_geometry_payloads = deferred}));
+            EXPECT_EQ(document->has_deferred_collision_payloads(), deferred);
+            if (deferred) {
+                const auto canceled = document->preload_collision_payloads([] { return true; });
+                ASSERT_FALSE(canceled);
+                EXPECT_EQ(canceled.error().code(), lfs::ErrorCode::Cancelled);
+                EXPECT_TRUE(document->has_deferred_collision_payloads());
+            }
+            ASSERT_TRUE(document->preload_collision_payloads());
+            EXPECT_FALSE(document->has_deferred_collision_payloads());
+            EXPECT_FALSE(document->dirty());
+            Scene target;
+            auto shell = require_result(document->stage_shell(target));
+            ASSERT_TRUE(document->hydrate(target));
+            for (const auto* restored : {shell.get(), &target}) {
+                EXPECT_EQ(require_result(capture_scene_graph(*restored, bindings)).to_bytes(), expected);
+                const auto* first = restored->getNode("0");
+                ASSERT_NE(first, nullptr);
+                for (const auto* node : restored->getNodes()) {
+                    if (!node->collision)
+                        continue;
+                    if (node->name != "12")
+                        EXPECT_EQ(node->collision, first->collision);
+                    EXPECT_EQ(encodeCollision(*node->collision), encodeCollision(*collision_scene.getNodeByUuid(node->uuid)->collision));
+                }
+            }
+        }
+        fs::rename(retained, source);
         EXPECT_TRUE(
             std::filesystem::is_regular_file(
                 source));
@@ -3680,7 +4221,7 @@ namespace {
                 checkpoint_stream, 17,
                 checkpoint_strategy,
                 checkpoint_parameters,
-                nullptr, nullptr, nullptr, nullptr);
+                nullptr, nullptr, nullptr);
         ASSERT_TRUE(serialized_checkpoint)
             << lfs::format_for_developer(
                    serialized_checkpoint.error());
@@ -4095,6 +4636,52 @@ namespace {
         EXPECT_EQ(*after, *before);
     }
 
+    TEST(ProjectDocumentTest, AutosaveWriterUsesBoundedNativeSidecarNames) {
+        TemporaryDirectory temporary;
+        std::vector<std::string> names;
+        for (size_t length = 247; length <= 255; ++length)
+            names.push_back(std::string(length - 6, 'x') + ".licht");
+#ifndef _WIN32
+        names.emplace_back("caf\xe9.licht");
+        names.emplace_back("caf\xe8.licht");
+        names.push_back(std::string(248, 'x') + "\xe9.licht");
+        names.push_back(std::string(248, 'x') + "\xe8.licht");
+#endif
+        std::unordered_set<std::string> locks;
+        std::unordered_set<std::string> sidecars;
+        for (const auto& name : names) {
+            SCOPED_TRACE(name.size());
+            const auto master = temporary.path / fs::path(name);
+            const auto sidecar = autosave_sidecar_path(master);
+            EXPECT_TRUE(locks.insert(detail::project_lock_path(master).filename().string()).second);
+            EXPECT_TRUE(sidecars.insert(sidecar.filename().string()).second);
+            if (master.filename().native().size() + 9 <= 255) {
+                auto expected = master;
+                expected += ".autosave";
+                EXPECT_EQ(sidecar, expected);
+            }
+            write_phase_a_fixture(master);
+            auto base = require_result(ProjectReader::open(master));
+            auto document = require_result_ptr(ProjectDocument::open(master));
+            require_status(document->edit_view().dom().set("recovery_marker", std::string{"native-name"}));
+            auto saved = document->save_autosave(sidecar, ProjectDocumentAutosaveOptions{
+                                                              .file_uuid = fixed_uuid(981),
+                                                              .base_explicit_commit_uuid = base.commit().commit_uuid,
+                                                              .autosave_sequence = 1,
+                                                              .snapshot_uuid = fixed_uuid(980),
+                                                              .index_compression = IndexCompression::StoredForDeterministicTests,
+                                                              .disk_reserve_bytes = 0,
+                                                          });
+            ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+            auto overlay = require_result(ProjectReader::open(sidecar));
+            EXPECT_EQ(overlay.superblock().role, ContainerRole::AutosaveSidecar);
+            EXPECT_EQ(overlay.superblock().base_explicit_commit_uuid, base.commit().commit_uuid);
+            require_status(overlay.verify_all());
+            auto unchanged = require_result(ProjectReader::open(master));
+            EXPECT_EQ(unchanged.commit().commit_uuid, base.commit().commit_uuid);
+        }
+    }
+
     TEST(ProjectDocumentTest,
          AutosaveIsCompleteBoundOverlayAndDoesNotMutateMasterOrDirtyState) {
         TemporaryDirectory temporary;
@@ -4367,22 +4954,34 @@ namespace {
 
     LazyChunkValue make_autosave_checkpoint_payload_at(
         const Uuid& checkpoint_uuid,
-        const int iteration) {
-        auto model = make_splat(2);
+        const int iteration,
+        const std::size_t count = 2) {
+        auto model = make_splat(count);
+        if (count > 2) {
+            // Deterministic, poorly compressible coordinates make CKPT larger
+            // than the fixed container front matter in publication tests.
+            std::vector<float> coordinates(count * 3);
+            std::uint32_t state = 1234567;
+            for (auto& value : coordinates) {
+                state = state * 1664525u + 1013904223u;
+                value = static_cast<float>(state >> 8) / 16777216.0f;
+            }
+            model->means() = Tensor::from_vector(coordinates, {count, std::size_t{3}}, Device::CPU);
+        }
         lfs::training::MCMC strategy(*model);
         lfs::core::param::TrainingParameters parameters;
         parameters.optimization =
             lfs::core::param::OptimizationParameters::
                 mcmc_defaults();
         parameters.optimization.sh_degree = 0;
-        parameters.optimization.max_cap = 2;
+        parameters.optimization.max_cap = static_cast<int>(count);
         strategy.initialize(parameters.optimization);
         std::ostringstream stream(
             std::ios::binary | std::ios::out);
         (void)require_result(
             lfs::training::serialize_checkpoint(
                 stream, iteration, strategy, parameters,
-                nullptr, nullptr, nullptr, nullptr));
+                nullptr, nullptr, nullptr));
         const auto encoded = stream.str();
         std::vector<std::byte> bytes(encoded.size());
         std::memcpy(
@@ -4710,23 +5309,468 @@ namespace {
             std::optional(current_uuid));
     }
 
-    TEST_F(ProjectDocumentCudaTest,
-           CheckpointHistoryRetentionEvictsOldestUnboundEntry) {
+    TEST_F(ProjectDocumentCudaTest, CheckpointHistoryHasNoImplicitLimit) {
         auto document = make_empty_document(fixed_uuid(9988), 100);
-        for (int iteration = 1;
-             iteration <= static_cast<int>(CHECKPOINT_HISTORY_LIMIT) + 2;
-             ++iteration) {
+        for (int iteration = 1; iteration <= 24; ++iteration) {
             const auto uuid = fixed_uuid(9988 + iteration);
-            require_status(document->set_checkpoint(
-                uuid,
-                make_autosave_checkpoint_payload_at(uuid, iteration)));
+            require_status(document->set_checkpoint(uuid,
+                                                    make_autosave_checkpoint_payload_at(uuid, iteration)));
         }
-        const auto uuids = document->checkpoint_uuids();
-        EXPECT_EQ(uuids.size(), CHECKPOINT_HISTORY_LIMIT);
-        EXPECT_EQ(document->find_checkpoint(fixed_uuid(9989)), nullptr);
-        EXPECT_EQ(document->find_checkpoint(fixed_uuid(9990)), nullptr);
-        EXPECT_NE(document->find_checkpoint(fixed_uuid(9991)), nullptr);
+        EXPECT_EQ(document->checkpoint_uuids().size(), 24u);
+        EXPECT_NE(document->find_checkpoint(fixed_uuid(9989)), nullptr);
     }
+
+    std::unique_ptr<ProjectDocument> make_retention_document(const Uuid& uuid, const std::uint64_t created_at) {
+        auto document = make_empty_document(uuid, created_at);
+        require_status(document->edit_scene_graph().upsert_node(SceneNodeRecord{
+            .uuid = fixed_uuid(951),
+            .type = "group",
+            .name = "Scene",
+            .child_order = 0}));
+        return document;
+    }
+
+    void install_retention_checkpoint(ProjectDocument& document, const Uuid& model, const Uuid& checkpoint) {
+        const auto nodes = require_result(document.scene_graph().nodes());
+        const auto existing = std::ranges::find(nodes, model, &SceneNodeRecord::uuid);
+        const auto root = fixed_uuid(951);
+        const auto order = existing != nodes.end() ? existing->child_order : static_cast<int>(std::ranges::count_if(nodes, [&](const auto& node) { return node.parent_uuid == root; }));
+        require_status(document.edit_scene_graph().upsert_node(SceneNodeRecord{
+            .uuid = model,
+            .type = "splat",
+            .name = "Training",
+            .parent_uuid = root,
+            .child_order = order,
+            .payload = PayloadBinding{.fourcc = "CKPT", .instance_uuid = checkpoint, .source_kind = "training"}}));
+        require_status(document.edit_scene_graph().set_training_model_uuid(model));
+        require_status(document.set_checkpoint(checkpoint, make_autosave_checkpoint_payload(checkpoint)));
+    }
+
+    // Every assertion below reopens the durable file, so in-memory pruning alone
+    // cannot satisfy the retention contract.
+    TEST_F(ProjectDocumentCudaTest, CheckpointRetentionDefaultHistoryRebindAndModelChange) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "retention.licht";
+        auto document = make_retention_document(fixed_uuid(22000), 100);
+        const auto model = fixed_uuid(22001);
+        const auto first = fixed_uuid(22002);
+        const auto second = fixed_uuid(22003);
+        const auto third = fixed_uuid(22004);
+        const auto fourth = fixed_uuid(22005);
+        const auto save = [&](const Uuid& checkpoint, int tag, bool keep = false) {
+            auto options = save_options(tag, tag);
+            options.commit.snapshot_uuid = checkpoint;
+            options.keep_all_checkpoints = keep;
+            return require_result(document->save(path, options));
+        };
+        install_retention_checkpoint(*document, model, first);
+        save(first, 22100, true);
+        install_retention_checkpoint(*document, model, second);
+        save(second, 22101, true);
+        auto preserved = require_result(ProjectReader::open(path));
+        const auto first_bytes = require_result(preserved.read_chunk(*preserved.find(FOURCC_CKPT, first)));
+        install_retention_checkpoint(*document, model, third);
+        save(third, 22102);
+        auto reopened = require_result(ProjectDocument::open(path));
+        EXPECT_EQ(reopened.checkpoint_uuids().size(), 2u);
+        EXPECT_NE(reopened.find_checkpoint(first), nullptr);
+        EXPECT_EQ(reopened.find_checkpoint(second), nullptr);
+        // An explicit rebind and a metadata-only save do not prune either CKPT.
+        auto nodes = require_result(document->scene_graph().nodes());
+        for (auto node : nodes) {
+            if (node.uuid == model) {
+                node.payload->instance_uuid = first;
+                require_status(document->edit_scene_graph().upsert_node(node));
+            }
+        }
+        save(first, 22103);
+        EXPECT_EQ(require_result(ProjectDocument::open(path)).checkpoint_uuids().size(), 2u);
+        install_retention_checkpoint(*document, model, fourth);
+        save(fourth, 22104);
+        reopened = require_result(ProjectDocument::open(path));
+        EXPECT_EQ(reopened.find_checkpoint(first), nullptr);
+        EXPECT_NE(reopened.find_checkpoint(third), nullptr);
+        // Changing the training model does not establish supersession.
+        const auto other = fixed_uuid(22006);
+        (void)require_result(document->edit_scene_graph().remove_node(model));
+        install_retention_checkpoint(*document, fixed_uuid(22007), other);
+        save(other, 22105);
+        reopened = require_result(ProjectDocument::open(path));
+        EXPECT_EQ(reopened.checkpoint_uuids().size(), 3u);
+        EXPECT_NE(reopened.find_checkpoint(fourth), nullptr);
+        // The retained pre-rewrite reader still owns its original file bytes.
+        EXPECT_EQ(require_result(preserved.read_chunk(*preserved.find(FOURCC_CKPT, first))), first_bytes);
+        require_status(reopened.source_reader()->verify_all());
+    }
+
+    TEST_F(ProjectDocumentCudaTest, CheckpointRetentionPreservesSharedBinding) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "shared.licht";
+        auto document = make_retention_document(fixed_uuid(22800), 100);
+        const auto first = fixed_uuid(22801), next = fixed_uuid(22802), model = fixed_uuid(22803);
+        install_retention_checkpoint(*document, model, first);
+        auto options = save_options(22804, 200);
+        options.commit.snapshot_uuid = first;
+        (void)require_result(document->save(path, options));
+        auto nodes = require_result(document->scene_graph().nodes());
+        auto other = *std::ranges::find(nodes, model, &SceneNodeRecord::uuid);
+        other.uuid = fixed_uuid(22805);
+        other.name = "Retained instance";
+        // A preserved non-geometry node can carry a forward-compatible binding.
+        // Only the active training splat may use CKPT as geometry authority.
+        other.type = "group";
+        other.child_order = 1;
+        require_status(document->edit_scene_graph().upsert_node(other));
+        install_retention_checkpoint(*document, model, next);
+        options = save_options(22806, 300);
+        options.commit.snapshot_uuid = next;
+        (void)require_result(document->save(path, options));
+        auto reopened = require_result(ProjectDocument::open(path));
+        EXPECT_EQ(reopened.checkpoint_uuids().size(), 2u);
+        EXPECT_NE(reopened.find_checkpoint(first), nullptr);
+    }
+
+    TEST_F(ProjectDocumentCudaTest, CheckpointRetentionLargeEmbeddedPayloadDefersRewrite) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "embedded.licht";
+        const auto asset = temporary.path / "frame.bin";
+        const std::vector<std::byte> bytes(3 * 1024 * 1024, std::byte{0x42});
+        write_file_bytes(asset, bytes);
+        auto document = make_retention_document(fixed_uuid(22900), 100);
+        bind_dataset(*document, temporary.path);
+        (void)require_result(document->save(path, save_options(22901, 200)));
+        const EmbeddedDatasetEntry entry{.rel_path = "images/frame.bin", .kind = "image", .chunk_uuid = fixed_uuid(22902), .bytes = bytes.size(), .xxh3_128 = xxh3_128(bytes)};
+        const EmbeddedDatasetManifest manifest{.schema_version = 1, .images_folder = "images", .complete = false, .entries = {entry}};
+        const std::array sources{DatasetEmbedSource{.entry = entry, .source_path = asset}};
+        (void)require_result(document->embed_dataset_batch(manifest, sources, save_options(22903, 300)));
+        const auto model = fixed_uuid(22904);
+        for (int i = 0; i < 3; ++i) {
+            const auto checkpoint = fixed_uuid(22910 + i);
+            install_retention_checkpoint(*document, model, checkpoint);
+            auto options = save_options(22920 + i, 400 + i);
+            options.commit.snapshot_uuid = checkpoint;
+            options.regenerate_dataset_preview = false;
+            const auto result = require_result(document->save(path, options));
+            EXPECT_FALSE(result.rewrote_container);
+            auto reopened = require_result(ProjectDocument::open(path));
+            EXPECT_EQ(reopened.checkpoint_uuids().size(), 1u);
+            const auto* row = reopened.source_reader()->find(FOURCC_DSRC, entry.chunk_uuid);
+            ASSERT_NE(row, nullptr);
+            EXPECT_EQ(require_result(reopened.source_reader()->read_chunk(*row)), bytes);
+        }
+    }
+
+    TEST_F(ProjectDocumentCudaTest, CheckpointRetentionDominantCheckpointRewritesAndPlateaus) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "plateau.licht";
+        auto document = make_retention_document(fixed_uuid(23000), 100);
+        const auto model = fixed_uuid(23001);
+        std::uint64_t first_size = 0;
+        for (int i = 0; i < 4; ++i) {
+            const auto checkpoint = fixed_uuid(23010 + i);
+            install_retention_checkpoint(*document, model, checkpoint);
+            require_status(document->set_checkpoint(checkpoint,
+                                                    make_autosave_checkpoint_payload_at(checkpoint, 11, 65536)));
+            auto options = save_options(23020 + i, 200 + i);
+            options.commit.snapshot_uuid = checkpoint;
+            const auto result = require_result(document->save(path, options));
+            auto reopened = require_result(ProjectDocument::open(path));
+            const auto stats = require_result(project_storage_stats(*reopened.source_reader()));
+            EXPECT_EQ(reopened.checkpoint_uuids().size(), 1u);
+            if (i == 0) {
+                first_size = stats.physical_bytes;
+            } else {
+                EXPECT_TRUE(result.rewrote_container);
+                EXPECT_GE(result.superseded_checkpoint_bytes, result.resulting_live_bytes / 2);
+                EXPECT_LE(stats.physical_bytes, first_size + 4096);
+            }
+            require_status(reopened.source_reader()->verify_all());
+        }
+    }
+
+    TEST_F(ProjectDocumentCudaTest, CheckpointRetentionKeepAllPersistsBeyondSixteenSaves) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "all.licht";
+        auto document = make_retention_document(fixed_uuid(22200), 100);
+        auto parameters = require_result(document->parameters().snapshot());
+        parameters.mcmc_current.keep_all_checkpoints = true;
+        parameters.active_strategy = "mcmc";
+        require_status(document->edit_parameters().set_snapshot(parameters));
+        for (int i = 0; i < 22; ++i) {
+            const auto checkpoint = fixed_uuid(22300 + i);
+            install_retention_checkpoint(*document, fixed_uuid(22201), checkpoint);
+            auto options = save_options(22400 + i, 200 + i);
+            options.commit.snapshot_uuid = checkpoint;
+            (void)require_result(document->save(path, options));
+            document = require_result_ptr(ProjectDocument::open(path));
+            EXPECT_EQ(document->checkpoint_uuids().size(), i + 1);
+            EXPECT_TRUE(require_result(document->parameters().checkpoint_retention("mcmc")));
+        }
+        auto metadata = save_options(22450, 500);
+        metadata.commit.snapshot_uuid = *require_result(document->bound_checkpoint_uuid());
+        metadata.keep_all_checkpoints = false;
+        require_status(document->set_license(ProjectLicense{"CC BY", "Retained history"}));
+        (void)require_result(document->save(path, metadata));
+        EXPECT_EQ(require_result(ProjectDocument::open(path)).checkpoint_uuids().size(), 22u);
+    }
+
+    void make_retention_dead_bytes(ProjectDocument& document, const fs::path& path, const Uuid& checkpoint) {
+        // Valid retained JSON with low compressibility makes the next save select
+        // rewriting without requiring a large GPU model in a publication test.
+        std::string padding(256 * 1024, 'a');
+        std::uint32_t state = 1234567;
+        for (auto& value : padding) {
+            state = state * 1664525u + 1013904223u;
+            value = static_cast<char>('a' + ((state >> 16) % 26));
+        }
+        require_status(document.edit_view().dom().set("retention_test_padding", padding));
+        auto options = save_options(22500, 300);
+        options.commit.snapshot_uuid = checkpoint;
+        (void)require_result(document.save(path, options));
+        require_status(document.edit_view().dom().set("retention_test_padding", std::string{}));
+        options = save_options(22501, 301);
+        options.commit.snapshot_uuid = checkpoint;
+        (void)require_result(document.save(path, options));
+    }
+
+    TEST_F(ProjectDocumentCudaTest, CheckpointRetentionPublicationThresholdAndConflict) {
+        EXPECT_FALSE(checkpoint_rewrite_required(9, 40, 100));
+        EXPECT_TRUE(checkpoint_rewrite_required(10, 40, 100));
+        EXPECT_FALSE(checkpoint_rewrite_required(10, 40, 101));
+        EXPECT_TRUE(checkpoint_rewrite_required(UINT64_MAX, UINT64_MAX, UINT64_MAX));
+        for (const bool rewrite : {false, true}) {
+            TemporaryDirectory temporary;
+            const auto path = temporary.path / "choice.licht";
+            auto document = make_retention_document(fixed_uuid(22600), 100);
+            const auto first = fixed_uuid(22601), next = fixed_uuid(22602), model = fixed_uuid(22603);
+            const auto historical = fixed_uuid(22604);
+            install_retention_checkpoint(*document, model, first);
+            require_status(document->set_checkpoint(historical, make_autosave_checkpoint_payload_at(historical, 3)));
+            auto options = save_options(22610, 200);
+            options.commit.snapshot_uuid = first;
+            const auto preview = one_pixel_png();
+            options.preview_png = preview;
+            (void)require_result(document->save(path, options));
+            if (rewrite)
+                make_retention_dead_bytes(*document, path, first);
+            auto held_reader = document->source_reader()->share();
+            const auto history_before = require_result(held_reader.read_chunk(*held_reader.find(FOURCC_CKPT, historical)));
+            const auto* thumbnail = held_reader.find(FOURCC_THMB, document->project_uuid());
+            ASSERT_NE(thumbnail, nullptr);
+            const auto stored_bytes = [&] {
+                std::vector<std::byte> bytes(thumbnail->stored_bytes);
+                require_status(held_reader.read_stored_at(*thumbnail, 0, bytes));
+                return bytes;
+            };
+            const auto mapped_before = stored_bytes();
+            install_retention_checkpoint(*document, model, next);
+            options = save_options(22611, 400);
+            options.commit.snapshot_uuid = next;
+            const auto result = require_result(document->save(path, options));
+            EXPECT_EQ(result.rewrote_container, rewrite);
+            auto reopened = require_result(ProjectDocument::open(path));
+            EXPECT_EQ(reopened.checkpoint_uuids().size(), 2u);
+            EXPECT_EQ(reopened.find_checkpoint(first), nullptr);
+            EXPECT_NE(reopened.find_checkpoint(next), nullptr);
+            ASSERT_NE(reopened.find_checkpoint(historical), nullptr);
+            EXPECT_EQ(require_result(reopened.source_reader()->read_chunk(*reopened.source_reader()->find(FOURCC_CKPT, historical))), history_before);
+            require_status(held_reader.verify_all());
+            EXPECT_EQ(stored_bytes(), mapped_before);
+            require_status(reopened.source_reader()->verify_all());
+            // A pathname removed between captures is recreated from the reader.
+            ASSERT_TRUE(lfs::core::native_fs::remove(path));
+            options = save_options(22612, 500);
+            options.commit.snapshot_uuid = next;
+            EXPECT_TRUE(require_result(document->save(path, options)).rewrote_container);
+            auto unrelated = make_retention_document(fixed_uuid(22620), 100);
+            ASSERT_TRUE(lfs::core::native_fs::remove(path));
+            (void)require_result(unrelated->save(path, save_options(22621, 600)));
+            const auto foreign = read_file_bytes(path);
+            options = save_options(22613, 700);
+            options.commit.snapshot_uuid = next;
+            EXPECT_FALSE(document->save(path, options));
+            EXPECT_EQ(read_file_bytes(path), foreign);
+        }
+    }
+
+    // A save reads only the bound checkpoint's header, so the retention rules
+    // can be tested without a GPU-made model: a valid header, then noise.
+    void install_header_only_checkpoint(ProjectDocument& document, const Uuid& model, const Uuid& checkpoint,
+                                        const std::size_t bytes, std::uint32_t seed) {
+        std::vector<std::byte> payload(bytes);
+        for (auto& value : payload) {
+            seed = seed * 1664525u + 1013904223u;
+            value = static_cast<std::byte>(seed >> 24);
+        }
+        const lfs::core::CheckpointHeader header{.iteration = 11, .num_gaussians = 1};
+        std::memcpy(payload.data(), &header, sizeof(header));
+        require_status(document.edit_scene_graph().upsert_node(SceneNodeRecord{
+            .uuid = model,
+            .type = "splat",
+            .name = "Training",
+            .parent_uuid = fixed_uuid(951),
+            .child_order = 0,
+            .payload = PayloadBinding{.fourcc = "CKPT", .instance_uuid = checkpoint, .source_kind = "training"}}));
+        require_status(document.edit_scene_graph().set_training_model_uuid(model));
+        require_status(document.set_checkpoint(
+            checkpoint, require_result(LazyChunkValue::from_owned(std::move(payload), checkpoint))));
+    }
+
+    // Save As stages the source under the copy's project UUID while the copied
+    // rows keep their keys, as a headless training run saving to another file
+    // does. A checkpoint captured since must still replace the one it supersedes,
+    // and the copy must start without it so that the next save appends.
+    TEST(ProjectDocumentTest, SaveAsReplacesSupersededCheckpointUnderNewProjectUuid) {
+        const auto source_uuid = fixed_uuid(23100), copy_uuid = fixed_uuid(23101), model = fixed_uuid(23102);
+        const auto first = fixed_uuid(23103), next = fixed_uuid(23104), last = fixed_uuid(23105);
+        const auto image = fixed_uuid(23106);
+        for (const bool new_identity : {false, true}) {
+            for (const bool keep_all : {false, true}) {
+                SCOPED_TRACE(std::format("new identity {}, keep all {}", new_identity, keep_all));
+                TemporaryDirectory temporary;
+                const auto source = temporary.path / "source.licht";
+                const auto copy = temporary.path / "copy.licht";
+                // An embedded image twice a checkpoint's size keeps one dropped
+                // checkpoint below the rewrite threshold, but not two.
+                std::vector<std::byte> bytes(512 * 1024);
+                std::uint32_t state = 7;
+                for (auto& value : bytes) {
+                    state = state * 1664525u + 1013904223u;
+                    value = static_cast<std::byte>(state >> 24);
+                }
+                const auto asset = temporary.path / "frame.bin";
+                write_file_bytes(asset, bytes);
+                {
+                    auto document = make_retention_document(source_uuid, 100);
+                    bind_dataset(*document, temporary.path);
+                    (void)require_result(document->save(source, save_options(23110, 200)));
+                    const EmbeddedDatasetEntry entry{.rel_path = "images/frame.bin", .kind = "image", .chunk_uuid = image, .bytes = bytes.size(), .xxh3_128 = xxh3_128(bytes)};
+                    const EmbeddedDatasetManifest manifest{.schema_version = 1, .images_folder = "images", .complete = false, .entries = {entry}};
+                    const std::array sources{DatasetEmbedSource{.entry = entry, .source_path = asset}};
+                    (void)require_result(document->embed_dataset_batch(manifest, sources, save_options(23111, 300)));
+                    install_header_only_checkpoint(*document, model, first, 256 * 1024, 1);
+                    auto options = save_options(23112, 400);
+                    options.commit.snapshot_uuid = first;
+                    options.regenerate_dataset_preview = false;
+                    (void)require_result(document->save(source, options));
+                }
+                auto document = require_result_ptr(ProjectDocument::open(source));
+                install_header_only_checkpoint(*document, model, next, 256 * 1024, 2);
+                auto options = save_options(23113, 500);
+                options.commit.snapshot_uuid = next;
+                options.keep_all_checkpoints = keep_all;
+                options.regenerate_dataset_preview = false;
+                if (new_identity)
+                    options.save_as_project_uuid = copy_uuid;
+                EXPECT_FALSE(require_result(document->save_as(copy, options)).rewrote_container);
+
+                auto reopened = require_result(ProjectDocument::open(copy));
+                const auto project_uuid = new_identity ? copy_uuid : source_uuid;
+                EXPECT_EQ(reopened.project_uuid(), project_uuid);
+                EXPECT_EQ(require_result(reopened.bound_checkpoint_uuid()), std::optional(next));
+                EXPECT_NE(reopened.find_checkpoint(next), nullptr);
+                EXPECT_EQ(reopened.find_checkpoint(first) != nullptr, keep_all);
+                EXPECT_EQ(reopened.checkpoint_uuids().size(), keep_all ? 2u : 1u);
+                ProjectReader reader = require_result(ProjectReader::open(copy));
+                require_status(reader.verify_all());
+                // The copy holds no row of the superseded checkpoint, not even a dropped one.
+                EXPECT_EQ(std::ranges::count_if(reader.chunks(), [&](const ChunkInfo& row) {
+                              return row.key.fourcc == FOURCC_CKPT && row.key.instance_uuid == first;
+                          }),
+                          keep_all ? 1 : 0);
+                // The copy's chapters are live once each, under its project UUID.
+                std::map<std::string, int> chapters;
+                for (const auto& row : reader.chunks()) {
+                    if (!row.is_live() || row.key.fourcc == FOURCC_CKPT || row.key.fourcc == FOURCC_THMB ||
+                        row.key.fourcc == FOURCC_DSRC)
+                        continue;
+                    ++chapters[row.key.fourcc.to_string()];
+                    EXPECT_EQ(row.key.instance_uuid, project_uuid) << row.key_string();
+                }
+                EXPECT_FALSE(chapters.empty());
+                for (const auto& [fourcc, count] : chapters)
+                    EXPECT_EQ(count, 1) << fourcc;
+                // The source keeps everything it had.
+                auto source_document = require_result(ProjectDocument::open(source));
+                EXPECT_EQ(source_document.checkpoint_uuids(), std::vector<Uuid>{first});
+
+                // The next capture, saved in place, appends and leaves the embedded image where it is.
+                const auto* embedded = reader.find(FOURCC_DSRC, image);
+                ASSERT_NE(embedded, nullptr);
+                install_header_only_checkpoint(*document, model, last, 256 * 1024, 3);
+                options = save_options(23114, 600);
+                options.commit.snapshot_uuid = last;
+                options.keep_all_checkpoints = keep_all;
+                options.regenerate_dataset_preview = false;
+                EXPECT_FALSE(require_result(document->save(copy, options)).rewrote_container);
+                auto after = require_result(ProjectReader::open(copy));
+                EXPECT_EQ(after.commit().generation, reader.commit().generation + 1);
+                ASSERT_NE(after.find(FOURCC_DSRC, image), nullptr);
+                EXPECT_EQ(after.find(FOURCC_DSRC, image)->payload_offset, embedded->payload_offset);
+                EXPECT_EQ(require_result(ProjectDocument::open(copy)).checkpoint_uuids().size(), keep_all ? 3u : 1u);
+            }
+        }
+    }
+
+#if defined(__linux__)
+    TEST_F(ProjectDocumentCudaTest, CheckpointRetentionSigkillAtEveryPublicationBoundary) {
+        // Prepare the GPU-produced CKPT before forking. Children only perform I/O.
+        const auto first = fixed_uuid(22701), next = fixed_uuid(22702), model = fixed_uuid(22703);
+        auto payload = make_autosave_checkpoint_payload(next);
+        std::vector<std::byte> checkpoint_bytes(payload.size());
+        require_status(payload.read_at(0, checkpoint_bytes));
+        for (const bool rewrite : {false, true}) {
+            for (int boundary = 1; boundary <= 13; ++boundary) {
+                if (!rewrite && boundary >= 10 && boundary <= 12)
+                    continue;
+                SCOPED_TRACE(std::format("rewrite={} boundary={}", rewrite, boundary));
+                TemporaryDirectory temporary;
+                const auto path = temporary.path / "crash.licht";
+                {
+                    auto document = make_retention_document(fixed_uuid(22700), 100);
+                    install_retention_checkpoint(*document, model, first);
+                    auto options = save_options(22710, 200);
+                    options.commit.snapshot_uuid = first;
+                    (void)require_result(document->save(path, options));
+                    if (rewrite)
+                        make_retention_dead_bytes(*document, path, first);
+                }
+                const pid_t child = ::fork();
+                ASSERT_GE(child, 0);
+                if (child == 0) {
+                    auto document = require_result(ProjectDocument::open(path));
+                    auto nodes = require_result(document.scene_graph().nodes());
+                    for (auto node : nodes) {
+                        if (node.uuid == model) {
+                            node.payload->instance_uuid = next;
+                            require_status(document.edit_scene_graph().upsert_node(node));
+                        }
+                    }
+                    require_status(document.set_checkpoint(next, require_result(LazyChunkValue::from_owned(checkpoint_bytes, next))));
+                    auto options = save_options(22711, 400);
+                    options.commit.snapshot_uuid = next;
+                    options.boundary_observer = [boundary](CommitBoundary reached) {
+                        if (static_cast<int>(reached) == boundary)
+                            ::kill(::getpid(), SIGKILL);
+                    };
+                    auto saved = document.save(path, options);
+                    ::_exit(saved ? 101 : 102);
+                }
+                int status = 0;
+                ASSERT_EQ(::waitpid(child, &status, 0), child);
+                ASSERT_TRUE(WIFSIGNALED(status)) << status;
+                EXPECT_EQ(WTERMSIG(status), SIGKILL);
+                auto document = require_result(ProjectDocument::open(path));
+                require_status(document.source_reader()->verify_all());
+                const auto bound = require_result(document.bound_checkpoint_uuid());
+                ASSERT_TRUE(bound);
+                EXPECT_TRUE(*bound == first || *bound == next);
+                EXPECT_EQ(document.checkpoint_uuids().size(), 1u);
+                EXPECT_NE(document.find_checkpoint(*bound), nullptr);
+            }
+        }
+    }
+#endif
 
     TEST_F(ProjectDocumentCudaTest,
            LightweightAutosaveRefreshDoesNotGrowCheckpointHistory) {
@@ -5066,6 +6110,186 @@ namespace {
             << lfs::format_for_developer(appended.error());
     }
 
+    TEST(ProjectDocumentTest, SaveAfterSourceRemovalPreservesCompleteDocument) {
+        for (const bool remove_source : {false, true}) {
+            for (const int mode : {0, 1, 2}) {
+                SCOPED_TRACE(std::format("removed={} mode={}", remove_source, mode));
+                TemporaryDirectory temporary;
+                const auto source = temporary.path / "source.licht";
+                const auto destination = mode == 1 ? temporary.path / "copy.licht" : source;
+                const auto checkpoint_uuid = fixed_uuid(19'701);
+                write_phase_a_fixture(source);
+                {
+                    auto seeded = require_result_ptr(ProjectDocument::open(source));
+                    install_bound_autosave_checkpoint(*seeded, fixed_uuid(19'700), checkpoint_uuid);
+                    auto options = save_options(19'702, 300);
+                    options.commit.snapshot_uuid = checkpoint_uuid;
+                    const auto preview = one_pixel_png();
+                    options.preview_png = preview;
+                    static_cast<void>(require_result(seeded->save(source, options)));
+                }
+                auto document = require_result_ptr(ProjectDocument::open(source));
+                auto before = require_result(ProjectReader::open(source));
+                const auto original = read_file_bytes(source);
+                require_status(document->set_license(ProjectLicense{"CC BY", "Unsaved notice"}));
+                if (remove_source) {
+                    ASSERT_TRUE(fs::remove(source));
+                }
+                auto options = save_options(19'703, 400);
+                options.commit.snapshot_uuid = checkpoint_uuid;
+                const auto started = std::chrono::steady_clock::now();
+                auto saved = mode == 0 ? document->save(destination, options)
+                                       : document->save_as(destination, options);
+                RecordProperty(std::format("removed_{}_mode_{}_us", remove_source, mode),
+                               std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count());
+                ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+                EXPECT_FALSE(document->dirty());
+                EXPECT_EQ(*document->source_path(), fs::absolute(destination));
+                auto after = require_result(ProjectReader::open(destination));
+                require_status(after.verify_all());
+                EXPECT_EQ(require_result(after.read_preview()), require_result(before.read_preview()));
+                for (const auto& row : before.chunks()) {
+                    if (!row.is_live() || row.key.fourcc == FOURCC_PROJ) {
+                        continue;
+                    }
+                    const auto* copied = after.find(row.key);
+                    ASSERT_NE(copied, nullptr) << row.key.fourcc.to_string();
+                    EXPECT_EQ(require_result(after.read_chunk(*copied)), require_result(before.read_chunk(row)))
+                        << row.key.fourcc.to_string();
+                }
+                auto reopened = require_result_ptr(ProjectDocument::open(destination));
+                EXPECT_EQ(require_result(reopened->project().license()),
+                          (ProjectLicense{"CC BY", "Unsaved notice"}));
+                EXPECT_NE(reopened->find_checkpoint(checkpoint_uuid), nullptr);
+                if (mode == 1) {
+                    EXPECT_EQ(fs::exists(source), !remove_source);
+                    if (!remove_source) {
+                        EXPECT_EQ(read_file_bytes(source), original);
+                    }
+                }
+                auto append_options = save_options(19'704, 500);
+                append_options.commit.snapshot_uuid = checkpoint_uuid;
+                static_cast<void>(require_result(document->save(destination, append_options)));
+            }
+        }
+    }
+
+    TEST(ProjectDocumentTest, MissingSourceSaveAsFailurePreservesEditsAndDestination) {
+        for (const bool cancel : {false, true}) {
+            SCOPED_TRACE(cancel);
+            TemporaryDirectory temporary;
+            const auto source = temporary.path / "source.licht";
+            const auto destination = temporary.path / "destination.licht";
+            write_phase_a_fixture(source);
+            const auto destination_bytes = one_pixel_png();
+            write_file_bytes(destination, destination_bytes);
+            auto document = require_result_ptr(ProjectDocument::open(source));
+            const auto checkpoint_uuid = fixed_uuid(19'721);
+            install_bound_autosave_checkpoint(*document, fixed_uuid(19'720), checkpoint_uuid);
+            const auto* checkpoint = document->find_checkpoint(checkpoint_uuid);
+            ASSERT_NE(checkpoint, nullptr);
+            std::vector<std::byte> checkpoint_bytes(checkpoint->size());
+            require_status(checkpoint->read_at(0, checkpoint_bytes));
+            require_status(document->set_license(ProjectLicense{"CC BY", "Pending edit"}));
+            ASSERT_TRUE(fs::remove(source));
+            const std::vector<std::byte> invalid_preview(MAX_PREVIEW_BYTES + 1);
+            auto options = save_options(19'722, 400);
+            options.commit.snapshot_uuid = checkpoint_uuid;
+            if (cancel) {
+                options.save_as_cancel = [] { return true; };
+            } else {
+                options.preview_png = invalid_preview;
+            }
+            auto failed = document->save_as(destination, options);
+            ASSERT_FALSE(failed);
+            EXPECT_TRUE(document->dirty());
+            EXPECT_EQ(*document->source_path(), fs::absolute(source));
+            EXPECT_EQ(read_file_bytes(destination), destination_bytes);
+            EXPECT_FALSE(fs::exists(source));
+            options.save_as_cancel = {};
+            options.preview_png = {};
+            auto retried = document->save_as(destination, options);
+            ASSERT_TRUE(retried) << lfs::format_for_developer(retried.error());
+            auto reopened = require_result_ptr(ProjectDocument::open(destination));
+            EXPECT_EQ(require_result(reopened->project().license()),
+                      (ProjectLicense{"CC BY", "Pending edit"}));
+            checkpoint = reopened->find_checkpoint(checkpoint_uuid);
+            ASSERT_NE(checkpoint, nullptr);
+            std::vector<std::byte> saved_bytes(checkpoint->size());
+            require_status(checkpoint->read_at(0, saved_bytes));
+            EXPECT_EQ(saved_bytes, checkpoint_bytes);
+            for (const auto& entry : fs::directory_iterator(temporary.path)) {
+                EXPECT_EQ(entry.path().filename().string().find(".saveas-"), std::string::npos);
+            }
+        }
+    }
+
+    TEST(ProjectDocumentTest, FirstSaveAsKeepsAdjacentDatasetPortable) {
+        TemporaryDirectory temporary;
+        const auto original = temporary.path / "original";
+        const auto moved = temporary.path / "moved";
+        const auto destination = original / "scene.licht";
+
+        for (const bool adjacent : {true, false}) {
+            SCOPED_TRACE(adjacent);
+            const auto dataset = adjacent ? original / "images" : temporary.path / "external";
+            fs::create_directories(original);
+            fs::create_directories(dataset);
+            std::ofstream(dataset / "frame.txt") << "dataset";
+
+            auto document = make_empty_document(fixed_uuid(19'156), 100);
+            const auto uuid = require_result(upsert_path_reference(
+                document->edit_references(), {}, dataset, "dataset", "dataset"));
+            require_status(document->edit_project().set_dataset_reference(uuid));
+            auto element = document->edit_references().dom().array_find("references", uuid.to_string());
+            ASSERT_TRUE(element);
+            require_status(element->set("locator.future_path_flag", true));
+            require_status(element->set("fingerprint.future_hash", "retained"));
+            const auto original_reference = document->references().dom().array_get("references", uuid.to_string());
+            ASSERT_TRUE(original_reference);
+
+            if (adjacent) {
+                auto fail_options = save_options(19'157, 200);
+                bool reached_chunks = false;
+                fail_options.boundary_observer = [&](CommitBoundary boundary) {
+                    if (boundary == CommitBoundary::ChunksWritten) {
+                        reached_chunks = true;
+                        throw std::runtime_error("Injected save failure before publication");
+                    }
+                };
+                EXPECT_FALSE(document->save_as(destination, fail_options));
+                ASSERT_TRUE(reached_chunks);
+                EXPECT_FALSE(document->source_path());
+                EXPECT_FALSE(fs::exists(destination));
+                EXPECT_EQ(document->references().dom().array_get("references", uuid.to_string()), original_reference);
+            }
+
+            ASSERT_TRUE(document->save_as(destination, save_options(19'158, 300)));
+            const auto saved = require_result(document->references().find(uuid));
+            ASSERT_TRUE(saved);
+            EXPECT_EQ(saved->locator.base, adjacent ? LocatorBase::Project : LocatorBase::Absolute);
+            EXPECT_EQ(saved->locator.absolute_fallback, lfs::core::path_to_utf8(dataset));
+            document.reset();
+
+            const auto relocated = moved / (adjacent ? "adjacent" : "outside");
+            fs::create_directories(moved);
+            fs::rename(original, relocated);
+            auto reopened = require_result_ptr(ProjectDocument::open(relocated / destination.filename()));
+            const auto persisted = reopened->references().dom().array_get("references", uuid.to_string());
+            ASSERT_TRUE(persisted);
+            auto expected = *original_reference;
+            if (adjacent) {
+                expected["locator"]["base"] = "project";
+                expected["locator"]["preferred"] = "images";
+            }
+            EXPECT_EQ(*persisted, expected);
+            const auto resolved = resolve_path_reference(reopened->references(), relocated, uuid);
+            ASSERT_TRUE(resolved);
+            EXPECT_EQ(*resolved, adjacent ? relocated / "images" : dataset);
+            EXPECT_TRUE(fs::is_regular_file(*resolved / "frame.txt"));
+        }
+    }
+
     TEST(ProjectDocumentTest, SaveAsPreservesUnicodeSourceAndDestinationPaths) {
         TemporaryDirectory temporary;
         const fs::path source =
@@ -5320,6 +6544,87 @@ namespace {
             elevated_master.commit().required_reader_capabilities));
         EXPECT_TRUE(overlay.commit().required_writer_capabilities.contains_all(
             elevated_master.commit().required_writer_capabilities));
+    }
+
+    TEST(ProjectDocumentTest, RecoveredAutosaveKeepsSplatAbsentFromMaster) {
+        TemporaryDirectory temporary;
+        const fs::path master = temporary.path / "recovered-new-splat.licht";
+        const fs::path sidecar = autosave_sidecar_path(master);
+        const Uuid project_uuid = fixed_uuid(9901);
+        const Uuid master_splat = fixed_uuid(9902);
+        const Uuid added_splat = fixed_uuid(9903);
+        write_one_splat_document(master, *make_splat(2), project_uuid, master_splat, 9904);
+        ProjectReader base = require_result(ProjectReader::open(master));
+        const auto master_bytes = read_file_bytes(master);
+        {
+            auto session = require_result_ptr(ProjectDocument::open(master));
+            require_status(session->edit_scene_graph().upsert_node(SceneNodeRecord{
+                .uuid = added_splat,
+                .type = "splat",
+                .name = "Added",
+                .child_order = 1,
+                .payload = PayloadBinding{
+                    .fourcc = "SPLT",
+                    .instance_uuid = added_splat,
+                    .source_kind = "ply"},
+            }));
+            require_status(session->set_splat(
+                added_splat, require_result(SplatChapterPayload::capture(
+                                 *make_splat(1), SplatSourceKind::ImportedPly, false))));
+            require_status(session->edit_project().upsert_embed_decision(EmbedDecision{
+                .uuid = added_splat,
+                .node_uuid = added_splat,
+                .payload_fourcc = "SPLT",
+                .decision = "embedded",
+                .reason = "added after the explicit save"}));
+            require_status(session->edit_project().upsert_embedded_payload_provenance(
+                provenance(added_splat, "SPLT", "assets/added.bin", 44)));
+            auto autosaved = session->save_autosave(sidecar, ProjectDocumentAutosaveOptions{
+                                                                 .file_uuid = fixed_uuid(9905),
+                                                                 .base_explicit_commit_uuid = base.commit().commit_uuid,
+                                                                 .autosave_sequence = 1,
+                                                                 .snapshot_uuid = fixed_uuid(9906),
+                                                                 .index_compression = IndexCompression::StoredForDeterministicTests,
+                                                                 .disk_reserve_bytes = 0});
+            ASSERT_TRUE(autosaved) << lfs::format_for_developer(autosaved.error());
+        }
+        RecoverySession recovery = require_result(begin_recovery_session(master, sidecar));
+        const fs::path staging = recovery_session_temp_path(master);
+        require_status(materialize_recovered_project(master, sidecar, staging, recovery));
+        auto recovered = require_result_ptr(ProjectDocument::open(
+            staging, ProjectDocumentOpenOptions{.defer_geometry_payloads = true}));
+        require_status(recovered->prepare_recovery_autosave(sidecar));
+        require_status(recovered->edit_view().dom().set("after_recover", std::string{"kept"}));
+        auto next = recovered->save_autosave(sidecar, ProjectDocumentAutosaveOptions{
+                                                          .file_uuid = fixed_uuid(9907),
+                                                          .base_explicit_commit_uuid = base.commit().commit_uuid,
+                                                          .autosave_sequence = 2,
+                                                          .snapshot_uuid = fixed_uuid(9908),
+                                                          .index_compression = IndexCompression::StoredForDeterministicTests,
+                                                          .disk_reserve_bytes = 0,
+                                                          .writer_lock_lease = recovery.writer_lock(),
+                                                          .recovery_base_path = master});
+        ASSERT_TRUE(next) << lfs::format_for_developer(next.error());
+        EXPECT_EQ(read_file_bytes(master), master_bytes);
+        ProjectReader overlay = require_result(ProjectReader::open(sidecar));
+        EXPECT_EQ(overlay.superblock().autosave_sequence, 2u);
+        const ChunkInfo* kept = overlay.find(FOURCC_SPLT, master_splat);
+        const ChunkInfo* added = overlay.find(FOURCC_SPLT, added_splat);
+        ASSERT_NE(kept, nullptr);
+        ASSERT_NE(added, nullptr);
+        EXPECT_EQ(kept->row_kind, RowKind::SidecarBaseReference);
+        EXPECT_EQ(added->row_kind, RowKind::Live);
+        EXPECT_GT(added->stored_bytes, 0u);
+        recovered.reset();
+        require_status(recovery.release());
+        const fs::path again = temporary.path / "recovered-again.licht";
+        require_status(materialize_recovered_project(master, sidecar, again));
+        auto reopened = require_result_ptr(ProjectDocument::open(again));
+        EXPECT_NE(reopened->find_splat(master_splat), nullptr);
+        EXPECT_NE(reopened->find_splat(added_splat), nullptr);
+        const auto marker = reopened->view().dom().get_json("after_recover");
+        ASSERT_TRUE(marker.has_value());
+        EXPECT_EQ(*marker, "kept");
     }
 
     TEST(ProjectDocumentTest,
@@ -5608,10 +6913,22 @@ namespace {
                    live_parameters.error());
 
         Scene scene;
+        const auto parent = scene.addGroup("Parent");
+        scene.setNodeTransform(parent, glm::scale(glm::mat4(1), glm::vec3(10)));
         const auto model_id = scene.addSplat(
-            "training", make_splat(8));
+            "training", make_splat(8), parent);
         ASSERT_NE(model_id, lfs::core::NULL_NODE);
         scene.setTrainingModelNode(model_id);
+        scene.setNodeVisibility(model_id, false);
+        const auto volume = collision_test::box({1, 2, 3}, {3, 1, 2});
+        const auto first = scene.addCollision("First", volume, model_id);
+        const auto second = scene.addCollision("Second", volume, model_id);
+        const auto transform = glm::translate(glm::mat4(1), {-4, 5, -6});
+        scene.setNodeTransform(model_id, transform);
+        scene.setNodeTransform(first, transform);
+        const auto captured_source = scene.captureCollisionSource(model_id);
+        EXPECT_EQ(captured_source.transform, scene.getWorldTransform(model_id));
+        const auto first_uuid = scene.getNodeUuid(first), second_uuid = scene.getNodeUuid(second);
         const auto model_uuid =
             scene.getNodeUuid(model_id);
         const std::array selected_nodes{model_uuid};
@@ -5626,12 +6943,24 @@ namespace {
         ASSERT_TRUE(captured)
             << lfs::format_for_developer(
                    captured.error());
+        scene.removeNodeById(model_id);
+        EXPECT_EQ(captured_source.means.ptr<float>()[0], 0);
+        EXPECT_THROW((void)scene.captureCollisionSource(model_id), lfs::Exception);
         lfs::training::ProjectSnapshotChapters
             chapters;
+        // The writer reads the request's standalone flag after materializing.
+        chapters.standalone = true;
         require_status(lfs::training::
                            materialize_project_snapshot_cpu_chapters(
                                std::move(cpu_state),
                                chapters));
+        EXPECT_TRUE(chapters.standalone);
+        ASSERT_EQ(chapters.collisions.size(), 1);
+        EXPECT_EQ(chapters.collisions.begin()->second, volume);
+        const auto one = chapters.scene_graph.find(first_uuid), two = chapters.scene_graph.find(second_uuid);
+        ASSERT_TRUE(one && *one && two && *two);
+        for (int axis = 0; axis < 3; ++axis)
+            EXPECT_EQ((**one).local_transform[12 + axis], transform[3][axis]);
         EXPECT_EQ(
             chapters.selection
                 .selected_node_uuids(),
@@ -6141,6 +7470,47 @@ namespace {
         EXPECT_GT(reports.back().first, 0u);
     }
 
+    TEST(ProjectDocumentTest, ScopedUndoHydrationLeavesSiblingPayloadsDeferred) {
+        TemporaryDirectory temporary;
+        const fs::path path = temporary.path / "scoped-undo-hydration.licht";
+        write_phase_a_fixture(path);
+        auto document = require_result_ptr(ProjectDocument::open(
+            path, ProjectDocumentOpenOptions{.defer_geometry_payloads = true}));
+        const std::array payload_uuids{
+            fixed_uuid(952), fixed_uuid(953), fixed_uuid(954)};
+
+        for (const auto target_uuid : payload_uuids) {
+            Scene live;
+            auto shell = document->stage_shell(live);
+            ASSERT_TRUE(shell) << lfs::format_for_developer(shell.error());
+            live.commitRestoreStage(std::move(*shell));
+            const std::array targets{target_uuid};
+            auto staged = document->stage_payload_hydration_for_nodes(
+                live, targets);
+            ASSERT_TRUE(staged) << lfs::format_for_developer(staged.error());
+            const auto report = ProjectDocument::commit_partial_hydration(
+                live, std::move(*staged), false);
+            EXPECT_EQ(report.hydrated_payload_units, 1u);
+            EXPECT_EQ(report.invalidated_payload_units, 0u);
+
+            for (const auto uuid : payload_uuids) {
+                const auto* node = live.getNodeByUuid(uuid);
+                ASSERT_NE(node, nullptr);
+                const bool selected = uuid == target_uuid;
+                EXPECT_EQ(node->payload_hydration,
+                          selected ? lfs::core::PayloadHydrationState::Loaded
+                                   : lfs::core::PayloadHydrationState::Unloaded);
+                if (node->type == lfs::core::NodeType::SPLAT) {
+                    EXPECT_EQ(static_cast<bool>(node->model), selected);
+                } else if (node->type == lfs::core::NodeType::POINTCLOUD) {
+                    EXPECT_EQ(static_cast<bool>(node->point_cloud), selected);
+                } else if (node->type == lfs::core::NodeType::MESH) {
+                    EXPECT_EQ(static_cast<bool>(node->mesh), selected);
+                }
+            }
+        }
+    }
+
     TEST(ProjectDocumentTest,
          OversizedSpltAutoDefersOnOpenAndStreamHydrates) {
         TemporaryDirectory temporary;
@@ -6400,6 +7770,111 @@ namespace {
         EXPECT_EQ(copied->block_crc_table->entries.size(),
                   source_block_crc_count);
         EXPECT_NE(copied->payload_offset, source_payload_offset);
+    }
+
+    // Saves that verify the file they wrote (an unbound save, Save As, an
+    // autosave) check a checkpoint record by record, so they succeed when it is
+    // larger than any payload the reader may decode into one buffer.
+    TEST(ProjectDocumentTest, VerifiedSavesKeepCheckpointLargerThanMaterializeCap) {
+        TemporaryDirectory temporary;
+        const fs::path unbound = temporary.path / "large-ckpt-unbound.licht";
+        const fs::path source = temporary.path / "large-ckpt.licht";
+        const fs::path copy = temporary.path / "large-ckpt-copy.licht";
+        const Uuid project_uuid = fixed_uuid(19'700);
+        const Uuid training_uuid = fixed_uuid(19'701);
+        const std::array checkpoint_uuids{fixed_uuid(19'702), fixed_uuid(19'703),
+                                          fixed_uuid(19'704)};
+        // A save reads only the bound checkpoint's header. The rest is half
+        // noise and half zeros, so the stored chunk is smaller than the cap
+        // and only its decoded size is above it, as in a real checkpoint.
+        std::vector<std::vector<std::byte>> payloads;
+        for (std::uint32_t state = 1; const auto& uuid : checkpoint_uuids) {
+            (void)uuid;
+            auto& bytes = payloads.emplace_back(256 * 1024);
+            for (std::size_t index = 0; index < bytes.size() / 2; ++index) {
+                state = state * 1664525u + 1013904223u;
+                bytes[index] = static_cast<std::byte>(state >> 24);
+            }
+            const lfs::core::CheckpointHeader header{
+                .iteration = static_cast<std::int32_t>(100 * payloads.size()),
+                .num_gaussians = 1,
+            };
+            std::memcpy(bytes.data(), &header, sizeof(header));
+        }
+        const auto bind_checkpoint = [&](ProjectDocument& document, const std::size_t index) {
+            require_status(document.edit_scene_graph().upsert_node(SceneNodeRecord{
+                .uuid = training_uuid,
+                .type = "splat",
+                .name = "Training",
+                .child_order = 0,
+                .payload = PayloadBinding{
+                    .fourcc = "CKPT",
+                    .instance_uuid = checkpoint_uuids[index],
+                    .source_kind = "training",
+                },
+            }));
+            require_status(document.edit_scene_graph().set_training_model_uuid(training_uuid));
+            require_status(document.set_checkpoint(
+                checkpoint_uuids[index],
+                require_result(LazyChunkValue::from_owned(payloads[index], checkpoint_uuids[index]))));
+        };
+        const auto options_for = [&](const std::size_t index, const std::uint64_t tag) {
+            auto options = save_options(tag, 1000 + tag);
+            options.commit.snapshot_uuid = checkpoint_uuids[index];
+            return options;
+        };
+        const auto expect_checkpoint = [&](const fs::path& path, const std::size_t index) {
+            ProjectReader reader = require_result(ProjectReader::open(path));
+            require_status(reader.verify_all());
+            const ChunkInfo* row = reader.find(FOURCC_CKPT, checkpoint_uuids[index]);
+            ASSERT_NE(row, nullptr) << lfs::core::path_to_utf8(path);
+            auto whole = reader.read_chunk(*row);
+            ASSERT_FALSE(whole) << "the lowered cap must refuse a whole-payload read";
+            EXPECT_EQ(whole.error().code(), lfs::ErrorCode::ResourceExhausted);
+            auto bounded = require_result(reader.open_bounded_stream(*row));
+            std::vector<std::byte> read(static_cast<std::size_t>(bounded.size()));
+            bounded.stream().read(reinterpret_cast<char*>(read.data()),
+                                  static_cast<std::streamsize>(read.size()));
+            EXPECT_EQ(bounded.stream().gcount(), static_cast<std::streamsize>(read.size()));
+            EXPECT_EQ(read, payloads[index]);
+        };
+        const PayloadCapGuard cap(payloads.front().size() - 1);
+
+        {
+            auto document = make_empty_document(project_uuid, 100);
+            bind_checkpoint(*document, 0);
+            auto options = options_for(0, 19'710);
+            options.leave_unbound = true;
+            auto saved = document->save(unbound, options);
+            ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        }
+        expect_checkpoint(unbound, 0);
+
+        {
+            auto document = make_empty_document(project_uuid, 100);
+            bind_checkpoint(*document, 0);
+            auto saved = document->save(source, options_for(0, 19'711));
+            ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        }
+        auto document = require_result_ptr(ProjectDocument::open(source));
+        bind_checkpoint(*document, 1);
+        auto saved_as = document->save_as(copy, options_for(1, 19'712));
+        ASSERT_TRUE(saved_as) << lfs::format_for_developer(saved_as.error());
+        expect_checkpoint(copy, 1);
+
+        bind_checkpoint(*document, 2);
+        const fs::path sidecar = autosave_sidecar_path(copy);
+        auto autosaved = document->save_autosave(
+            sidecar, ProjectDocumentAutosaveOptions{
+                         .file_uuid = fixed_uuid(19'713),
+                         .base_explicit_commit_uuid = saved_as->commit_uuid,
+                         .autosave_sequence = 1,
+                         .snapshot_uuid = checkpoint_uuids[2],
+                         .index_compression = IndexCompression::StoredForDeterministicTests,
+                         .disk_reserve_bytes = 0,
+                     });
+        ASSERT_TRUE(autosaved) << lfs::format_for_developer(autosaved.error());
+        expect_checkpoint(sidecar, 2);
     }
 
     TEST(ProjectDocumentTest,
@@ -6695,6 +8170,125 @@ namespace {
         }
     }
 #endif
+
+    TEST(ProjectDocumentTest, HeadlessAdoptionResolvesCurrentPresetPathReferences) {
+        TemporaryDirectory temporary;
+        const auto project_path = temporary.path / "training.licht";
+        const auto dataset = temporary.path / "dataset";
+        fs::create_directories(dataset / "images");
+        write_solid_png(dataset / "images" / "frame.png", 1, 1);
+        std::ofstream(dataset / "transforms.json") << R"({
+            "w":1,"h":1,"fl_x":1,"fl_y":1,"cx":0.5,"cy":0.5,
+            "frames":[{"file_path":"images/frame.png","transform_matrix":
+                [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]}]})";
+        const auto background = temporary.path / "background.png";
+        const auto sidecar = temporary.path / "appearance.ppisp";
+        write_solid_png(background, 1, 1);
+        write_file_bytes(sidecar, lfs::test::licht::byte_vector("generated-sidecar"));
+
+        auto document = make_empty_document(fixed_uuid(2390), 100);
+        bind_dataset(*document, dataset);
+        auto snapshot = require_result(document->parameters().snapshot());
+        snapshot.active_strategy = "mcmc";
+        snapshot.mcmc_current.bg_image_path = background;
+        snapshot.mcmc_current.ppisp_sidecar_path = sidecar;
+        snapshot.mcmc_current_references.background_image_reference = require_result(
+            upsert_path_reference(document->edit_references(), temporary.path, background,
+                                  "presets.mcmc.current.background_image", "background_image"));
+        snapshot.mcmc_current_references.ppisp_reference = require_result(
+            upsert_path_reference(document->edit_references(), temporary.path, sidecar,
+                                  "presets.mcmc.current.ppisp_sidecar", "ppisp_sidecar"));
+        require_status(document->edit_parameters().set_snapshot(snapshot));
+        (void)require_result(document->save(project_path, save_options(2391, 200)));
+
+        auto reopened = require_result_ptr(ProjectDocument::open(project_path));
+        snapshot = require_result(reopened->parameters().snapshot());
+        ASSERT_TRUE(snapshot.mcmc_current.bg_image_path.empty());
+        ASSERT_TRUE(snapshot.mcmc_current.ppisp_sidecar_path.empty());
+        lfs::core::param::TrainingParameters params;
+        params.dataset_project = project_path;
+        params.optimization.headless = true;
+        const auto adopt = [&](const fs::path& root) {
+            adopt_project_training_parameters(params, snapshot, dataset, "images",
+                                              reopened->references(), root);
+        };
+        adopt(project_path.parent_path());
+
+        // Headless adoption used to drop the background image and PPISP sidecar stored in REFS.
+        EXPECT_EQ(params.optimization.bg_image_path, background);
+        EXPECT_EQ(params.optimization.ppisp_sidecar_path, sidecar);
+        EXPECT_EQ(params.optimization.strategy, "mcmc");
+        EXPECT_TRUE(params.optimization.headless);
+
+        const auto relocated = temporary.path / "relocated";
+        fs::create_directories(relocated);
+        fs::copy_file(background, relocated / background.filename());
+        fs::copy_file(sidecar, relocated / sidecar.filename());
+        adopt(relocated);
+        EXPECT_EQ(params.optimization.bg_image_path, relocated / background.filename());
+        EXPECT_EQ(params.optimization.ppisp_sidecar_path, relocated / sidecar.filename());
+
+        write_file_bytes(relocated / background.filename(), lfs::test::licht::byte_vector("mismatch"));
+        fs::remove(relocated / sidecar.filename());
+        adopt(relocated);
+        EXPECT_EQ(params.optimization.bg_image_path, background);
+        EXPECT_EQ(params.optimization.ppisp_sidecar_path, sidecar);
+
+        fs::remove(background);
+        fs::remove(sidecar);
+        adopt(relocated);
+        EXPECT_EQ(params.optimization.bg_image_path, relocated / background.filename());
+        EXPECT_EQ(params.optimization.ppisp_sidecar_path, relocated / sidecar.filename());
+
+        params.overrides.optimization_json = R"({"bg_image_path":"cli-background.png","ppisp_sidecar_path":"cli.ppisp"})";
+        adopt(relocated);
+        EXPECT_EQ(params.optimization.bg_image_path, fs::path("cli-background.png"));
+        EXPECT_EQ(params.optimization.ppisp_sidecar_path, fs::path("cli.ppisp"));
+    }
+
+    TEST(ProjectDocumentTest, HeadlessDatasetRunSkipsCamerasDisabledInTheProject) {
+        if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend()))
+            GTEST_SKIP() << "GPU tensor backend unavailable";
+        TemporaryDirectory temporary;
+        const auto project_path = temporary.path / "training.licht";
+        const auto dataset = temporary.path / "dataset";
+        fs::create_directories(dataset / "images");
+        for (const auto* name : {"a.png", "b.png", "c.png"})
+            write_solid_png(dataset / "images" / name, 1, 1);
+        std::ofstream(dataset / "transforms.json") << R"({
+            "w":1,"h":1,"fl_x":1,"fl_y":1,"cx":0.5,"cy":0.5,"frames":[
+            {"file_path":"images/a.png","transform_matrix":[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]},
+            {"file_path":"images/b.png","transform_matrix":[[1,0,0,1],[0,1,0,0],[0,0,1,0],[0,0,0,1]]},
+            {"file_path":"images/c.png","transform_matrix":[[1,0,0,2],[0,1,0,0],[0,0,1,0],[0,0,0,1]]}]})";
+
+        // The project as saved after loading the dataset and disabling one camera.
+        lfs::core::param::TrainingParameters loaded_params;
+        loaded_params.dataset.data_path = dataset;
+        loaded_params.dataset.images = "images";
+        Scene edited;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(loaded_params, edited));
+        edited.setCameraTrainingEnabled(std::string("b.png"), false);
+        edited.removeNode("PointCloud", false);
+        auto document = make_empty_document(fixed_uuid(2392), 100);
+        bind_dataset(*document, dataset);
+        document->edit_scene_graph() = require_result(capture_scene_graph(edited, ScenePayloadBindings{}));
+        (void)require_result(document->save(project_path, save_options(2393, 200)));
+
+        // `--data-path training.licht --headless` adopts the project, then loads its dataset.
+        auto reopened = require_result_ptr(ProjectDocument::open(project_path));
+        lfs::core::param::TrainingParameters params;
+        params.dataset_project = project_path;
+        params.optimization.headless = true;
+        adopt_project_training_parameters(params, require_result(reopened->parameters().snapshot()), dataset,
+                                          "images", reopened->references(), temporary.path);
+        params.disabled_camera_uids = require_result(disabled_camera_uids(reopened->scene_graph()));
+        Scene scene;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+
+        const auto active = scene.getActiveCameras();
+        EXPECT_EQ(active.size(), 2u);
+        EXPECT_TRUE(std::ranges::none_of(active, [](const auto& camera) { return camera->image_name() == "b.png"; }));
+    }
 
     TEST(ProjectDocumentTest, EmbeddedDatasetRoundTripAndCompaction) {
         TemporaryDirectory temporary;

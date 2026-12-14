@@ -3,9 +3,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "input/input_controller.hpp"
+#include "core/collision.hpp"
+#include "core/error_bus.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "core/source_site.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/training_manager.hpp"
 #include "gui/bounds_gizmo.hpp"
@@ -15,6 +19,9 @@
 #include "gui/scale_gizmo.hpp"
 #include "gui/string_keys.hpp"
 #include "gui/translation_gizmo.hpp"
+#include "gui/utils/native_file_dialog.hpp"
+#include "gui/utils/native_file_drag.hpp"
+#include "input/gamepad_profiles.hpp"
 #include "input/input_router.hpp"
 #include "input/input_types.hpp"
 #include "input/key_codes.hpp"
@@ -33,22 +40,29 @@
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/gt_comparison_geometry.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "rendering/viewport_request_builder.hpp"
 #include "scene/scene_manager.hpp"
 #include "tools/align_tool.hpp"
+#include "tools/scale_distance_tool.hpp"
 #include "tools/selection_tool.hpp"
 #include "tools/tool_base.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "visualizer/app_store.hpp"
 #include "visualizer/gui/panel_registry.hpp"
 #include "visualizer/gui_capabilities.hpp"
 #include "visualizer/nodes/modifier_manager.hpp"
+#include "visualizer/preferences.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer/visualizer.hpp"
+#include "window/window_manager.hpp"
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_keyboard.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <format>
 #include <limits>
+#include <utility>
 
 namespace lfs::vis {
 
@@ -124,6 +138,30 @@ namespace lfs::vis {
             }
         }
 
+        [[nodiscard]] bool isGeometryContainer(const core::SceneNode& node) {
+            return node.type == core::NodeType::GROUP || node.type == core::NodeType::PLY_SEQUENCE ||
+                   node.type == core::NodeType::DATASET ||
+                   node.type == core::NodeType::CAMERA_GROUP ||
+                   node.type == core::NodeType::IMAGE_GROUP;
+        }
+
+        // Like expandNodeWorldBounds, but hidden nodes and hidden children of a
+        // container add nothing: framing follows what the viewport shows.
+        void expandVisibleNodeWorldBounds(const core::Scene& scene, const core::SceneNode& node,
+                                          glm::vec3& world_min, glm::vec3& world_max,
+                                          const bool use_percentile = false) {
+            if (!scene.isNodeEffectivelyVisible(node.id))
+                return;
+            if (!isGeometryContainer(node)) {
+                expandNodeWorldBounds(scene, node, world_min, world_max, use_percentile);
+                return;
+            }
+            for (const auto child_id : node.children) {
+                if (const auto* const child = scene.getNodeById(child_id))
+                    expandVisibleNodeWorldBounds(scene, *child, world_min, world_max, use_percentile);
+            }
+        }
+
         [[nodiscard]] bool isTransformGizmoOverOrUsing() {
             return gui::isBoundsGizmoHovered() ||
                    gui::isBoundsGizmoActive() ||
@@ -152,12 +190,32 @@ namespace lfs::vis {
                    action == input::Action::UNDO_POLYGON_VERTEX;
         }
 
-        bool dispatchSelectionActionToModal(const input::Action action, const int mods,
-                                            const double x, const double y) {
-            if (!isSelectionModalAction(action)) {
-                return false;
-            }
-            if (op::operators().activeModalId() != op::to_string(op::BuiltinOp::SelectionStroke)) {
+        // Polygon modals take their keys from the selection key map, where the
+        // polygon actions are bound, whatever tool mode is active.
+        [[nodiscard]] bool isPolygonModalActive() {
+            const auto modal_id = op::operators().activeModalId();
+            return modal_id == op::to_string(op::BuiltinOp::SelectionStroke) ||
+                   modal_id == op::to_string(op::BuiltinOp::CropPolygonDraw);
+        }
+
+        [[nodiscard]] bool isAlignModalAction(const input::Action action) {
+            return action == input::Action::CANCEL_POLYGON ||
+                   action == input::Action::REMOVE_LAST_POINT ||
+                   action == input::Action::DELETE_SELECTED ||
+                   action == input::Action::APPLY_ALIGNMENT;
+        }
+
+        bool dispatchActionToModal(const input::Action action, const int mods,
+                                   const double x, const double y) {
+            const auto modal_id = op::operators().activeModalId();
+            const bool accepted =
+                ((modal_id == op::to_string(op::BuiltinOp::SelectionStroke) ||
+                  modal_id == op::to_string(op::BuiltinOp::CropPolygonDraw)) &&
+                 isSelectionModalAction(action)) ||
+                ((modal_id == op::to_string(op::BuiltinOp::AlignPickPoint) ||
+                  modal_id == op::to_string(op::BuiltinOp::ScaleDistancePickPoint)) &&
+                 isAlignModalAction(action));
+            if (!accepted) {
                 return false;
             }
 
@@ -177,7 +235,12 @@ namespace lfs::vis {
             auto settings = rendering_manager->getSettings();
             settings.environment_mode = EnvironmentBackgroundMode::Equirectangular;
             settings.environment_map_path = lfs::core::path_to_utf8(environment_map_path);
-            rendering_manager->updateSettings(settings);
+            if (!rendering_manager->updateSettingsFromUser(settings)) {
+                return;
+            }
+            if (auto* const viewer = lfs::python::get_visualizer()) {
+                viewer->projectMarkSessionChapterCommitted("VIEW");
+            }
 
             LOG_INFO("Applied environment map via drag-and-drop: {}",
                      lfs::core::path_to_utf8(environment_map_path.filename()));
@@ -307,6 +370,8 @@ namespace lfs::vis {
                 return ToolType::Mirror;
             case input::Action::TOOL_ALIGN:
                 return ToolType::Align;
+            case input::Action::TOOL_SCALE_DISTANCE:
+                return ToolType::ScaleDistance;
             default:
                 return std::nullopt;
             }
@@ -368,18 +433,23 @@ namespace lfs::vis {
 
             lfs::core::events::tools::SetToolbarTool{.tool_mode = static_cast<int>(*tool)}.emit();
             (void)applySelectionModeShortcut(action, gui);
+            if (auto* const viewer = lfs::python::get_visualizer()) {
+                viewer->projectMarkSessionChapterCommitted("VIEW");
+            }
             return true;
         }
 
         input::Action resolveCrossToolActivationShortcut(const input::InputBindings& bindings,
                                                          const input::ToolMode current_mode,
-                                                         const int key,
+                                                         const int physical_key,
+                                                         const int logical_key,
                                                          const int mods) {
             for (const auto mode : input::kAllToolModes) {
                 if (mode == current_mode) {
                     continue;
                 }
-                const auto candidate = bindings.getActionForKey(mode, key, mods);
+                const auto candidate = bindings.getActionForShortcut(
+                    mode, physical_key, logical_key, mods);
                 if (ownerToolForActivationAction(candidate).has_value()) {
                     return candidate;
                 }
@@ -395,6 +465,31 @@ namespace lfs::vis {
                 return false;
             }
         }
+
+        void resetViewportToHome(Viewport& target_viewport, lfs::vis::RenderingManager* rendering,
+                                 const ViewId view) {
+            target_viewport.camera.resetToHome();
+            if (!rendering)
+                return;
+
+            const auto current = rendering->settingsForView(view);
+            if (!current.orthographic)
+                return;
+
+            constexpr float kMinDistance = 0.01f;
+            constexpr float kDefaultScale = 100.0f;
+            const float distance = glm::length(target_viewport.camera.home_pivot - target_viewport.camera.home_t);
+            float scale = kDefaultScale;
+            if (target_viewport.windowSize.y > 0 && distance > kMinDistance) {
+                const float vfov = lfs::rendering::focalLengthToVFov(current.focal_length_mm);
+                const float half_tan_fov = std::tan(glm::radians(vfov) * 0.5f);
+                scale = std::clamp(static_cast<float>(target_viewport.windowSize.y) /
+                                       (2.0f * distance * half_tan_fov),
+                                   lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
+            }
+
+            rendering->editViewSettings(view, [&](ViewSettings& settings) { settings.ortho_scale = scale; });
+        }
     } // namespace
 
     InputController* InputController::instance_ = nullptr;
@@ -408,6 +503,7 @@ namespace lfs::vis {
     ViewId InputController::rememberViewport(Viewport* camera) {
         if (camera_view_epoch_ != views_.viewEpoch()) {
             drag_view_ = orbit_coast_view_ = pan_coast_view_ = wasd_momentum_view_ = kNoView;
+            gamepad_view_ = gamepad_motion_view_ = walk_view_ = kNoView;
             camera_view_epoch_ = views_.viewEpoch();
         }
         return camera ? views_.viewId(*camera) : kNoView;
@@ -426,28 +522,33 @@ namespace lfs::vis {
 
         dataset_load_completed_handler_id_ = state::DatasetLoadCompleted::when([this](const auto& e) {
             if (e.success) {
-                viewport().camera.resetToHome();
-                if (auto* const rendering = services().renderingOrNull())
-                    rendering->markCameraCut(rendering->activeViewId());
+                auto* const rendering = services().renderingOrNull();
+                resetViewportToHome(viewport(), rendering, views_.viewId(viewport()));
+                if (rendering)
+                    rendering->markCameraCut(views_.viewId(viewport()));
                 publishCameraMove();
             }
         });
 
         split_toggle_handler_id_ = cmd::ToggleSplitView::when([this](const auto&) {
+            suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
         });
         gt_comparison_toggle_handler_id_ = cmd::ToggleGTComparison::when([this](const auto&) {
+            suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
         });
         scene_cleared_handler_id_ = state::SceneCleared::when([this](const auto&) {
+            suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
             scene_extent_ = 0.0f;
             depth_range_initialized_ = false;
         });
         scene_loaded_handler_id_ = state::SceneLoaded::when([this](const auto&) {
+            suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
             scene_extent_ = 0.0f;
@@ -455,7 +556,10 @@ namespace lfs::vis {
         });
 
         window_focus_lost_handler_id_ = internal::WindowFocusLost::when([this](const auto&) {
-            clearViewportDragState();
+            pauseGamepadNavigation();
+            cancelValueDrag(false);
+            // A locked look pointer is released where it is, not warped back.
+            clearViewportDragState(false);
             clearSelectedCameraContextMenuGesture();
             press_selected_camera_frustum_ = false;
             pressed_camera_frustum_id_ = -1;
@@ -502,8 +606,62 @@ namespace lfs::vis {
         }
     }
 
+    void InputController::setVrViewing(const bool enabled) {
+        vr_viewing_ = enabled;
+        clearViewportDragState();
+        clearWasdMomentumViewport();
+        views_.forEachView([](const ViewTarget view) {
+            if (view.valid())
+                view.viewport->camera.clearTransientMotion();
+        });
+        onWindowFocusLost();
+        std::fill(std::begin(keys_movement_), std::end(keys_movement_), false);
+    }
+
+    glm::vec3 InputController::vrMovement() const {
+        const auto axis = [this](const int positive, const int negative) {
+            return static_cast<float>(keys_movement_[positive]) - static_cast<float>(keys_movement_[negative]);
+        };
+        return {axis(3, 1), axis(4, 5), axis(2, 0)}; // fwd, left, back, right, up, down
+    }
+
+    void InputController::handleVrKey(const int physical_key, const int logical_key, const int action,
+                                      const int mods, const bool gui_owned) {
+        if (action == input::ACTION_RELEASE) {
+            armPhysicalMovementKey(physical_key, false);
+            return;
+        }
+        if (gui_owned)
+            return;
+        if (action == input::ACTION_PRESS) {
+            switch (bindings_.getActionForKey(input::ToolMode::VR, logical_key, mods)) {
+            case input::Action::EXIT_VR: cmd::SetVrActive{.active = false}.emit(); return;
+            case input::Action::VR_RECENTER: cmd::RecenterVr{}.emit(); return;
+            case input::Action::VR_SNAP_TURN_LEFT: cmd::SnapTurnVr{.direction = -1}.emit(); return;
+            case input::Action::VR_SNAP_TURN_RIGHT: cmd::SnapTurnVr{.direction = 1}.emit(); return;
+            default: break;
+            }
+        }
+        if ((mods & (input::KEYMOD_CTRL | input::KEYMOD_ALT | input::KEYMOD_SUPER)) == 0)
+            armPhysicalMovementKey(physical_key, true);
+    }
+
     void InputController::initialize() {
         instance_ = this;
+        try {
+            gamepad_settings_ = input::GamepadNavigationSettings::fromJson(nlohmann::json::parse(UserPreferences::instance().gamepadNavigation()));
+        } catch (const std::exception& error) {
+            gamepad_configuration_error_ = error.what();
+            LOG_WARN("Gamepad configuration was not loaded: {}", error.what());
+        }
+        applyNewProjectNavigationDefaults();
+
+        // The GUI is initialized before this controller exists.
+        if (const auto mode = cameraNavigationModeFromName(loadCameraNavigationPreference()); mode && *mode != CameraNavigationMode::Walk) {
+            setCameraNavigationMode(*mode);
+        }
+        setCameraViewSnapEnabled(loadCameraViewSnapPreference());
+        setZoomTowardCursorEnabled(loadZoomTowardCursorPreference());
 
         // Get initial mouse position
         float fx, fy;
@@ -558,9 +716,8 @@ namespace lfs::vis {
     }
 
     void InputController::refreshMovementKeyCache() {
-        for (size_t i = 0; i < input::kToolModeCount; ++i) {
-            const auto mode = static_cast<input::ToolMode>(i);
-            auto& mk = movement_keys_per_mode_[i];
+        for (const auto mode : input::kAllToolModes) {
+            auto& mk = movement_keys_per_mode_[static_cast<size_t>(mode)];
             mk.forward = bindings_.getKeyForAction(input::Action::CAMERA_MOVE_FORWARD, mode);
             mk.backward = bindings_.getKeyForAction(input::Action::CAMERA_MOVE_BACKWARD, mode);
             mk.left = bindings_.getKeyForAction(input::Action::CAMERA_MOVE_LEFT, mode);
@@ -580,6 +737,7 @@ namespace lfs::vis {
         case CameraNavigationMode::Trackball: return "trackball";
         case CameraNavigationMode::FPV: return "fpv";
         case CameraNavigationMode::Drone: return "drone";
+        case CameraNavigationMode::Walk: return "walk";
         }
         return "orbit";
     }
@@ -594,16 +752,107 @@ namespace lfs::vis {
             return CameraNavigationMode::FPV;
         if (name == "drone")
             return CameraNavigationMode::Drone;
+        if (name == "walk")
+            return CameraNavigationMode::Walk;
         return std::nullopt;
     }
 
-    void InputController::setCameraNavigationMode(const CameraNavigationMode mode) {
-        if (camera_navigation_mode_ == mode)
-            return;
+    core::CapsuleQuery InputController::walkQuery() const {
+        std::vector<core::Scene::VisibleMesh> colliders;
+        if (const auto* manager = services().sceneOrNull()) {
+            const auto& scene = manager->getScene();
+            for (const auto* node : scene.getNodes())
+                if (node && node->type == core::NodeType::COLLISION && node->collision)
+                    colliders.push_back({.mesh = nullptr, .transform = lfs::rendering::dataWorldTransformToVisualizerWorld(scene.getWorldTransform(node->id)), .collision = node->collision});
+        }
+        if (colliders.empty())
+            throw core::collisionError("collision.walk_no_collision", "No collision nodes are loaded");
+        return [colliders = std::move(colliders)](glm::vec3 feet, glm::vec3 up, float height, float radius) {
+            return std::ranges::any_of(colliders, [&](const auto& collider) {
+                return core::collisionCapsuleIntersects(*collider.collision, collider.transform, feet, up, height, radius);
+            });
+        };
+    }
 
+    void InputController::ensureWalkViewport(Viewport& target) {
+        if (walkViewport() == &target && walk_state_.presentation == target.camera.t)
+            return;
+        // Validate the handoff before replacing the previous owner's physics.
+        core::WalkState candidate{.eye = target.camera.t, .presentation = target.camera.t};
+        core::settleWalk(candidate, walk_settings, target.camera.navigationUp(), walkQuery());
+        walk_state_ = candidate;
+        walk_view_ = rememberViewport(&target);
+    }
+
+    void InputController::setWalkSettings(core::WalkSettings settings) {
+        settings.validate();
+        if (camera_navigation_mode_ == CameraNavigationMode::Walk) {
+            auto& target = walkViewport() ? *walkViewport() : activeKeyboardViewport();
+            ensureWalkViewport(target);
+            auto& camera = target.camera;
+            const auto up = camera.navigationUp();
+            const auto feet = walk_state_.feet;
+            if (walkQuery()(feet, up, settings.height, settings.radius))
+                throw core::collisionError("collision.walk_blocked", "The edited Walk capsule does not fit");
+            walk_state_.eye = feet + up * settings.height;
+            walk_state_.presentation = walk_state_.eye;
+            camera.pivot += walk_state_.eye - camera.t;
+            camera.t = walk_state_.eye;
+        }
+        pauseGamepadNavigation();
+        walk_settings = settings;
+        publish_viewport_toolbar_generation();
+    }
+
+    bool InputController::setCameraNavigationMode(const CameraNavigationMode mode) {
+        return setCameraNavigationModeImpl(mode, true);
+    }
+
+    bool InputController::setCameraNavigationModeImpl(const CameraNavigationMode mode, const bool report_failure, Viewport* target) {
+        auto& navigation_viewport = target ? *target : activeKeyboardViewport();
+        if (camera_navigation_mode_ == mode)
+            return true;
+
+        if (mode == CameraNavigationMode::Walk) {
+            auto& camera = navigation_viewport.camera;
+            core::WalkState candidate{.eye = camera.t, .presentation = camera.t};
+            try {
+                core::settleWalk(candidate, walk_settings, camera.navigationUp(), walkQuery());
+            } catch (const std::exception& error) {
+                if (!report_failure)
+                    return false;
+                const auto message = core::localizedCollisionError(error);
+                if (walk_error != message) {
+                    lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                        .error = lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
+                                                  .domain = lfs::ErrorDomain::App,
+                                                  .severity = lfs::Severity::Warning,
+                                                  .user_message = message,
+                                                  .detail = error.what(),
+                                                  .detection = LFS_SOURCE_SITE_CURRENT()})
+                                     .with_context("enter_walk", LFS_SOURCE_SITE_CURRENT()),
+                        .surface = lfs::ErrorSurface::Toast,
+                        .actions = {},
+                        .operation_id = lfs::OperationId::generate(),
+                    });
+                    walk_error = message;
+                    publish_viewport_toolbar_generation();
+                }
+                python::request_redraw();
+                return false;
+            }
+            walk_state_ = candidate;
+            walk_view_ = rememberViewport(&navigation_viewport);
+            camera.t = walk_state_.eye;
+            camera.clearTransientMotion();
+            walk_error.clear();
+        }
         clearViewportDragState();
+        pauseGamepadNavigation();
         const bool leaving_drone = camera_navigation_mode_ == CameraNavigationMode::Drone;
         camera_navigation_mode_ = mode;
+        if (mode != CameraNavigationMode::Walk)
+            walk_view_ = kNoView;
         // The pivot is left untouched: orbit modes work with any pivot and FPV
         // re-seeds it on every look drag, so switching modes must not discard a
         // user-set pivot.
@@ -615,17 +864,47 @@ namespace lfs::vis {
                 finished_viewport = wasdMomentumViewport();
                 wasd_momentum_view_ = kNoView;
             }
-            auto& keyboard_viewport = activeKeyboardViewport();
+            auto& keyboard_viewport = navigation_viewport;
             if (&keyboard_viewport != finished_viewport) {
                 keyboard_viewport.camera.finishDrone();
                 publishCameraMove(&keyboard_viewport);
             }
         } else if (mode == CameraNavigationMode::Drone) {
             clearWasdMomentumViewport();
-            auto& keyboard_viewport = activeKeyboardViewport();
+            auto& keyboard_viewport = navigation_viewport;
             keyboard_viewport.camera.enterDrone();
             publishCameraMove(&keyboard_viewport);
         }
+        publish_viewport_toolbar_generation();
+        python::request_redraw();
+        return true;
+    }
+
+    void InputController::applyNewProjectNavigationDefaults() {
+        auto& preferences = UserPreferences::instance();
+        setNavigationUpAxis(navigationUpAxisFromName(preferences.newProjectNavigationUpAxis()).value_or(NavigationUpAxis::LegacyY),
+                            preferences.alignNewProjectGrid());
+    }
+
+    void InputController::setNavigationUpAxis(const NavigationUpAxis axis, const bool align_grid) {
+        pauseGamepadNavigation();
+        clearViewportDragState();
+        clearWasdMomentumViewport();
+        orbit_coast_view_ = kNoView;
+        pan_coast_view_ = kNoView;
+        views_.forEachView([&](const ViewTarget view) {
+            if (!view.valid())
+                return;
+            view.viewport->camera.setNavigationUpAxis(axis);
+            if (align_grid && viewer_) {
+                if (auto* rendering = viewer_->getRenderingManager())
+                    rendering->editViewSettings(view.id, [axis](auto& settings) {
+                        settings.grid_plane = axis == NavigationUpAxis::DataZ ? 2 : 1;
+                    });
+            }
+        });
+        auto& generation = app_store().render_settings_generation;
+        generation.set(generation.get() + 1);
     }
 
     void InputController::applyNavigationSpeedPreferences(const float zoom_speed,
@@ -639,9 +918,10 @@ namespace lfs::vis {
     }
 
     void InputController::onWindowFocusLost() {
+        pauseGamepadNavigation();
         op::operators().cancelModalOperator();
         op::clearDepthWindowHover();
-        clearViewportDragState();
+        clearViewportDragState(false);
         if (auto* const scene_manager = services().sceneOrNull())
             scene_manager->modifierManager().cancelViewportMode();
         node_paint_dragging_ = false;
@@ -651,6 +931,7 @@ namespace lfs::vis {
             current_cursor_ = CursorType::Default;
         }
         held_keys_.clear();
+        camera_browse_repeat_.stop();
         selection_drag_op_.reset();
         pending_click_drag_ = {};
         forced_mouse_press_action_ = input::Action::NONE;
@@ -694,6 +975,10 @@ namespace lfs::vis {
             mods |= input::KEYMOD_SHIFT;
         if (m & SDL_KMOD_ALT)
             mods |= input::KEYMOD_ALT;
+        if (m & SDL_KMOD_MODE)
+            mods |= input::KEYMOD_ALTGR;
+        if (m & SDL_KMOD_GUI)
+            mods |= input::KEYMOD_SUPER;
         return mods;
     }
 
@@ -724,11 +1009,39 @@ namespace lfs::vis {
 
     // Core handlers
     void InputController::handleMouseButton(int button, int action, double x, double y) {
+        if (vr_viewing_)
+            return;
+        if (action == input::ACTION_PRESS) {
+            if (input_router_ && input_router_->pointerTarget(x, y) == input::InputTarget::Viewport)
+                pauseGamepadNavigation();
+            gamepad_click_candidate_ = button == static_cast<int>(input::AppMouseButton::LEFT) &&
+                                       hasViewportKeyboardFocus() && isInViewport(x, y) && input_router_ &&
+                                       input_router_->pointerTarget(x, y) == input::InputTarget::Viewport;
+            gamepad_press_pos_ = {x, y};
+        } else if (action == input::ACTION_RELEASE && button == static_cast<int>(input::AppMouseButton::LEFT)) {
+            if (gamepad_click_candidate_ && hasViewportKeyboardFocus() && isInViewport(x, y) &&
+                glm::length(glm::dvec2(x, y) - gamepad_press_pos_) < 4.0) {
+                if (const auto view = views_.viewAt(static_cast<float>(x), static_cast<float>(y)); view.valid()) {
+                    stopGamepadMotion();
+                    gamepad_view_ = rememberViewport(view.viewport);
+                    ++gamepad_click_epoch_;
+                }
+            }
+            gamepad_click_candidate_ = false;
+        }
         decayHeldDragMomentum();
         LOG_PERF("InputController::handleMouseButton button={} action={} pos=({},{}) drag_mode={}",
                  button, action, x, y, static_cast<int>(drag_mode_));
         auto* gui = services().guiOrNull();
         const bool is_left_button = button == static_cast<int>(input::AppMouseButton::LEFT);
+        // A left release ends a value drag wherever the hidden pointer is.
+        if (action == input::ACTION_RELEASE && is_left_button)
+            endValueDrag();
+        if (action == input::ACTION_PRESS && button == static_cast<int>(input::AppMouseButton::RIGHT) &&
+            isValueDragActive()) {
+            cancelValueDrag(true);
+            return;
+        }
         const bool press_consumed_camera_frustum =
             action == input::ACTION_RELEASE &&
             is_left_button &&
@@ -844,16 +1157,15 @@ namespace lfs::vis {
         }
 
         const bool selection_pointer_blocked =
-            op::operators().activeModalId() == op::to_string(op::BuiltinOp::SelectionStroke) &&
-            (over_gui || (!input_router_ && !isInViewport(x, y)));
+            isPolygonModalActive() && (over_gui || (!input_router_ && !isInViewport(x, y)));
         if (!selection_pointer_blocked && action == input::ACTION_PRESS) {
             const auto mouse_btn = static_cast<input::MouseButton>(button);
-            const auto tool_mode = getCurrentToolMode();
+            const auto tool_mode = isPolygonModalActive() ? input::ToolMode::SELECTION : getCurrentToolMode();
             auto modal_action = bindings_.getActionForMouseButton(tool_mode, mouse_btn, mods, false);
             if (!isSelectionModalAction(modal_action)) {
                 modal_action = bindings_.getActionForDrag(tool_mode, mouse_btn, mods, held_keys_);
             }
-            if (dispatchSelectionActionToModal(modal_action, mods, x, y)) {
+            if (dispatchActionToModal(modal_action, mods, x, y)) {
                 return;
             }
         }
@@ -925,6 +1237,9 @@ namespace lfs::vis {
                 if (!camera_selection_modifier && is_double_click &&
                     hovered_camera_id_ == last_clicked_camera_id_) {
                     cmd::GoToCamView{.cam_id = hovered_camera_id_}.emit();
+                    if (auto* const viewer = lfs::python::get_visualizer()) {
+                        viewer->projectMarkSessionChapterCommitted("VIEW");
+                    }
 
                     // Reset click tracking to prevent triple-click
                     last_click_time_ = std::chrono::steady_clock::time_point();
@@ -947,6 +1262,9 @@ namespace lfs::vis {
         }
 
         if (action == input::ACTION_RELEASE && drag_mode_ == DragMode::Splitter) {
+            if (auto* const viewer = lfs::python::get_visualizer()) {
+                viewer->projectMarkSessionChapterCommitted("VIEW");
+            }
             drag_mode_ = DragMode::None;
             SDL_SetCursor(SDL_GetDefaultCursor());
             current_cursor_ = CursorType::Default;
@@ -1059,6 +1377,8 @@ namespace lfs::vis {
 
             switch (bound_action) {
             case input::Action::CAMERA_PAN:
+                if (camera_navigation_mode_ == CameraNavigationMode::Walk)
+                    break;
                 if (const auto interaction = resolvePanelInteraction(x, y); interaction && interaction->valid()) {
                     const auto interaction_view = views_.viewId(*interaction->viewport);
                     if (auto* const rendering = services().renderingOrNull();
@@ -1106,6 +1426,7 @@ namespace lfs::vis {
                     drag_view_ = rememberViewport(interaction->viewport);
 
                     if (camera_navigation_mode_ == CameraNavigationMode::FPV ||
+                        camera_navigation_mode_ == CameraNavigationMode::Walk ||
                         camera_navigation_mode_ == CameraNavigationMode::Drone) {
                         float pivot_distance = glm::length(
                             interaction->viewport->camera.getPivot() - interaction->viewport->camera.t);
@@ -1113,6 +1434,7 @@ namespace lfs::vis {
                             pivot_distance = 5.0f;
                         interaction->viewport->camera.updatePivotFromCamera(pivot_distance);
                         drag_mode_ = DragMode::Rotate;
+                        lockLookPointer(x, y);
                     } else {
                         interaction->viewport->camera.startRotateAroundCenter(
                             glm::vec2(x, y), static_cast<float>(SDL_GetTicks() / 1000.0f));
@@ -1125,6 +1447,8 @@ namespace lfs::vis {
                 break;
 
             case input::Action::CAMERA_SET_PIVOT: {
+                if (camera_navigation_mode_ == CameraNavigationMode::Walk)
+                    break;
                 const auto interaction = resolvePanelInteraction(x, y);
                 if (!interaction || !interaction->valid()) {
                     break;
@@ -1143,6 +1467,9 @@ namespace lfs::vis {
                 target_viewport.camera.startGlide(new_pivot - forward * current_distance);
                 onCameraMovementStart();
                 publishCameraMove(&target_viewport);
+                if (auto* const viewer = lfs::python::get_visualizer()) {
+                    viewer->projectMarkSessionChapterCommitted("VIEW");
+                }
                 break;
             }
 
@@ -1211,14 +1538,18 @@ namespace lfs::vis {
                             }
                             // Operator is now modal, don't set drag mode - modal dispatch handles it
                         }
-                    } else if (align_tool_ && align_tool_->isEnabled() &&
+                    } else if (((align_tool_ && align_tool_->isEnabled()) ||
+                                (scale_distance_tool_ && scale_distance_tool_->isEnabled())) &&
                                !op::operators().hasModalOperator()) {
                         op::OperatorProperties props;
                         props.set("x", x);
                         props.set("y", y);
                         props.set("button", button);
                         props.set("modifiers", mods);
-                        const auto result = op::operators().invoke(op::BuiltinOp::AlignPickPoint, &props);
+                        const auto id = align_tool_ && align_tool_->isEnabled()
+                                            ? op::BuiltinOp::AlignPickPoint
+                                            : op::BuiltinOp::ScaleDistancePickPoint;
+                        const auto result = op::operators().invoke(id, &props);
                         if (result.status == op::OperatorResult::RUNNING_MODAL) {
                             return;
                         }
@@ -1236,14 +1567,19 @@ namespace lfs::vis {
 
             case input::Action::NONE:
             default:
-                if (align_tool_ && align_tool_->isEnabled() && tool_context_ && !over_gui &&
+                if (((align_tool_ && align_tool_->isEnabled()) ||
+                     (scale_distance_tool_ && scale_distance_tool_->isEnabled())) &&
+                    tool_context_ && !over_gui &&
                     !op::operators().hasModalOperator()) {
                     op::OperatorProperties props;
                     props.set("x", x);
                     props.set("y", y);
                     props.set("button", button);
                     props.set("modifiers", mods);
-                    const auto result = op::operators().invoke(op::BuiltinOp::AlignPickPoint, &props);
+                    const auto id = align_tool_ && align_tool_->isEnabled()
+                                        ? op::BuiltinOp::AlignPickPoint
+                                        : op::BuiltinOp::ScaleDistancePickPoint;
+                    const auto result = op::operators().invoke(id, &props);
                     if (result.status == op::OperatorResult::RUNNING_MODAL) {
                         return;
                     }
@@ -1286,6 +1622,7 @@ namespace lfs::vis {
                 drag_mode_ = DragMode::None;
                 drag_button_ = -1;
                 was_dragging = true;
+                syncLookPointerLock();
             } else if (drag_mode_ == DragMode::Orbit) {
                 if (dragViewport()) {
                     dragViewport()->camera.endRotateAroundCenter();
@@ -1434,19 +1771,48 @@ namespace lfs::vis {
         }
     }
 
-    void InputController::handleMouseMove(double x, double y) {
+    void InputController::handleMouseMove(double x, double y, const std::optional<glm::dvec2> motion) {
+        if (vr_viewing_)
+            return;
         if (drag_view_ != kNoView && !dragViewport())
             clearViewportDragState();
         hover_pos_ = {x, y};
+        if (glm::length(glm::dvec2(x, y) - gamepad_press_pos_) >= 4.0)
+            gamepad_click_candidate_ = false;
         decayHeldDragMomentum();
         LOG_PERF("InputController::handleMouseMove pos=({},{}) drag_mode={}",
                  x, y, static_cast<int>(drag_mode_));
         auto* gui = services().guiOrNull();
+        // The locked pointer's position stops at the window edge; mouse look
+        // accumulates the relative motion instead.
+        const bool relative_look = drag_mode_ == DragMode::Rotate && motion.has_value();
+        if (relative_look)
+            look_pos_ += *motion;
+        // The hidden pointer still moves inside the window; it must not hover or
+        // drag anything while a value drag owns it.
+        if (value_drag_restore_) {
+            if (motion) {
+                value_drag_dx_ += static_cast<float>(motion->x) / input::windowPixelScale(window_).x;
+                if (auto* rendering = services().renderingOrNull())
+                    rendering->markDirty(DirtyFlag::OVERLAY, FrameReason::Input, "value_drag");
+            }
+            return;
+        }
+        const glm::vec2 camera_drag_pos = relative_look ? glm::vec2(look_pos_) : glm::vec2(x, y);
+        const auto park_camera_drag_anchor = [&]() {
+            if (drag_mode_ != DragMode::Pan && drag_mode_ != DragMode::Orbit &&
+                drag_mode_ != DragMode::Rotate)
+                return;
+            auto* const target = dragViewport() ? dragViewport() : &viewport();
+            const float now = static_cast<float>(SDL_GetTicks() / 1000.0f);
+            target->camera.followDragPointer(camera_drag_pos, now);
+        };
 
         if (gui && gui->isCapturingInput()) {
             releaseDepthWindowCursor();
             gui->captureMouseMove(x, y);
             last_mouse_pos_ = {x, y};
+            park_camera_drag_anchor();
             return;
         }
 
@@ -1455,6 +1821,7 @@ namespace lfs::vis {
             releaseDepthWindowCursor();
             gui->gizmo().onPieMenuMouseMove({static_cast<float>(x), static_cast<float>(y)});
             last_mouse_pos_ = {x, y};
+            park_camera_drag_anchor();
             return;
         }
 
@@ -1465,6 +1832,10 @@ namespace lfs::vis {
         if (align_tool_ && align_tool_->isEnabled() && (delta_x != 0.0 || delta_y != 0.0)) {
             if (auto* rendering = services().renderingOrNull())
                 rendering->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay, "align_cursor_moved");
+        }
+        if (scale_distance_tool_ && scale_distance_tool_->isEnabled() && (delta_x != 0.0 || delta_y != 0.0)) {
+            if (auto* rendering = services().renderingOrNull())
+                rendering->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay, "scale_distance_cursor_moved");
         }
 
         // Dispatch to modal operators first - if consumed, don't continue
@@ -1513,6 +1884,7 @@ namespace lfs::vis {
         if (!selection_pointer_blocked &&
             dispatchMouseMoveToModals(x, y, delta_x, delta_y, getModifierKeys(), over_gui_hover)) {
             last_mouse_pos_ = current_pos;
+            park_camera_drag_anchor();
             return;
         }
 
@@ -1557,6 +1929,7 @@ namespace lfs::vis {
 
             ui::SplitPositionChanged{.position = new_pos}.emit();
             last_mouse_pos_ = {x, y};
+            park_camera_drag_anchor();
             return;
         }
 
@@ -1668,6 +2041,7 @@ namespace lfs::vis {
 
         // Block camera dragging if a transform gizmo is being used
         if (isTransformGizmoUsing()) {
+            park_camera_drag_anchor();
             return;
         }
 
@@ -1699,9 +2073,9 @@ namespace lfs::vis {
             }
             case DragMode::Rotate:
                 if (camera_navigation_mode_ == CameraNavigationMode::Drone) {
-                    target_viewport->camera.droneLook(pos);
+                    target_viewport->camera.droneLook(camera_drag_pos);
                 } else {
-                    target_viewport->camera.rotateFpv(pos);
+                    target_viewport->camera.rotateFpv(camera_drag_pos);
                 }
                 break;
             case DragMode::Orbit: {
@@ -1721,6 +2095,8 @@ namespace lfs::vis {
     }
 
     void InputController::handleScroll(double xoff, double yoff) {
+        if (vr_viewing_)
+            return;
         // Capture mode (input settings panel) consumes scroll first so the user
         // can rebind scroll-only actions like Camera Zoom or chord-style Roll.
         if (bindings_.isCapturing()) {
@@ -1851,19 +2227,27 @@ namespace lfs::vis {
         if (std::abs(delta) < 0.01f)
             return;
 
+        if (camera_navigation_mode_ == CameraNavigationMode::Walk)
+            return;
+
+        pauseGamepadNavigation();
         if (scroll_action == input::Action::CAMERA_ROLL) {
             target_viewport.camera.rotate_roll(delta);
         } else if (swipe == Swipe::Zoom) {
             zoomViewportBy(target_viewport,
-                           input::swipeZoomFactor(delta, trackpad_.zoom_speed));
+                           input::swipeZoomFactor(delta, trackpad_.zoom_speed),
+                           glm::dvec2(mouse_x, mouse_y));
         } else if (scroll_action == input::Action::CAMERA_ZOOM) {
-            zoomViewport(target_viewport, delta);
+            zoomViewport(target_viewport, delta, glm::dvec2(mouse_x, mouse_y));
         } else {
             return;
         }
 
         onCameraMovementStart();
         publishCameraMove(&target_viewport);
+        if (auto* const viewer = lfs::python::get_visualizer()) {
+            viewer->projectMarkSessionChapterCommitted("VIEW");
+        }
     }
 
     void InputController::handlePinch(const float scale) {
@@ -1888,7 +2272,8 @@ namespace lfs::vis {
         target_viewport.camera.finishGlide();
 
         zoomViewportBy(target_viewport,
-                       input::pinchZoomFactor(scale, trackpad_.zoom_speed));
+                       input::pinchZoomFactor(scale, trackpad_.zoom_speed),
+                       glm::dvec2(mouse_x, mouse_y));
         onCameraMovementStart();
         publishCameraMove(&target_viewport);
     }
@@ -1897,27 +2282,133 @@ namespace lfs::vis {
         trackpad_touches_ = down ? trackpad_touches_ + 1 : std::max(trackpad_touches_ - 1, 0);
     }
 
-    void InputController::zoomViewport(Viewport& target_viewport, const float delta) {
+    void InputController::zoomViewport(Viewport& target_viewport, const float delta,
+                                       std::optional<glm::dvec2> cursor) {
+        const auto view = views_.viewId(target_viewport);
+        if (!zoom_toward_cursor_enabled_ || !zoomTowardCursorApplies(view))
+            cursor.reset();
         constexpr float ORTHO_ZOOM_FACTOR = 0.1f;
-        if (!scaleOrthographicView(target_viewport, 1.0f + delta * ORTHO_ZOOM_FACTOR))
-            target_viewport.camera.zoom(delta, zoomCarriesPivot(camera_navigation_mode_));
+        if (scaleOrthographicView(target_viewport, 1.0f + delta * ORTHO_ZOOM_FACTOR, cursor))
+            return;
+        const bool carry_pivot = zoomCarriesPivot(camera_navigation_mode_);
+        const auto anchor = cursor ? zoomAnchor(target_viewport, view, *cursor) : std::nullopt;
+        if (anchor) {
+            target_viewport.camera.setSceneExtent(sceneExtent());
+            target_viewport.camera.zoomToward(*anchor, delta, carry_pivot);
+        } else {
+            target_viewport.camera.zoom(delta, carry_pivot);
+        }
+        if (cursor)
+            zoom_anchor_cache_.settle(target_viewport.camera.R, target_viewport.camera.t);
     }
 
-    void InputController::zoomViewportBy(Viewport& target_viewport, const float factor) {
-        if (!scaleOrthographicView(target_viewport, factor))
-            target_viewport.camera.dolly(1.0f - 1.0f / factor, zoomCarriesPivot(camera_navigation_mode_));
+    void InputController::zoomViewportBy(Viewport& target_viewport, const float factor,
+                                         std::optional<glm::dvec2> cursor) {
+        const auto view = views_.viewId(target_viewport);
+        if (!zoom_toward_cursor_enabled_ || !zoomTowardCursorApplies(view))
+            cursor.reset();
+        if (scaleOrthographicView(target_viewport, factor, cursor))
+            return;
+        const float fraction = 1.0f - 1.0f / factor;
+        const bool carry_pivot = zoomCarriesPivot(camera_navigation_mode_);
+        const auto anchor = cursor ? zoomAnchor(target_viewport, view, *cursor) : std::nullopt;
+        if (anchor) {
+            target_viewport.camera.setSceneExtent(sceneExtent());
+            target_viewport.camera.dollyToward(*anchor, fraction, carry_pivot);
+        } else {
+            target_viewport.camera.dolly(fraction, carry_pivot);
+        }
+        if (cursor)
+            zoom_anchor_cache_.settle(target_viewport.camera.R, target_viewport.camera.t);
     }
 
-    bool InputController::scaleOrthographicView(Viewport& target_viewport, float factor) {
+    bool InputController::zoomTowardCursorApplies(const ViewId view) const {
+        const auto* const rendering = services().renderingOrNull();
+        if (!rendering)
+            return false;
+        const auto settings = rendering->settingsForView(view);
+        return !settings.equirectangular && !splitViewEnabled(settings.split_view_mode);
+    }
+
+    std::optional<glm::vec3> InputController::zoomAnchor(const Viewport& target_viewport, const ViewId view,
+                                                         const glm::dvec2& cursor) {
+        const auto now = input::ZoomAnchorCache::Clock::now();
+        if (zoom_anchor_cache_.matches(view, cursor, now, target_viewport.camera.R, target_viewport.camera.t))
+            return zoom_anchor_cache_.reuse(now);
+        const auto anchor = surfacePointUnderCursor(cursor.x, cursor.y);
+        zoom_anchor_cache_.store(view, cursor, anchor, now);
+        return anchor;
+    }
+
+    std::optional<glm::vec3> InputController::surfacePointUnderCursor(const double x, const double y) const {
+        auto* const rendering = services().renderingOrNull();
+        const auto target = views_.viewAt(static_cast<float>(x), static_cast<float>(y));
+        if (!rendering || !target.valid())
+            return std::nullopt;
+        const auto panel = rendering->resolveViewerPanel(target.id,
+                                                         *target.viewport, target.pos, target.size,
+                                                         glm::vec2(static_cast<float>(x), static_cast<float>(y)));
+        if (!panel || !panel->valid())
+            return std::nullopt;
+
+        // Depth lives at render resolution, which may differ from the panel's
+        // on-screen size.
+        const float render_x = (static_cast<float>(x) - panel->x) *
+                               static_cast<float>(panel->render_width) / panel->width;
+        const float render_y = (static_cast<float>(y) - panel->y) *
+                               static_cast<float>(panel->render_height) / panel->height;
+        const float depth = rendering->getDepthAtPixel(target.id, static_cast<int>(render_x),
+                                                       static_cast<int>(render_y), panel->panel);
+        if (!std::isfinite(depth) || depth <= 0.0f)
+            return std::nullopt;
+
+        const auto render_settings = rendering->settingsForView(target.id);
+        Viewport projection_viewport = *panel->viewport;
+        projection_viewport.windowSize = {panel->render_width, panel->render_height};
+        const glm::vec3 world = projection_viewport.unprojectPixel(
+            render_x, render_y, depth, render_settings.focal_length_mm,
+            render_settings.orthographic, render_settings.ortho_scale);
+        if (!Viewport::isValidWorldPosition(world))
+            return std::nullopt;
+        return world;
+    }
+
+    bool InputController::scaleOrthographicView(Viewport& target_viewport, float factor,
+                                                const std::optional<glm::dvec2>& cursor) {
         auto* rendering = services().renderingOrNull();
         if (!rendering)
             return false;
         const auto id = views_.viewId(target_viewport);
         if (!rendering->settingsForView(id).orthographic)
             return false;
+        float old_scale = 0.0f;
+        float new_scale = 0.0f;
         rendering->editViewSettings(id, [&](ViewSettings& settings) {
-            settings.ortho_scale = std::clamp(settings.ortho_scale * factor, 1.0f, 10000.0f);
+            old_scale = settings.ortho_scale;
+            settings.ortho_scale = std::clamp(settings.ortho_scale * factor,
+                                              lfs::rendering::MIN_ORTHO_SCALE,
+                                              lfs::rendering::MAX_ORTHO_SCALE);
+            new_scale = settings.ortho_scale;
         });
+        if (!cursor || !(old_scale > 0.0f) || !(new_scale > 0.0f) || old_scale == new_scale)
+            return true;
+
+        // The world point under the cursor sits at its render-pixel offset /
+        // ortho_scale in the camera plane; shift camera and pivot by the change
+        // so that point stays put.
+        const auto target = views_.viewAt(static_cast<float>(cursor->x), static_cast<float>(cursor->y));
+        if (!target.valid() || target.viewport != &target_viewport)
+            return true;
+        const glm::vec2 cursor_px(static_cast<float>(cursor->x), static_cast<float>(cursor->y));
+        const auto panel = rendering->resolveViewerPanel(id, *target.viewport, target.pos, target.size, cursor_px);
+        if (!panel || !panel->valid())
+            return true;
+        const glm::vec2 offset = input::orthoCursorOffset(cursor_px - glm::vec2(panel->x, panel->y),
+                                                          glm::vec2(panel->width, panel->height),
+                                                          {panel->render_width, panel->render_height});
+        const glm::vec3 movement = input::orthoZoomShift(target_viewport.camera.R, offset, old_scale, new_scale);
+        target_viewport.camera.t += movement;
+        target_viewport.camera.pivot += movement;
         return true;
     }
 
@@ -1951,12 +2442,21 @@ namespace lfs::vis {
 
     void InputController::handleKey(const int physical_key, const int logical_key,
                                     const int scancode, int action, int mods, const bool owned_release, const bool gui_consumed) {
+        if ((action == input::ACTION_PRESS || action == input::ACTION_REPEAT) && hasViewportKeyboardFocus())
+            pauseGamepadNavigation();
+        // Clear before any GUI/modal early return, including owned key releases.
+        if (action == input::ACTION_RELEASE)
+            camera_browse_repeat_.release(physical_key);
         // Track modifier keys (always, even if GUI has focus)
         if (physical_key == input::KEY_LEFT_CONTROL || physical_key == input::KEY_RIGHT_CONTROL) {
             key_ctrl_pressed_ = (action != input::ACTION_RELEASE);
         }
         if (physical_key == input::KEY_LEFT_ALT || physical_key == input::KEY_RIGHT_ALT) {
             key_alt_pressed_ = (action != input::ACTION_RELEASE);
+        }
+        if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && isValueDragActive()) {
+            cancelValueDrag(true);
+            return;
         }
         const bool wants_text_input = input_router_
                                           ? input_router_->isTextInputActive()
@@ -1966,10 +2466,16 @@ namespace lfs::vis {
             physical_key == input::KEY_LEFT_CONTROL || physical_key == input::KEY_RIGHT_CONTROL ||
             physical_key == input::KEY_LEFT_ALT || physical_key == input::KEY_RIGHT_ALT ||
             physical_key == input::KEY_LEFT_SUPER || physical_key == input::KEY_RIGHT_SUPER;
+        // The same press is movement, so its printed character must not arm a
+        // scroll chord. Release drops nothing that this press did not insert.
+        const bool movement_owns_logical_key =
+            physicalMovementConsumesLogicalKey(physical_key, logical_key, mods);
+        const bool altgr_held = (mods & input::KEYMOD_ALTGR) != 0;
         if (wants_text_input && !bindings_.isCapturing()) {
             // Text keys must not become viewport mouse/scroll chords either.
             held_keys_.clear();
-        } else if (!is_modifier_key && logical_key != input::KEY_UNKNOWN) {
+        } else if (!altgr_held && !movement_owns_logical_key && !is_modifier_key &&
+                   logical_key != input::KEY_UNKNOWN) {
             if (action == input::ACTION_RELEASE) {
                 std::erase(held_keys_, logical_key);
             } else if (!std::ranges::contains(held_keys_, logical_key)) {
@@ -2007,18 +2513,45 @@ namespace lfs::vis {
             bindings_.captureKey(physical_key, logical_key, mods);
             return;
         }
+        if (vr_viewing_) {
+            handleVrKey(physical_key, logical_key, action, mods, gui_consumed || wants_text_input);
+            return;
+        }
+
+        // AltGr produces layout characters for text input, but this build cannot
+        // represent that modifier in saved shortcuts. Never dispatch the bare
+        // logical key or arm a physical movement binding for the same event.
+        if (altgr_held)
+            return;
 
         const auto tool_mode = getCurrentToolMode();
-        auto bound_action = bindings_.getActionForKey(tool_mode, logical_key, mods);
+        SDL_Keymod sdl_modifiers = SDL_KMOD_NONE;
+        if (mods & input::MODIFIER_SHIFT)
+            sdl_modifiers |= SDL_KMOD_SHIFT;
+        const auto key_scancode = static_cast<SDL_Scancode>(scancode);
+        const auto printed_keycode = scancode > 0
+                                         ? SDL_GetKeyFromScancode(key_scancode, sdl_modifiers, false)
+                                         : SDLK_UNKNOWN;
+        const auto unshifted_keycode = scancode > 0
+                                           ? SDL_GetKeyFromScancode(key_scancode, SDL_KMOD_NONE, false)
+                                           : SDLK_UNKNOWN;
+        const int printed_punctuation = input::sdlPrintedKeyToAppKey(printed_keycode);
+        const bool shift_needed_for_printed_key =
+            (mods & input::MODIFIER_SHIFT) != 0 && printed_keycode != unshifted_keycode;
+        bool binding_repeats = false;
+        auto bound_action = bindings_.getActionForShortcut(
+            tool_mode, physical_key, logical_key, mods, printed_punctuation,
+            shift_needed_for_printed_key, &binding_repeats);
         if (bound_action == input::Action::NONE) {
-            bound_action = resolveCrossToolActivationShortcut(bindings_, tool_mode, logical_key, mods);
+            bound_action = resolveCrossToolActivationShortcut(
+                bindings_, tool_mode, physical_key, logical_key, mods);
         }
 
         const bool gui_keyboard_focus = input_router_
                                             ? input_router_->keyboardFocus() == input::InputTarget::Gui
                                             : gui::guiFocusState().want_capture_keyboard;
         if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE &&
-            isTransformGizmoUsing() && gui && gui->gizmo().cancelActiveNodeTransformDrag()) {
+            gui && gui->gizmo().cancelActiveGizmoDrag()) {
             return;
         }
 
@@ -2044,6 +2577,30 @@ namespace lfs::vis {
         if (gui_consumed && !is_mcp_runtime_action && !owned_release)
             return;
 
+        // Physical movement wins over a different logical shortcut. The printed
+        // character is not dispatched. Press and repeat arm the key; release
+        // clears it. Ctrl/Alt/Super chords stay on the shortcut path.
+        if (physicalMovementConsumesLogicalKey(physical_key, logical_key, mods)) {
+            if (action == input::ACTION_RELEASE) {
+                if (auto* const viewer = lfs::python::get_visualizer()) {
+                    viewer->projectMarkSessionChapterCommitted("VIEW");
+                }
+            }
+            armPhysicalMovementKey(physical_key, action != input::ACTION_RELEASE);
+            return;
+        }
+
+        if (action == input::ACTION_RELEASE &&
+            (bound_action == input::Action::CAMERA_MOVE_FORWARD ||
+             bound_action == input::Action::CAMERA_MOVE_BACKWARD ||
+             bound_action == input::Action::CAMERA_MOVE_LEFT ||
+             bound_action == input::Action::CAMERA_MOVE_RIGHT ||
+             bound_action == input::Action::CAMERA_MOVE_UP ||
+             bound_action == input::Action::CAMERA_MOVE_DOWN)) {
+            if (auto* const viewer = lfs::python::get_visualizer()) {
+                viewer->projectMarkSessionChapterCommitted("VIEW");
+            }
+        }
         // Dispatch to modal operators first - if consumed, don't continue
         float mx_f, my_f;
         input::mouseStateInPixels(window_, &mx_f, &my_f);
@@ -2067,11 +2624,21 @@ namespace lfs::vis {
             SDL_SetCursor(SDL_GetDefaultCursor());
             current_cursor_ = CursorType::Default;
         }
+        const auto modal_action =
+            isPolygonModalActive()
+                ? bindings_.getActionForShortcut(input::ToolMode::SELECTION, physical_key, logical_key, mods,
+                                                 printed_punctuation, shift_needed_for_printed_key, nullptr)
+                : bound_action;
         if (action == input::ACTION_PRESS &&
-            dispatchSelectionActionToModal(bound_action, mods, mx, my)) {
+            dispatchActionToModal(modal_action, mods, mx, my)) {
             return;
         }
         if (dispatchKeyToModals(logical_key, scancode, action, mods, mx, my, over_gui_hover)) {
+            return;
+        }
+        if (action == input::ACTION_PRESS && camera_navigation_mode_ == CameraNavigationMode::Walk &&
+            !gui_keyboard_focus && bindings_.getActionForShortcut(input::ToolMode::WALK, physical_key, logical_key, mods, printed_punctuation, shift_needed_for_printed_key) == input::Action::EXIT_WALK) {
+            setCameraNavigationMode(CameraNavigationMode::Orbit);
             return;
         }
 
@@ -2079,7 +2646,8 @@ namespace lfs::vis {
         if (gui && gui->gizmo().isPieMenuOpen()) {
             if (action == input::ACTION_RELEASE) {
                 const auto pie_key = bindings_.getKeyForAction(input::Action::PIE_MENU, getCurrentToolMode());
-                if (pie_key >= 0 && logical_key == pie_key) {
+                // The press can match the binding by physical key on another layout, so the release must too.
+                if (pie_key >= 0 && (logical_key == pie_key || physical_key == pie_key)) {
                     gui->gizmo().onPieMenuKeyRelease();
                     return;
                 }
@@ -2124,14 +2692,12 @@ namespace lfs::vis {
             break;
         }
 
-        // Only speed controls support key repeat
-        if (action == input::ACTION_REPEAT) {
-            if (bound_action != input::Action::CAMERA_SPEED_UP &&
-                bound_action != input::Action::CAMERA_SPEED_DOWN &&
-                bound_action != input::Action::ZOOM_SPEED_UP &&
-                bound_action != input::Action::ZOOM_SPEED_DOWN) {
-                return;
-            }
+        // A held key repeats when its binding or the action asks for it. Camera
+        // browsing repeats on its own timer at the preference rate instead.
+        if (action == input::ACTION_REPEAT &&
+            (bound_action == input::Action::CAMERA_NEXT_VIEW || bound_action == input::Action::CAMERA_PREV_VIEW ||
+             !(binding_repeats || input::describe(bound_action).repeats_on_hold))) {
+            return;
         }
 
         if (action == input::ACTION_PRESS) {
@@ -2190,7 +2756,7 @@ namespace lfs::vis {
                     rendering && (rendering->isGTComparisonActive() || rendering->hasGTComparisonAvailable())) {
                     cmd::ToggleGTComparison{}.emit();
                 } else if (const auto* const scene_manager = services().sceneOrNull();
-                           scene_manager && scene_manager->getScene().getVisibleSplatNodeSlots().size() >= 2) {
+                           scene_manager && plyComparisonNodes(scene_manager->getScene()).size() >= 2) {
                     cmd::ToggleSplitView{}.emit();
                 }
                 return;
@@ -2198,6 +2764,10 @@ namespace lfs::vis {
             case input::Action::OPEN_PREFERENCES:
                 if (gui)
                     gui->openPreferences();
+                return;
+
+            case input::Action::TOGGLE_PYTHON_CONSOLE:
+                lfs::python::show_python_console();
                 return;
 
             case input::Action::SELECT_ALL_SCENE_NODES:
@@ -2238,6 +2808,9 @@ namespace lfs::vis {
                     auto settings = rendering_manager->getSettings();
                     settings.show_camera_frustums = !settings.show_camera_frustums;
                     rendering_manager->updateSettings(settings);
+                    if (auto* const viewer = lfs::python::get_visualizer()) {
+                        viewer->projectMarkSessionChapterCommitted("VIEW");
+                    }
                 }
                 return;
 
@@ -2246,45 +2819,41 @@ namespace lfs::vis {
                     auto settings = rendering_manager->getSettings();
                     settings.show_grid = !settings.show_grid;
                     rendering_manager->updateSettings(settings);
+                    if (auto* const viewer = lfs::python::get_visualizer()) {
+                        viewer->projectMarkSessionChapterCommitted("VIEW");
+                    }
                 }
                 return;
 
             case input::Action::CAMERA_NEXT_VIEW:
             case input::Action::CAMERA_PREV_VIEW: {
-                if (const auto* scene_manager = services().sceneOrNull()) {
-                    const auto cameras_snapshot = scene_manager->getScene().getAllCamerasCached();
-                    const auto& cameras = *cameras_snapshot;
-                    if (!cameras.empty()) {
-                        const auto* rendering = services().renderingOrNull();
-                        const int current_uid = rendering ? rendering->getCurrentCameraId() : last_camview_;
-                        const auto current = std::ranges::find_if(cameras, [current_uid](const auto& camera) {
-                            return camera->uid() == current_uid;
-                        });
-                        const int count = static_cast<int>(cameras.size());
-                        const int delta = (bound_action == input::Action::CAMERA_NEXT_VIEW) ? 1 : -1;
-                        const int index = current == cameras.end()
-                                              ? (delta > 0 ? 0 : count - 1)
-                                              : (static_cast<int>(std::distance(cameras.begin(), current)) + delta + count) % count;
-                        cmd::GoToCamView{.cam_id = cameras[index]->uid()}.emit();
+                const int delta = bound_action == input::Action::CAMERA_NEXT_VIEW ? 1 : -1;
+                if (advanceCameraView(delta)) {
+                    if (UserPreferences::instance().cameraBrowseRepeat()) {
+                        camera_browse_repeat_modifiers_ = mods;
+                        camera_browse_repeat_.start(physical_key, delta, input::CameraBrowseRepeat::Clock::now());
                     }
                 }
                 return;
             }
 
             case input::Action::CAMERA_SET_HOME:
-                activeKeyboardViewport().camera.saveHomePosition();
-                publishCameraMove(&activeKeyboardViewport());
+                setHome();
                 return;
 
             case input::Action::CAMERA_RESET_HOME:
-                activeKeyboardViewport().camera.resetToHome();
-                if (auto* const rendering = services().renderingOrNull())
-                    rendering->markCameraCut(views_.viewId(activeKeyboardViewport()));
-                publishCameraMove(&activeKeyboardViewport());
+                goHome();
+                return;
+
+            case input::Action::CAMERA_RESTORE_HOME:
+                resetHome();
                 return;
 
             case input::Action::CAMERA_FOCUS_SELECTION:
                 handleFocusSelection(activeKeyboardViewport());
+                if (auto* const viewer = lfs::python::get_visualizer()) {
+                    viewer->projectMarkSessionChapterCommitted("VIEW");
+                }
                 return;
 
             case input::Action::CYCLE_PLY:
@@ -2307,11 +2876,14 @@ namespace lfs::vis {
             case input::Action::TOGGLE_SELECTION_CROP_FILTER:
                 if (selection_tool_ && selection_tool_->isEnabled()) {
                     selection_tool_->toggleCropFilter();
+                    if (auto* const viewer = lfs::python::get_visualizer()) {
+                        viewer->projectMarkSessionChapterCommitted("VIEW");
+                    }
                 }
                 return;
 
             case input::Action::CANCEL_POLYGON:
-                if (dispatchSelectionActionToModal(bound_action, mods, mx, my)) {
+                if (dispatchActionToModal(bound_action, mods, mx, my)) {
                     return;
                 }
                 if (op::operators().hasModalOperator()) {
@@ -2330,7 +2902,7 @@ namespace lfs::vis {
                 return;
 
             case input::Action::CONFIRM_POLYGON:
-                if (dispatchSelectionActionToModal(bound_action, mods, mx, my)) {
+                if (dispatchActionToModal(bound_action, mods, mx, my)) {
                     return;
                 }
                 if (tool_context_) {
@@ -2356,7 +2928,7 @@ namespace lfs::vis {
                 return;
 
             case input::Action::UNDO_POLYGON_VERTEX:
-                if (dispatchSelectionActionToModal(bound_action, mods, mx, my)) {
+                if (dispatchActionToModal(bound_action, mods, mx, my)) {
                     return;
                 }
                 if (tool_context_) {
@@ -2451,9 +3023,13 @@ namespace lfs::vis {
                 return;
 
             case input::Action::APPLY_CROP_BOX: {
-                // Check if ellipsoid is selected, otherwise apply cropbox
+                // Apply the selected polygon or ellipsoid, otherwise the cropbox
                 if (tool_context_) {
                     if (auto* sm = tool_context_->getSceneManager()) {
+                        if (sm->getSelectedNodeCropPolygonId() != core::NULL_NODE) {
+                            cmd::ApplyCropPolygon{}.emit();
+                            return;
+                        }
                         const auto ellipsoid_id = sm->getSelectedNodeEllipsoidId();
                         if (ellipsoid_id != core::NULL_NODE) {
                             cmd::ApplyEllipsoid{}.emit();
@@ -2481,6 +3057,12 @@ namespace lfs::vis {
                 updateZoomSpeed(false);
                 return;
 
+            case input::Action::TOGGLE_LEFT_DOCK:
+                ui::ToggleSideDock{.side = lfs::core::SideDock::Left}.emit();
+                return;
+            case input::Action::TOGGLE_RIGHT_DOCK:
+                ui::ToggleSideDock{.side = lfs::core::SideDock::Right}.emit();
+                return;
             case input::Action::TOGGLE_UI:
                 ui::ToggleUI{}.emit();
                 return;
@@ -2514,7 +3096,7 @@ namespace lfs::vis {
             }
         }
 
-        // Movement keys only work when viewport has focus and gizmo isn't active
+        // Movement keys work unless text is being edited or a gizmo is active
         if (!shouldCameraHandleInput() || drag_mode_ == DragMode::Gizmo || drag_mode_ == DragMode::Splitter)
             return;
 
@@ -2522,21 +3104,37 @@ namespace lfs::vis {
         if ((mods & (input::KEYMOD_CTRL | input::KEYMOD_ALT | input::KEYMOD_SUPER)) != 0)
             return;
 
+        armPhysicalMovementKey(physical_key, action != input::ACTION_RELEASE);
+    }
+
+    bool InputController::physicalMovementConsumesLogicalKey(
+        const int physical_key, const int logical_key, const int mods) const {
+        if (physical_key < 0 || physical_key == logical_key)
+            return false;
+        if ((mods & (input::KEYMOD_CTRL | input::KEYMOD_ALT | input::KEYMOD_SUPER)) != 0)
+            return false;
+        if (!shouldCameraHandleInput() || drag_mode_ == DragMode::Gizmo || drag_mode_ == DragMode::Splitter)
+            return false;
         const auto& mk = currentMovementKeys();
-        const bool pressed = (action != input::ACTION_RELEASE);
-        if (physical_key == mk.forward) {
+        return physical_key == mk.forward || physical_key == mk.backward ||
+               physical_key == mk.left || physical_key == mk.right ||
+               physical_key == mk.up || physical_key == mk.down;
+    }
+
+    void InputController::armPhysicalMovementKey(const int physical_key, const bool pressed) {
+        const auto& mk = currentMovementKeys();
+        if (physical_key == mk.forward)
             keys_movement_[0] = pressed;
-        } else if (physical_key == mk.left) {
+        else if (physical_key == mk.left)
             keys_movement_[1] = pressed;
-        } else if (physical_key == mk.backward) {
+        else if (physical_key == mk.backward)
             keys_movement_[2] = pressed;
-        } else if (physical_key == mk.right) {
+        else if (physical_key == mk.right)
             keys_movement_[3] = pressed;
-        } else if (physical_key == mk.down) {
+        else if (physical_key == mk.down)
             keys_movement_[5] = pressed;
-        } else if (physical_key == mk.up) {
+        else if (physical_key == mk.up)
             keys_movement_[4] = pressed;
-        }
     }
 
     void InputController::decayHeldDragMomentum() {
@@ -2551,9 +3149,370 @@ namespace lfs::vis {
             panCoastViewport()->camera.decayPanMomentum(elapsed);
     }
 
+    bool InputController::advanceCameraView(const int delta) {
+        if (const auto* scene_manager = services().sceneOrNull()) {
+            const auto cameras_snapshot = scene_manager->getScene().getAllCamerasCached();
+            const auto& cameras = *cameras_snapshot;
+            if (!cameras.empty()) {
+                const auto* rendering = services().renderingOrNull();
+                const int current_uid = rendering ? rendering->getCurrentCameraId() : last_camview_;
+                const auto current = std::ranges::find_if(cameras, [current_uid](const auto& camera) {
+                    return camera->uid() == current_uid;
+                });
+                const int count = static_cast<int>(cameras.size());
+                const int index = current == cameras.end()
+                                      ? (delta > 0 ? 0 : count - 1)
+                                      : (static_cast<int>(std::distance(cameras.begin(), current)) + delta + count) % count;
+                cmd::GoToCamView{.cam_id = cameras[index]->uid()}.emit();
+                if (auto* const viewer = lfs::python::get_visualizer()) {
+                    viewer->projectMarkSessionChapterCommitted("VIEW");
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void InputController::updateCameraBrowseRepeat() {
+        if (!camera_browse_repeat_.active())
+            return;
+        auto& preferences = UserPreferences::instance();
+        // The viewport owned the press. A transient unassigned focus does not
+        // revoke that hold; explicit GUI focus, text editing and modals do.
+        if (!input_router_ || input_router_->keyboardFocus() == input::InputTarget::Gui ||
+            input_router_->isTextInputActive() || input_router_->isModalOpen() ||
+            bindings_.isCapturing() || lfs::python::has_keyboard_capture_request() ||
+            !preferences.cameraBrowseRepeat() ||
+            !isKeyPressed(camera_browse_repeat_.key()) || getModifierKeys() != camera_browse_repeat_modifiers_) {
+            camera_browse_repeat_.stop();
+            return;
+        }
+        if (const int delta = camera_browse_repeat_.poll(input::CameraBrowseRepeat::Clock::now(),
+                                                         preferences.cameraBrowseRepeatRate());
+            delta != 0 && !advanceCameraView(delta)) {
+            camera_browse_repeat_.stop();
+        }
+    }
+
+    bool InputController::configureGamepadNavigation(input::GamepadNavigationSettings settings, SDL_JoystickID device) {
+        settings.validate();
+        auto* window = services().windowOrNull();
+        if (!window) {
+            stopGamepadMotion();
+            return false;
+        }
+        const auto previous_device = window->gamepads().navigationSelected();
+        window->updateGamepadService(settings.enabled || gamepad_settings_.enabled);
+        if (!window->gamepads().selectNavigation(device)) {
+            if (settings.enabled) {
+                window->updateGamepadService(gamepad_settings_.enabled);
+                return false;
+            }
+            (void)window->gamepads().selectNavigation(0);
+        }
+        suspendGamepadNavigation();
+        if (settings.json() != gamepad_settings_.json() || !gamepad_configuration_error_.empty()) {
+            if (const auto result = UserPreferences::instance().setGamepadNavigation(settings.json().dump()); !result) {
+                (void)window->gamepads().selectNavigation(previous_device);
+                window->updateGamepadService(gamepad_settings_.enabled);
+                throw std::runtime_error(lfs::format_for_developer(result.error()));
+            }
+            gamepad_configuration_error_.clear();
+        }
+        settings.revision = gamepad_settings_.revision + 1;
+        gamepad_settings_ = settings;
+        window->updateGamepadService(gamepad_settings_.enabled);
+        python::request_redraw();
+        return true;
+    }
+
+    bool InputController::configureGamepadProfiles(const std::string& serialized, const bool disable, const std::string& expected) {
+        const auto profiles = input::GamepadProfiles::fromJson(nlohmann::json::parse(serialized));
+        auto settings = profiles.activeSettings(disable ? false : gamepad_settings_.enabled);
+        if (auto result = UserPreferences::instance().setGamepadProfiles(profiles.value.dump(), settings.enabled, expected); !result)
+            throw std::runtime_error(lfs::format_for_developer(result.error()));
+        suspendGamepadNavigation();
+        settings.revision = gamepad_settings_.revision + 1;
+        gamepad_settings_ = std::move(settings);
+        if (auto* window = services().windowOrNull())
+            window->updateGamepadService(gamepad_settings_.enabled);
+        gamepad_configuration_error_.clear();
+        python::request_redraw();
+        return true;
+    }
+
+    void InputController::stopGamepadMotion() {
+        if (gamepad_owned_) {
+            // A view removed by an area/layout change has nothing left to stop.
+            if (auto* const target = rememberedViewport(gamepad_motion_view_)) {
+                if (camera_navigation_mode_ == CameraNavigationMode::Drone)
+                    target->camera.finishDrone();
+                target->camera.clearTransientMotion();
+                if (wasd_momentum_view_ == gamepad_motion_view_)
+                    wasd_momentum_view_ = kNoView;
+                publishCameraMove(target);
+            }
+            gamepad_owned_ = false;
+            gamepad_motion_view_ = kNoView;
+            onCameraMovementEnd();
+        }
+        gamepad_frame_demand_ = false;
+    }
+
+    SDL_JoystickID InputController::gamepadNavigationDevice() const {
+        auto* window = services().windowOrNull();
+        return window ? window->gamepads().navigationSelected() : 0;
+    }
+
+    ViewId InputController::gamepadNavigationView() const {
+        return rememberedViewport(gamepad_view_) ? gamepad_view_ : views_.activeView().id;
+    }
+
+    Viewport& InputController::gamepadViewport() const {
+        // A click assigns the gamepad to a 3D view; until then, or once that view
+        // is gone, it drives the active view.
+        if (auto* const assigned = rememberedViewport(gamepad_view_))
+            return *assigned;
+        return *views_.activeView().viewport;
+    }
+
+    void InputController::pauseGamepadNavigation() {
+        stopGamepadMotion();
+        gamepad_session_.pause();
+    }
+
+    void InputController::suspendGamepadNavigation() {
+        stopGamepadMotion();
+        gamepad_session_.suspend(gamepad_click_epoch_);
+        gamepad_click_candidate_ = false;
+        gamepad_view_ = kNoView;
+    }
+
+    bool InputController::updateGamepadNavigation(float delta_time) {
+        if (!gamepad_settings_.enabled) {
+            stopGamepadMotion();
+            return false;
+        }
+        // Selection/generation is session-local. A remembered model only chooses
+        // settings; it never enables navigation or grants viewport ownership.
+        if (auto* window = services().windowOrNull()) {
+            const auto& sample = window->gamepads().navigationSample();
+            if (sample.id != gamepad_profile_device_ || sample.generation != gamepad_profile_generation_) {
+                gamepad_profile_device_ = sample.id;
+                gamepad_profile_generation_ = sample.generation;
+                suspendGamepadNavigation();
+                try {
+                    auto profiles = input::GamepadProfiles::fromJson(nlohmann::json::parse(UserPreferences::instance().gamepadProfiles()));
+                    const auto& links = profiles.value["device_profiles"];
+                    const auto match = links.find(window->gamepads().navigationProfileKey());
+                    if (match != links.end() && *match != profiles.value["active"]) {
+                        profiles.value["active"] = *match;
+                        configureGamepadProfiles(profiles.value.dump());
+                    }
+                } catch (const std::exception& error) {
+                    gamepad_configuration_error_ = error.what();
+                    LOG_WARN("Gamepad device profile was not loaded: {}", error.what());
+                }
+            }
+        }
+        auto* window = services().windowOrNull();
+        if (!window) {
+            stopGamepadMotion();
+            return false;
+        }
+        const auto dialog_epoch = gui::nativeFileDialogEpoch();
+        if (dialog_epoch != gamepad_dialog_epoch_) {
+            pauseGamepadNavigation();
+            gamepad_dialog_epoch_ = dialog_epoch;
+        }
+        auto& target = gamepadViewport();
+        auto& camera = target.camera;
+        auto* gui = services().guiOrNull();
+        const auto gui_state = gui ? gui->inputState() : gui::GuiInputState{};
+        const bool keys_held = std::any_of(std::begin(keys_movement_), std::end(keys_movement_), [](bool held) { return held; });
+        const auto flags = window_ ? SDL_GetWindowFlags(window_) : 0;
+        float pointer_x = 0, pointer_y = 0;
+        const bool mouse_down = input::mouseStateInPixels(window_, &pointer_x, &pointer_y) != 0;
+        const bool viewport_mouse = mouse_down && input_router_ &&
+                                    input_router_->pointerTarget(pointer_x, pointer_y) == input::InputTarget::Viewport;
+        input::GamepadNavigationContext context;
+        // Native floating panels are SDL windows in this process too. Moving
+        // focus to the Sequencer must not look like leaving the application.
+        context.allowed = window_ && SDL_GetKeyboardFocus() && !(flags & SDL_WINDOW_MINIMIZED) &&
+                          !gui_state.modal_open && !gui::nativeFileDialogActive() &&
+                          !keys_held && !viewport_mouse && drag_mode_ == DragMode::None &&
+                          !bindings_.isCapturing() && !lfs::python::has_keyboard_capture_request() &&
+                          !op::operators().hasModalOperator() &&
+                          !gui::preserveNativeDragInput() && window->manualResizeEdgeMask() == 0 &&
+                          !gui::PanelRegistry::instance().is_panel_enabled("lfs.preferences") &&
+                          (!gui || (!gui->sequencer().isPlaying() && gui->sequencer().state() != PlaybackState::SCRUBBING)) &&
+                          window->gamepads().diagnosticSelected() == 0;
+        context.target = reinterpret_cast<uintptr_t>(&target);
+        context.click_epoch = gamepad_click_epoch_;
+        context.sequencer_open = gui && gui->isSequencerVisible() && !gui->isUiHidden() && !gui_state.text_input_active;
+        context.sequencer_commands_allowed = !gui || !gui->sequencerUI().isTimelineGestureActive();
+        switch (camera_navigation_mode_) {
+        case CameraNavigationMode::Orbit: context.mode = input::GamepadNavigationMode::Orbit; break;
+        case CameraNavigationMode::Trackball: context.mode = input::GamepadNavigationMode::Trackball; break;
+        case CameraNavigationMode::FPV: context.mode = input::GamepadNavigationMode::FPV; break;
+        case CameraNavigationMode::Drone: context.mode = input::GamepadNavigationMode::Drone; break;
+        case CameraNavigationMode::Walk: context.mode = input::GamepadNavigationMode::Walk; break;
+        }
+        auto* rendering = services().renderingOrNull();
+        // Projection, ortho scale and display mode belong to each 3D view.
+        const ViewId target_view = views_.viewId(target);
+        const auto projection = rendering ? rendering->trySettingsForView(target_view).value_or(RenderSettings{})
+                                          : RenderSettings{};
+        context.supported_projection = !projection.orthographic ||
+                                       camera_navigation_mode_ == CameraNavigationMode::Orbit || camera_navigation_mode_ == CameraNavigationMode::Trackball;
+        const auto intent = gamepad_session_.update(window->gamepads().navigationSample(), gamepad_settings_, context, delta_time);
+        const auto status = std::string_view(gamepad_session_.status());
+        if (status != "ready" && status != "moving") {
+            stopGamepadMotion();
+            gamepad_frame_demand_ = gamepad_session_.awaitingNeutral();
+            return false;
+        }
+        if (context.sequencer_open && (intent.add_keyframe || intent.remove_selected_keyframe || intent.deselect_keyframe || intent.update_selected_keyframe || intent.keyframe_step)) {
+            stopGamepadMotion();
+            auto& sequencer_ui = gui->sequencerUI();
+            if (intent.add_keyframe)
+                sequencer_ui.captureKeyframeFromView(target);
+            else if (intent.remove_selected_keyframe)
+                sequencer_ui.removeSelectedKeyframe();
+            else if (intent.deselect_keyframe)
+                sequencer_ui.deselectKeyframe();
+            else if (intent.update_selected_keyframe)
+                sequencer_ui.updateSelectedKeyframeFromView(target);
+            else
+                sequencer_ui.selectAdjacentKeyframe(intent.keyframe_step, &target);
+            gamepad_frame_demand_ = true;
+            return true;
+        }
+        if (!context.supported_projection) {
+            // Editing remains available, but old perspective-camera momentum
+            // must not continue after switching to an incompatible projection.
+            stopGamepadMotion();
+            return false;
+        }
+        if (intent.exit_walk) {
+            setCameraNavigationMode(CameraNavigationMode::Orbit);
+            return true;
+        }
+        if (intent.navigation_step) {
+            const bool changed = input::cycleGamepadNavigation(context.mode, intent.navigation_step, projection.orthographic,
+                                                               [&](input::GamepadNavigationMode candidate) {
+                                                                   const auto mode = cameraNavigationModeFromName(std::string(input::gamepad_modes[static_cast<size_t>(candidate)]));
+                                                                   return mode && setCameraNavigationModeImpl(*mode, false, &target);
+                                                               });
+            if (changed) {
+                // This deliberate command came from an armed viewport. Keep its
+                // ownership, but require released controls before resuming motion.
+                gamepad_frame_demand_ = true;
+            }
+            return true;
+        }
+        if (intent.rendering_step && rendering) {
+            const int current = projection.point_cloud_mode ? 1 : projection.show_rings        ? 2
+                                                              : projection.show_center_markers ? 3
+                                                                                               : 0;
+            const int next = (current + intent.rendering_step + 4) % 4;
+            rendering->editViewSettings(target_view, [next](ViewSettings& settings) {
+                settings.point_cloud_mode = next == 1;
+                settings.show_rings = next == 2;
+                settings.show_center_markers = next == 3;
+            });
+            if (auto* const viewer = lfs::python::get_visualizer())
+                viewer->projectMarkSessionChapterCommitted("VIEW");
+            return true;
+        }
+        const bool settling = gamepad_owned_ &&
+                              (camera.hasWasdMomentum() || camera.hasDroneMotion());
+        if (!intent.active && !settling) {
+            if (gamepad_owned_) {
+                gamepad_owned_ = false;
+                onCameraMovementEnd();
+            }
+            gamepad_frame_demand_ = false;
+            return false;
+        }
+        const bool acquiring = !gamepad_owned_;
+        if (acquiring) {
+            clearWasdMomentumViewport();
+            if (auto* const coast = orbitCoastViewport())
+                coast->camera.clearOrbitMomentum();
+            if (auto* const coast = panCoastViewport())
+                coast->camera.clearPanMomentum();
+            orbit_coast_view_ = pan_coast_view_ = kNoView;
+            camera.clearTransientMotion();
+            if (camera_navigation_mode_ == CameraNavigationMode::Drone)
+                camera.enterDrone();
+            gamepad_motion_view_ = rememberViewport(&target);
+            gamepad_owned_ = true;
+        }
+        const float dt = std::min(delta_time, 0.05f);
+        const auto movement = input::NavigationMovement::fromAnalog({intent.move.x, intent.vertical, intent.move.y});
+        const float additional_speed = (intent.speed - 1.0f) * camera.getWasdSpeed();
+        switch (camera_navigation_mode_) {
+        case CameraNavigationMode::Orbit:
+        case CameraNavigationMode::Trackball: {
+            camera.advanceOrbit(dt, intent.look, camera_navigation_mode_ == CameraNavigationMode::Trackball);
+            float pan_factor = 0.5f * intent.speed;
+            if (projection.orthographic && target.windowSize.y > 0) {
+                const float scale = projection.ortho_scale;
+                const float distance = std::max(glm::length(camera.pivot - camera.t), 0.01f);
+                const float perspective_scale = target.windowSize.y /
+                                                (2.0f * distance * std::tan(glm::radians(lfs::rendering::focalLengthToVFov(projection.focal_length_mm)) * 0.5f));
+                pan_factor *= perspective_scale / std::max(scale, 1e-6f);
+                const float next_scale = camera.advanceOrthographicDolly(dt, intent.vertical * 0.8f * intent.speed, scale);
+                if (next_scale != scale && rendering) {
+                    rendering->editViewSettings(target_view, [next_scale](ViewSettings& settings) {
+                        settings.ortho_scale = std::clamp(next_scale, lfs::rendering::MIN_ORTHO_SCALE,
+                                                          lfs::rendering::MAX_ORTHO_SCALE);
+                    });
+                }
+            } else {
+                camera.advanceDolly(dt, intent.vertical * 0.8f * intent.speed);
+            }
+            camera.advancePan(dt, intent.move * pan_factor);
+            break;
+        }
+        case CameraNavigationMode::FPV:
+            camera.advanceLook(dt, intent.look);
+            camera.advanceWasd(dt, movement, additional_speed);
+            break;
+        case CameraNavigationMode::Drone:
+            camera.advanceDroneLook(dt, intent.look);
+            camera.advanceDrone(dt, movement, additional_speed);
+            break;
+        case CameraNavigationMode::Walk:
+            camera.advanceLook(dt, intent.look);
+            try {
+                ensureWalkViewport(target);
+                core::advanceWalk(walk_state_, walk_settings, camera.navigationUp(),
+                                  camera.walkVelocity(movement, walk_settings.speed * intent.speed), dt, walkQuery());
+                const auto delta = walk_state_.presentation - camera.t;
+                camera.t += delta;
+                camera.pivot += delta;
+            } catch (const std::exception& e) {
+                walk_error = core::localizedCollisionError(e);
+                LOG_ERROR("Walk stopped: {}", e.what());
+                setCameraNavigationMode(CameraNavigationMode::Orbit);
+                return true;
+            }
+            break;
+        }
+        gamepad_frame_demand_ = intent.active || camera.hasWasdMomentum() || camera.hasDroneMotion();
+        onCameraMovementStart();
+        publishCameraMove(&target);
+        return true;
+    }
+
     void InputController::update(float delta_time) {
+        if (vr_viewing_)
+            return;
         if (drag_view_ != kNoView && !dragViewport())
             clearViewportDragState();
+        updateCameraBrowseRepeat();
         decayHeldDragMomentum();
         maybeInitializeDepthViewRange();
 
@@ -2637,6 +3596,7 @@ namespace lfs::vis {
             pressed_camera_frustum_id_ = -1;
             pressed_camera_frustum_modifiers_ = input::MODIFIER_NONE;
         }
+        syncLookPointerLock();
 
         if (drag_mode_ == DragMode::Splitter &&
             !isMouseButtonPressed(static_cast<int>(input::AppMouseButton::LEFT))) {
@@ -2650,24 +3610,31 @@ namespace lfs::vis {
         }
 
         // Sync movement key states with actual keyboard (using cached keys)
-        const auto& mk = currentMovementKeys();
-        if (keys_movement_[0] && (mk.forward < 0 || !isKeyPressed(mk.forward))) {
-            keys_movement_[0] = false;
+        if (window_) {
+            const auto& mk = currentMovementKeys();
+            if (keys_movement_[0] && (mk.forward < 0 || !isKeyPressed(mk.forward))) {
+                keys_movement_[0] = false;
+            }
+            if (keys_movement_[1] && (mk.left < 0 || !isKeyPressed(mk.left))) {
+                keys_movement_[1] = false;
+            }
+            if (keys_movement_[2] && (mk.backward < 0 || !isKeyPressed(mk.backward))) {
+                keys_movement_[2] = false;
+            }
+            if (keys_movement_[3] && (mk.right < 0 || !isKeyPressed(mk.right))) {
+                keys_movement_[3] = false;
+            }
+            if (keys_movement_[4] && (mk.up < 0 || !isKeyPressed(mk.up))) {
+                keys_movement_[4] = false;
+            }
+            if (keys_movement_[5] && (mk.down < 0 || !isKeyPressed(mk.down))) {
+                keys_movement_[5] = false;
+            }
         }
-        if (keys_movement_[1] && (mk.left < 0 || !isKeyPressed(mk.left))) {
-            keys_movement_[1] = false;
-        }
-        if (keys_movement_[2] && (mk.backward < 0 || !isKeyPressed(mk.backward))) {
-            keys_movement_[2] = false;
-        }
-        if (keys_movement_[3] && (mk.right < 0 || !isKeyPressed(mk.right))) {
-            keys_movement_[3] = false;
-        }
-        if (keys_movement_[4] && (mk.up < 0 || !isKeyPressed(mk.up))) {
-            keys_movement_[4] = false;
-        }
-        if (keys_movement_[5] && (mk.down < 0 || !isKeyPressed(mk.down))) {
-            keys_movement_[5] = false;
+
+        if (updateGamepadNavigation(delta_time)) {
+            checkCameraMovementTimeout();
+            return;
         }
 
         // Orbit ease-out: while dragging, let a held-still pause fade the stored
@@ -2733,7 +3700,7 @@ namespace lfs::vis {
         // Handle continuous WASD movement. The camera carries a damped velocity,
         // so motion eases in on press and glides to rest on release. Drive it
         // every frame while momentum remains so a released key decays to zero.
-        auto* const active_movement_viewport = &activeKeyboardViewport();
+        auto* active_movement_viewport = &activeKeyboardViewport();
         const bool camera_can_move = shouldCameraHandleInput() &&
                                      drag_mode_ != DragMode::Gizmo && drag_mode_ != DragMode::Splitter;
         const bool keys_active = camera_can_move &&
@@ -2751,7 +3718,32 @@ namespace lfs::vis {
         const float movement_speed_bonus =
             (keys_active && (getModifierKeys() & input::KEYMOD_SHIFT) != 0) ? kWasdShiftSpeedBonus : 0.0f;
 
-        if (camera_navigation_mode_ == CameraNavigationMode::Drone) {
+        if (camera_navigation_mode_ == CameraNavigationMode::Walk) {
+            // Neutral input continues the current owner's gravity/settling. Only
+            // deliberate keyboard motion may hand Walk over to the keyboard view.
+            if (!keys_active && walkViewport())
+                active_movement_viewport = walkViewport();
+            auto& camera = active_movement_viewport->camera;
+            try {
+                ensureWalkViewport(*active_movement_viewport);
+                const auto up = camera.navigationUp();
+                const auto movement = input::NavigationMovement::fromKeys(
+                    keys_active && keys_movement_[0], keys_active && keys_movement_[2],
+                    keys_active && keys_movement_[1], keys_active && keys_movement_[3],
+                    false, false);
+                const auto velocity = camera.walkVelocity(movement, walk_settings.speed);
+                core::advanceWalk(walk_state_, walk_settings, up, velocity, delta_time, walkQuery());
+                const auto delta = walk_state_.presentation - camera.t;
+                camera.t += delta;
+                camera.pivot += delta;
+                if (glm::length(delta) > 0)
+                    publishCameraMove(active_movement_viewport);
+            } catch (const std::exception& e) {
+                walk_error = core::localizedCollisionError(e);
+                LOG_ERROR("Walk stopped: {}", e.what());
+                setCameraNavigationMode(CameraNavigationMode::Orbit);
+            }
+        } else if (camera_navigation_mode_ == CameraNavigationMode::Drone) {
             // The drone must keep integrating with no keys held: braking,
             // leveling and mouse-look smoothing all settle through
             // advanceDrone until hasDroneMotion() reaches false.
@@ -2786,15 +3778,41 @@ namespace lfs::vis {
         } else {
             auto* const movement_viewport = keys_active ? active_movement_viewport : wasdMomentumViewport();
             if (movement_viewport && (keys_active || movement_viewport->camera.hasWasdMomentum())) {
-                movement_viewport->camera.advanceWasd(
-                    delta_time,
-                    keys_active && keys_movement_[0],
-                    keys_active && keys_movement_[2],
-                    keys_active && keys_movement_[1],
-                    keys_active && keys_movement_[3],
-                    keys_active && keys_movement_[4],
-                    keys_active && keys_movement_[5],
-                    movement_speed_bonus);
+                const bool move_forward = keys_active && keys_movement_[0];
+                const bool move_backward = keys_active && keys_movement_[2];
+                const bool move_left = keys_active && keys_movement_[1];
+                const bool move_right = keys_active && keys_movement_[3];
+                const bool move_up = keys_active && keys_movement_[4];
+                const bool move_down = keys_active && keys_movement_[5];
+                auto* const rendering = services().renderingOrNull();
+                const auto settings = rendering ? std::optional(rendering->getSettings()) : std::nullopt;
+                if (rendering && settings && settings->orthographic && movement_viewport->windowSize.y > 0) {
+                    const float distance = std::max(
+                        glm::length(movement_viewport->camera.pivot - movement_viewport->camera.t), 0.01f);
+                    const float half_tan_fov = std::tan(glm::radians(
+                                                            lfs::rendering::focalLengthToVFov(settings->focal_length_mm)) *
+                                                        0.5f);
+                    const float perspective_scale =
+                        static_cast<float>(movement_viewport->windowSize.y) / (2.0f * distance * half_tan_fov);
+                    const float next_scale = movement_viewport->camera.advanceOrthographicWasd(
+                        delta_time, move_forward, move_backward, move_left, move_right, move_up, move_down,
+                        settings->ortho_scale, perspective_scale, distance, movement_speed_bonus);
+                    if (next_scale != settings->ortho_scale) {
+                        auto updated = *settings;
+                        updated.ortho_scale = next_scale;
+                        rendering->updateSettings(updated, DirtyFlag::CAMERA);
+                    }
+                } else {
+                    movement_viewport->camera.advanceWasd(
+                        delta_time,
+                        keys_active && keys_movement_[0],
+                        keys_active && keys_movement_[2],
+                        keys_active && keys_movement_[1],
+                        keys_active && keys_movement_[3],
+                        keys_active && keys_movement_[4],
+                        keys_active && keys_movement_[5],
+                        movement_speed_bonus);
+                }
 
                 onCameraMovementStart();
                 publishCameraMove(movement_viewport);
@@ -2816,6 +3834,7 @@ namespace lfs::vis {
     }
 
     void InputController::handleFileDrop(const std::vector<std::string>& paths) {
+        suspendGamepadNavigation();
         using namespace lfs::core::events;
         ui::FileDropReceived{}.emit();
 
@@ -2824,7 +3843,9 @@ namespace lfs::vis {
         std::vector<std::filesystem::path> splat_files;
         std::optional<std::filesystem::path> dataset_path;
         std::optional<std::filesystem::path> environment_map_path;
-        std::vector<std::string> unrecognized_files;
+        std::vector<std::string> skipped_files;
+        bool skipped_video_or_project = false;
+        bool has_unrecognized_files = false;
 
         if (paths.size() == 1) {
             const std::filesystem::path dropped_path = lfs::core::utf8_to_path(paths.front());
@@ -2873,6 +3894,13 @@ namespace lfs::vis {
                     return static_cast<char>(std::tolower(character));
                 });
 
+            if ((ext == ".licht" || lfs::io::video::is_supported_video_extension(ext)) &&
+                !lfs::core::native_fs::is_directory(filepath)) {
+                skipped_files.push_back(path_str);
+                skipped_video_or_project = true;
+                continue;
+            }
+
             if (ext == ".resume") {
                 cmd::ShowResumeCheckpointPopup{.checkpoint_path = filepath}.emit();
                 continue;
@@ -2914,8 +3942,9 @@ namespace lfs::vis {
                         continue;
                     }
                 }
-                unrecognized_files.push_back(lfs::core::path_to_utf8(filepath));
-            } else if (std::filesystem::is_directory(filepath)) {
+                skipped_files.push_back(path_str);
+                has_unrecognized_files = true;
+            } else if (lfs::core::native_fs::is_directory(filepath)) {
                 // Check for dataset markers
                 LOG_DEBUG("Checking directory for dataset markers: {}", lfs::core::path_to_utf8(filepath));
                 if (lfs::io::Loader::isDatasetPath(filepath)) {
@@ -2929,40 +3958,30 @@ namespace lfs::vis {
                     continue;
                 } else {
                     // Check if it's a SOG directory (WebP-based format)
-                    if (std::filesystem::exists(filepath / "meta.json") &&
-                        std::filesystem::exists(filepath / "means_l.webp")) {
+                    if (lfs::core::native_fs::exists(filepath / "meta.json") &&
+                        lfs::core::native_fs::exists(filepath / "means_l.webp")) {
                         splat_files.push_back(filepath);
                         LOG_DEBUG("Detected SOG directory: {}", lfs::core::path_to_utf8(filepath));
                     } else {
-                        unrecognized_files.push_back(lfs::core::path_to_utf8(filepath));
+                        skipped_files.push_back(path_str);
+                        has_unrecognized_files = true;
                     }
                 }
             } else {
-                unrecognized_files.push_back(lfs::core::path_to_utf8(filepath));
+                skipped_files.push_back(path_str);
+                has_unrecognized_files = true;
             }
         }
 
         // Load splat and mesh files supported by the generic loader path.
-        if (!splat_files.empty() && viewer_ &&
-            viewer_->loadFileWipeWouldNeedConfirmation(
-                false, false, false)) {
-            cmd::ShowLoadFileConfirmation{
-                .paths = splat_files,
-                .is_dataset = false,
-                .replace = false,
-                .user_batch = splat_files.size() > 1}
+        // The loading service owns admission and confirmation so later drops
+        // cannot open a separate confirmation ahead of its pending queue.
+        if (!splat_files.empty()) {
+            cmd::LoadFile{.path = splat_files.front(),
+                          .is_dataset = false,
+                          .paths = splat_files,
+                          .user_batch = true}
                 .emit();
-            LOG_INFO(
-                "Requesting confirmation before loading {} dropped splat/mesh file(s)",
-                splat_files.size());
-        } else {
-            if (!splat_files.empty()) {
-                cmd::LoadFile{.path = splat_files.front(),
-                              .is_dataset = false,
-                              .paths = splat_files,
-                              .user_batch = splat_files.size() > 1}
-                    .emit();
-            }
         }
 
         if (dataset_path) {
@@ -2974,12 +3993,18 @@ namespace lfs::vis {
             applyDroppedEnvironmentMap(*environment_map_path);
         }
 
-        if (!unrecognized_files.empty() && splat_files.empty() && !dataset_path && !environment_map_path) {
-            const std::string supported_formats = std::format(
-                "Supported formats: .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, or dataset directories",
-                lfs::io::video::supported_video_extensions_display());
-            LOG_DEBUG("Dropped {} unrecognized file(s)", unrecognized_files.size());
-            state::FileDropFailed{.files = unrecognized_files, .error = supported_formats}.emit();
+        if (!skipped_files.empty()) {
+            std::string reason;
+            if (skipped_video_or_project)
+                reason = LOC("file_drop.drop_video_project_separately");
+            if (has_unrecognized_files) {
+                if (!reason.empty())
+                    reason += "\n\n";
+                reason += LOCF("file_drop.supported_formats_detail",
+                               lfs::io::video::supported_video_extensions_display());
+            }
+            LOG_DEBUG("Dropped {} file(s) that were not opened", skipped_files.size());
+            state::FileDropFailed{.files = skipped_files, .error = std::move(reason)}.emit();
         }
     }
 
@@ -3065,11 +4090,9 @@ namespace lfs::vis {
                 const float distance_to_pivot = glm::length(target_viewport.camera.pivot - target_viewport.camera.t);
                 const float half_tan_fov = std::tan(glm::radians(fov_y_deg) * 0.5f);
                 const float viewport_height = static_cast<float>(viewport().windowSize.y);
-                constexpr float MIN_SCALE = 1.0f;
-                constexpr float MAX_SCALE = 10000.0f;
                 settings.ortho_scale = std::clamp(
                     viewport_height / (2.0f * distance_to_pivot * half_tan_fov),
-                    MIN_SCALE, MAX_SCALE);
+                    lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
                 rm->updateSettings(settings);
             }
         }
@@ -3156,14 +4179,19 @@ namespace lfs::vis {
         glm::vec3 total_max(std::numeric_limits<float>::lowest());
         bool has_bounds = false;
 
+        // Frame the trimmed splat and point-cloud boxes: a few far floaters would
+        // otherwise park the camera beyond the zoom-out limit, where only zooming
+        // in still works.
         if (selected.empty()) {
-            has_bounds = computeWholeSceneBounds(total_min, total_max);
+            has_bounds = computeWholeSceneBounds(total_min, total_max, /*use_percentile=*/true);
         } else {
             for (const auto& name : selected) {
                 if (const auto* node = scene.getNode(name))
-                    expandNodeWorldBounds(scene, *node, total_min, total_max);
+                    expandVisibleNodeWorldBounds(scene, *node, total_min, total_max, /*use_percentile=*/true);
             }
             has_bounds = total_min.x <= total_max.x;
+            if (!has_bounds)
+                has_bounds = computeWholeSceneBounds(total_min, total_max, /*use_percentile=*/true);
         }
 
         if (has_bounds) {
@@ -3176,8 +4204,8 @@ namespace lfs::vis {
         return false;
     }
 
-    // Whole-scene world AABB, skipping container nodes that carry no geometry.
-    // use_percentile yields the trimmed (outlier-excluding) box.
+    // World AABB of the visible scene, skipping container nodes that carry no
+    // geometry. use_percentile yields the trimmed (outlier-excluding) box.
     bool InputController::computeWholeSceneBounds(glm::vec3& out_min, glm::vec3& out_max,
                                                   const bool use_percentile) const {
         if (!tool_context_)
@@ -3191,10 +4219,7 @@ namespace lfs::vis {
         out_max = glm::vec3(std::numeric_limits<float>::lowest());
 
         for (const auto* node : scene.getNodes()) {
-            if (node->type == core::NodeType::GROUP || node->type == core::NodeType::PLY_SEQUENCE ||
-                node->type == core::NodeType::DATASET ||
-                node->type == core::NodeType::CAMERA_GROUP ||
-                node->type == core::NodeType::IMAGE_GROUP)
+            if (isGeometryContainer(*node) || !scene.isNodeEffectivelyVisible(node->id))
                 continue;
             expandNodeWorldBounds(scene, *node, out_min, out_max, use_percentile);
         }
@@ -3249,10 +4274,34 @@ namespace lfs::vis {
     }
 
     void InputController::handleResetCameraHome(Viewport& target_viewport) {
-        target_viewport.camera.resetToHome();
-        if (auto* const rendering = services().renderingOrNull())
+        auto* const rendering = services().renderingOrNull();
+        resetViewportToHome(target_viewport, rendering, views_.viewId(target_viewport));
+        if (rendering)
             rendering->markCameraCut(views_.viewId(target_viewport));
         publishCameraMove(&target_viewport);
+    }
+
+    void InputController::goHome() {
+        handleResetCameraHome(activeKeyboardViewport());
+        if (auto* const viewer = lfs::python::get_visualizer())
+            viewer->projectMarkSessionChapterCommitted("VIEW");
+    }
+
+    void InputController::setHome() {
+        auto& target = activeKeyboardViewport();
+        target.camera.saveHomePosition();
+        publishCameraMove(&target);
+        if (auto* const viewer = lfs::python::get_visualizer())
+            viewer->projectMarkSessionChapterCommitted("VIEW");
+    }
+
+    void InputController::resetHome() {
+        auto& target = activeKeyboardViewport();
+        target.camera.resetHomePosition();
+        handleResetCameraHome(target);
+        if (auto* const viewer = lfs::python::get_visualizer()) {
+            viewer->projectMarkSessionChapterCommitted("VIEW");
+        }
     }
 
     // Helpers
@@ -3322,14 +4371,14 @@ namespace lfs::vis {
             return false;
         }
 
+        // Navigation keys work while a panel holds keyboard focus, like F and
+        // Home. Text fields and modals keep them.
         if (input_router_) {
-            return input_router_->isViewportKeyboardFocused() &&
-                   !input_router_->isTextInputActive() &&
-                   !input_router_->isModalOpen();
+            return !input_router_->isTextInputActive() && !input_router_->isModalOpen();
         }
 
         const auto& focus = gui::guiFocusState();
-        if (focus.want_text_input || focus.want_capture_keyboard)
+        if (focus.want_text_input)
             return false;
 
         return !focus.any_item_active;
@@ -3410,7 +4459,7 @@ namespace lfs::vis {
         drag_button_ = button;
     }
 
-    void InputController::clearViewportDragState() {
+    void InputController::clearViewportDragState(const bool restore_look_pointer) {
         const bool was_camera_drag =
             drag_mode_ == DragMode::Orbit ||
             drag_mode_ == DragMode::Pan ||
@@ -3441,10 +4490,80 @@ namespace lfs::vis {
         press_selected_camera_frustum_ = false;
         pressed_camera_frustum_id_ = -1;
         pressed_camera_frustum_modifiers_ = input::MODIFIER_NONE;
+        syncLookPointerLock(restore_look_pointer);
 
         if (was_camera_drag) {
             onCameraMovementEnd();
         }
+    }
+
+    void InputController::lockLookPointer(const double x, const double y) {
+        look_pos_ = {x, y};
+        if (!window_ || look_pointer_restore_ || !SDL_SetWindowRelativeMouseMode(window_, true))
+            return;
+        look_pointer_restore_ =
+            glm::vec2(static_cast<float>(x), static_cast<float>(y)) / input::windowPixelScale(window_);
+    }
+
+    bool InputController::isValueDragActive() const {
+        return value_drag_restore_.has_value();
+    }
+
+    bool InputController::beginValueDrag() {
+        if (value_drag_restore_)
+            return true;
+        if (!window_ || look_pointer_restore_)
+            return false;
+        glm::vec2 pointer;
+        SDL_GetMouseState(&pointer.x, &pointer.y);
+        if (!SDL_SetWindowRelativeMouseMode(window_, true))
+            return false;
+        value_drag_restore_ = pointer;
+        value_drag_pin_ = pointer;
+        value_drag_dx_ = 0.0f;
+        value_drag_cancelled_ = false;
+        return true;
+    }
+
+    float InputController::takeValueDragDelta() {
+        return std::exchange(value_drag_dx_, 0.0f);
+    }
+
+    std::optional<glm::vec2> InputController::takeValueDragPin() {
+        if (value_drag_restore_)
+            return value_drag_pin_;
+        return std::exchange(value_drag_pin_, std::nullopt);
+    }
+
+    void InputController::endValueDrag() {
+        releaseValueDrag(true);
+    }
+
+    void InputController::cancelValueDrag(const bool restore_pointer) {
+        if (!value_drag_restore_)
+            return;
+        value_drag_cancelled_ = true;
+        releaseValueDrag(restore_pointer);
+    }
+
+    void InputController::releaseValueDrag(const bool restore_pointer) {
+        if (!value_drag_restore_)
+            return;
+        SDL_SetWindowRelativeMouseMode(window_, false);
+        if (restore_pointer)
+            SDL_WarpMouseInWindow(window_, value_drag_restore_->x, value_drag_restore_->y);
+        value_drag_restore_.reset();
+        if (auto* rendering = services().renderingOrNull())
+            rendering->markDirty(DirtyFlag::OVERLAY, FrameReason::Input, "value_drag");
+    }
+
+    void InputController::syncLookPointerLock(const bool restore_position) {
+        if (!look_pointer_restore_ || drag_mode_ == DragMode::Rotate)
+            return;
+        SDL_SetWindowRelativeMouseMode(window_, false);
+        if (restore_position)
+            SDL_WarpMouseInWindow(window_, look_pointer_restore_->x, look_pointer_restore_->y);
+        look_pointer_restore_.reset();
     }
 
     void InputController::clearWasdMomentumViewport() {
@@ -3589,6 +4708,9 @@ namespace lfs::vis {
             [this, camera_name, hovered_camera_uid, image_path](std::string_view action) {
                 if (action == "go_to_camera") {
                     cmd::GoToCamView{.cam_id = hovered_camera_uid}.emit();
+                    if (auto* const viewer = lfs::python::get_visualizer()) {
+                        viewer->projectMarkSessionChapterCommitted("VIEW");
+                    }
                     return;
                 }
                 if (action == "go_to_image") {
@@ -3597,6 +4719,9 @@ namespace lfs::vis {
                 }
                 if (action == "open_in_gt_compare") {
                     cmd::GoToCamView{.cam_id = hovered_camera_uid}.emit();
+                    if (auto* const viewer = lfs::python::get_visualizer()) {
+                        viewer->projectMarkSessionChapterCommitted("VIEW");
+                    }
                     auto* const rm = services().renderingOrNull();
                     if (!rm || !rm->isGTComparisonActive())
                         cmd::ToggleGTComparison{}.emit();
@@ -3681,6 +4806,9 @@ namespace lfs::vis {
             .current_speed = target_viewport.camera.getWasdSpeed(),
             .max_speed = target_viewport.camera.getMaxWasdSpeed()}
             .emit();
+        if (auto* const viewer = lfs::python::get_visualizer()) {
+            viewer->projectMarkSessionChapterCommitted("VIEW");
+        }
     }
 
     void InputController::updateZoomSpeed(const bool increase) {
@@ -3690,6 +4818,9 @@ namespace lfs::vis {
             .zoom_speed = target_viewport.camera.getZoomSpeed(),
             .max_zoom_speed = target_viewport.camera.getMaxZoomSpeed()}
             .emit();
+        if (auto* const viewer = lfs::python::get_visualizer()) {
+            viewer->projectMarkSessionChapterCommitted("VIEW");
+        }
     }
 
     void InputController::publishCameraMove(
@@ -3846,11 +4977,15 @@ namespace lfs::vis {
     }
 
     input::ToolMode InputController::getCurrentToolMode() const {
+        if (vr_viewing_)
+            return input::ToolMode::VR;
         if (UnifiedToolRegistry::instance().getActiveTool() == "builtin.cropbox")
             return input::ToolMode::CROP_BOX;
         if (selection_tool_ && selection_tool_->isEnabled())
             return input::ToolMode::SELECTION;
         if (align_tool_ && align_tool_->isEnabled())
+            return input::ToolMode::ALIGN;
+        if (scale_distance_tool_ && scale_distance_tool_->isEnabled())
             return input::ToolMode::ALIGN;
         // Check GUI tool mode for transform tools
         if (services().guiOrNull()) {

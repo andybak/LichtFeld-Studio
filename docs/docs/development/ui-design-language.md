@@ -133,6 +133,47 @@ design when it does.
 | Context menu | A command list attached to an item or viewport location | Global context-menu resource or `begin_context_menu()` | Asset actions and viewport commands |
 | Viewport overlay | Contextual, low-chrome information or manipulation directly over the 3D view | `VIEWPORT_OVERLAY`; do not use it as a substitute for a settings window | Selection/gizmo overlays |
 
+### Properties area category tabs
+
+Rendering, Training, and plugins registered in `MAIN_PANEL_TAB` are tabs in a
+vertical rail at the left of a Properties area's content, below its header. The
+header keeps the editor-type control and the area buttons. The active panel
+fills the rest of the area. Inactive tabs are recessed. The active tab fills the
+rail width and opens the rail edge beside its content; the edge continues above
+and below it.
+
+Labels read bottom to top and use the translated panel label. Tab height follows
+the measured text length, and labels are centered along the tab. Rotated labels
+use pixel-aligned origins and line boxes at fractional scales. Plugin authors do
+not need special dimensions or markup. Top-level plugin tabs have a close button
+below the label; built-in tabs cannot be closed. Closing a plugin tab unloads its
+plugin, the same as Unload in the Plugin Marketplace, so all of the plugin's
+panels go away. Loading the plugin again from the Marketplace brings its tabs
+back.
+
+- Click a tab to select its panel.
+- Scroll the wheel over the rail to reach overflowing tabs. Up/down buttons
+  appear when tabs overflow and the rail is at least three tabs tall; a shorter
+  rail scrolls with the wheel alone.
+- A tab selected another way, such as a keymap action or a script, scrolls into
+  view. A tab taller than the rail shows its bottom, where its label starts.
+  Scrolling the rail yourself keeps that offset until the selected tab moves.
+- Next/Previous Sidebar Category are keymap actions under Preferences > Input.
+  Their defaults are Ctrl+Tab and Ctrl+Shift+Tab; both wrap. They apply while the
+  pointer is over a Properties area, including when its content has focus. While
+  a text field has focus, only bindings with Ctrl or Cmd and no Alt switch
+  categories; other keys type into the field.
+- The tabs take no keyboard focus of their own; use the keymap actions.
+
+The screen chrome (`screen_chrome.{rml,rcss,theme.rcss}`) draws the rail, and
+the panels draw right of `PropertiesEditor::kTabRailDp` at the current UI scale.
+`ScreenHost::syncTabRails` sizes the tabs only when the tabs, the selection, the
+area geometry, the theme, or the rail's scroll change, so idle frames do not lay
+the rail out. `test_properties_tab_rail.cpp` checks the real RmlUi geometry at
+1x, 1.25x, 1.5x, 1.75x, and 2x, including rendered glyph bounds;
+`WindowInputDispatchTest` covers clicks, the wheel, the scroll buttons, closing,
+the keymap actions, and idle frames.
+
 ### Docked panels
 
 A docked panel is part of the application's continuous workspace. It should not
@@ -170,7 +211,12 @@ the intended control geometry instead of creating another row layout per panel.
 
 Use the floating template for an independent window. It supplies the shared
 title bar, close affordance, content padding, scroll behavior, border, radius,
-and theme-driven shadow. A retained Python panel normally looks like this:
+and theme-driven shadow. Its markup includes minimize and maximize controls for
+standard floating panels; the shared host enables them from the registry's render
+request. Keep the `title-bar`, `title-text`, `minimize-btn`, `maximize-btn`, and
+`close-btn` identifiers so the host can route title-bar actions without replacing
+the panel's content or close handler. The window icons share the main window's CSS shapes
+and theme colors. A retained Python panel normally looks like this:
 
 ```python
 from pathlib import Path
@@ -282,6 +328,25 @@ view mode, sort, refresh, and scan status are separate affordances, followed by
 the content region. Preserve that hierarchy even if the toolbar is simplified
 for a narrower panel.
 
+The Histogram is a horizontal bottom panel with a compact wrapping toolbar,
+the shared Rendering scrub control for bin counts, and a labeled log-scale
+checkbox. Keep a Dock/Undock toggle in the toolbar and preserve the selected
+panel location. Range and statistic values use compact scientific notation; numeric
+range inputs and bin scrub text are centered. Shared scrubs accept Tab focus;
+Enter or Space opens numeric editing, Enter commits, Escape cancels, and Tab
+commits before moving to the next control. Use the bottom-dock title bar
+close button without adding a second close control to the toolbar. Keep field
+descriptions in tooltips,
+editable bounds beside the chart, and summary statistics in a flat strip below
+it. Keep a readable minimum chart height and scroll the content area when
+the panel is too short. Controls and statistics remain outside that scroll area.
+Comparison axes need only a compact numeric gutter; the field selectors already
+identify both axes. Size closed selectors to the active label,
+while their popup menus retain enough width for the longer localized options.
+Bar fills use a constant semantic color and opacity; only 2D cell intensity
+encodes density. Cache heatmap geometry, density, and tooltip records separately
+from selection flags so dragging does not rebuild the entire heatmap.
+
 #### Sections and settings
 
 Use `.section-header` with `.text-accent`, a `.section-arrow`, and a matching
@@ -386,6 +451,17 @@ Before calling a window or panel complete, verify:
       in `on_unmount`/the native equivalent.
 
 ## Reference resources
+
+### Image inspection
+
+- At 100%, one source pixel occupies one physical screen pixel, independently
+  of UI density.
+- Fit reports its actual zoom percentage.
+- Picking a color does not change settings. Applying it to a background is an
+  explicit action.
+- Disabled actions keep their explanation accessible while rejecting activation.
+
+### Component references
 
 Use these files when implementing or reviewing a surface:
 

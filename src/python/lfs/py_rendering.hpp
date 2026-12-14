@@ -48,7 +48,8 @@ namespace lfs::python {
     [[nodiscard]] std::optional<PyCameraState> get_camera();
     void set_camera(const std::tuple<float, float, float>& eye,
                     const std::tuple<float, float, float>& target,
-                    const std::tuple<float, float, float>& up);
+                    const std::tuple<float, float, float>& up,
+                    const std::string& panel);
     void set_camera_fov(float fov_degrees);
 
     [[nodiscard]] std::optional<PyViewportRender> get_viewport_render();
@@ -91,9 +92,8 @@ namespace lfs::python {
         [[nodiscard]] const std::string& property_group() const { return prop_.group_id(); }
         [[nodiscard]] nb::object get(const std::string& name) const { return prop_.getattr(name); }
         void set(const std::string& name, nb::object value);
-        [[nodiscard]] nb::dict prop_info(const std::string& name) const {
-            return prop_.prop_info(name);
-        }
+        void _set_without_session_dirty(const std::string& name, nb::object value);
+        [[nodiscard]] nb::dict prop_info(const std::string& name) const;
         [[nodiscard]] nb::object prop_getattr(const std::string& name) const {
             return prop_.getattr(name);
         }
@@ -130,6 +130,7 @@ namespace lfs::python {
         PyRenderSettings& operator=(const PyRenderSettings&) = delete;
 
     private:
+        void set_impl(const std::string& name, nb::object value, bool mark_session_dirty);
         vis::RenderSettingsProxy settings_;
         PyProp<vis::RenderSettingsProxy> prop_;
     };

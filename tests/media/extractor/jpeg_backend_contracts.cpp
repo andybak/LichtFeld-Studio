@@ -18,7 +18,9 @@ namespace {
     public:
         std::size_t capacity() const noexcept override { return slots.size(); }
         bool canConvertHardware() const noexcept override { return false; }
-        void convertHardware(const lfs::media::detail::CudaVideoFrame&, std::uint8_t*) override { throw std::runtime_error("unexpected hardware frame"); }
+        void convertHardware(const lfs::media::detail::CudaVideoFrame&) override { throw std::runtime_error("unexpected hardware frame"); }
+        std::optional<double> scoreHardware(lfs::io::SharpnessAlgorithm) override { return std::nullopt; }
+        void readHardware(std::uint8_t*) override { throw std::logic_error("unexpected hardware frame"); }
         void finishHardware() override {}
         void* queueHardware(std::size_t) override { throw std::runtime_error("unexpected hardware queue"); }
         void* queueHost(std::size_t i, const std::uint8_t*) override { return &slots.at(i); }
@@ -31,6 +33,8 @@ namespace {
                 result.pop_back();
             if (mode == "empty")
                 result.back().clear();
+            if (mode == "metadata-bad-app0")
+                result[0] = {0xff, 0xd8, 0xff, 0xe0, 0xff, 0xff, 0xff, 0xd9};
             return result;
         }
     };
@@ -61,6 +65,30 @@ nlohmann::json runJpegBackendContracts(const nlohmann::json& request) {
     files.files.output_directory = core::utf8_to_path(request.at("output").get<std::string>());
     files.files.filename_pattern = "frame_%03d";
     files.files.format = media::FrameFileFormat::JPEG;
+    files.files.embed_source_metadata = request.value("embed_metadata", mode == "metadata-bad-app0");
+    files.resume = request.value("resume", false);
+    if (request.contains("srt_path")) {
+        auto catalog = media::MediaIngest::sourceSrtMetadata(core::utf8_to_path(request.at("srt_path").get<std::string>()));
+        if (!catalog)
+            throw std::runtime_error(std::string(catalog.error().detail()));
+        files.files.srt_metadata = media::SrtFrameMetadata{std::move(*catalog), request.at("srt_offset_ms").get<std::int64_t>()};
+    }
+    if (request.contains("dji_metadata_stream")) {
+        media::ProbeOptions options;
+        options.depth = media::ProbeDepth::Headers;
+        options.timed_metadata_stream = request.at("dji_metadata_stream").get<int>();
+        auto observed = media::MediaProbe::inspect(input.input, options);
+        if (!observed)
+            throw std::runtime_error(std::string(observed.error().detail()));
+        auto binding = media::DjiFrameMetadata::create(*observed->timed_metadata);
+        if (!binding)
+            throw std::runtime_error(std::string(binding.error().detail()));
+        files.files.dji_metadata = std::move(*binding);
+    }
+    files.files.image_output.overwrite = request.value("overwrite", true);
+    files.write_source_metadata_sidecars = request.value("write_sidecars", false);
+    if (request.value("cancel_after_cleanup", false))
+        input.cancelled = [&] { return !std::filesystem::exists(files.files.output_directory / "frame_001.jpg.xmp"); };
     media::MemoryFrameSink memory;
     auto result = mode == "memory" ? media::MediaIngest::extract(input, memory) : media::MediaIngest::extractFiles(input, files);
     std::uint64_t accepted = result ? result->frames_accepted : 0;

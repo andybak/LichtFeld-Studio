@@ -3,6 +3,8 @@
 #include "core/path_utils.hpp"
 #include "media/video_encode_session.hpp"
 #include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <utility>
@@ -23,6 +25,7 @@ namespace {
         bool throwing = false;
         bool typed_exception = false;
         bool nonstandard_exception = false;
+        lfs::media::VideoEncodeBackend expected_backend = lfs::media::VideoEncodeBackend::Software;
         lfs::Result<void> write(const lfs::media::VideoEncodeTarget& target) override {
             ++calls;
             if (reenter) {
@@ -48,9 +51,9 @@ namespace {
                 require(reenter->isOpen(), "reentrant calls preserve active session");
                 reentrant_checked = true;
             }
-            require(target.backend == lfs::media::VideoEncodeBackend::Software &&
+            require(target.backend == expected_backend &&
                         target.layout == lfs::media::VideoEncodeLayout::YUV420P,
-                    "CPU producer must receive software YUV420P planes");
+                    "CPU producer must receive YUV420P planes with the actual encoder backend");
             if (throwing)
                 throw std::runtime_error("writer failure");
             if (typed_exception)
@@ -80,15 +83,36 @@ namespace {
 
 nlohmann::json runEncodeSessionContracts(const nlohmann::json& request) {
     using namespace lfs::media;
-    const auto path = lfs::core::utf8_to_path(request.at("output").get<std::string>());
+    auto path = lfs::core::utf8_to_path(request.at("output").get<std::string>());
+#ifdef __linux__
+    if (request.value("non_utf8_filename", false))
+        path = path.parent_path() / std::filesystem::path(std::string("encoded-\xff.mp4"));
+#endif
     VideoEncodeSession session;
     VideoEncodeOptions options{.width = 64, .height = 48, .framerate = 10, .crf = 18, .comment = "media session é 日本語"};
+    options.width = request.value("width", options.width);
+    options.height = request.value("height", options.height);
+    options.crf = request.value("crf", options.crf);
+    if (request.value("hevc", false))
+        options.codec = VideoEncodeCodec::HEVC;
+    if (request.value("av1", false))
+        options.codec = VideoEncodeCodec::AV1;
+    if (request.value("cuda", false))
+        options.preferred_backend = VideoEncodeBackend::Cuda;
+    if (request.value("videotoolbox", false)) {
+        options.preferred_backend = VideoEncodeBackend::VideoToolbox;
+        options.matrix = ColorMatrix::Smpte170M;
+        options.range = ColorRange::Limited;
+    }
+    options.matrix = static_cast<ColorMatrix>(request.value("matrix", static_cast<int>(options.matrix)));
+    options.range = static_cast<ColorRange>(request.value("range", static_cast<int>(options.range)));
+    options.spherical_video = request.value("spherical", false);
     Writer writer;
     require(!session.isOpen(), "new session closed");
     require(session.writeFrame(writer).error().code() == lfs::ErrorCode::FailedPrecondition && writer.calls == 0,
             "inactive write never calls producer");
     require(session.close().has_value(), "inactive close is idempotent");
-    for (int variant = 0; variant < 6; ++variant) {
+    for (int variant = 0; variant < 11; ++variant) {
         auto invalid = options;
         if (variant == 0)
             invalid.width = 0;
@@ -102,6 +126,16 @@ nlohmann::json runEncodeSessionContracts(const nlohmann::json& request) {
             invalid.crf = 52;
         if (variant == 5)
             invalid.preferred_backend = static_cast<VideoEncodeBackend>(99);
+        if (variant == 6)
+            invalid.matrix = static_cast<ColorMatrix>(999);
+        if (variant == 7)
+            invalid.range = static_cast<ColorRange>(999);
+        if (variant == 8)
+            invalid.matrix = static_cast<ColorMatrix>(3);
+        if (variant == 9)
+            invalid.matrix = static_cast<ColorMatrix>(15);
+        if (variant == 10)
+            invalid.codec = static_cast<VideoEncodeCodec>(99);
         auto result = session.open(path, invalid);
         require(!result && result.error().code() == lfs::ErrorCode::InvalidArgument,
                 "invalid options rejected before opening output");
@@ -114,6 +148,35 @@ nlohmann::json runEncodeSessionContracts(const nlohmann::json& request) {
             require(detail.find("99") != std::string_view::npos, "backend diagnostic includes rejected value");
         require(!std::filesystem::exists(path), "invalid options do not create output");
     }
+    auto no_software_hevc = options;
+    no_software_hevc.codec = VideoEncodeCodec::HEVC;
+    no_software_hevc.preferred_backend = VideoEncodeBackend::Software;
+    const auto absent = session.open(path, no_software_hevc);
+    require(!absent && absent.error().code() == lfs::ErrorCode::Unavailable &&
+                absent.error().detail().find("HEVC") != std::string_view::npos,
+            "HEVC never silently selects H264 or installs a software encoder");
+    require(!session.isOpen() && !std::filesystem::exists(path), "unavailable HEVC leaves output untouched");
+    const auto existing = path.parent_path() / "existing-output.mp4";
+    const std::string sentinel = "existing output must survive unavailable HEVC";
+    {
+        std::ofstream file(existing, std::ios::binary);
+        file << sentinel;
+    }
+    auto unavailable_native = no_software_hevc;
+    // The opposite platform's native provider is deterministically absent.
+#ifdef __APPLE__
+    unavailable_native.preferred_backend = VideoEncodeBackend::Cuda;
+#else
+    unavailable_native.preferred_backend = VideoEncodeBackend::VideoToolbox;
+#endif
+    for (const auto& unavailable_options : {no_software_hevc, unavailable_native}) {
+        const auto result = session.open(existing, unavailable_options);
+        require(!result && result.error().code() == lfs::ErrorCode::Unavailable && !session.isOpen(),
+                "unavailable native HEVC leaves session reusable");
+        std::ifstream file(existing, std::ios::binary);
+        const std::string actual((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        require(actual == sentinel, "unavailable HEVC preserves existing output bytes");
+    }
     const auto unavailable_path = path.parent_path() / "missing-parent" / "video.mp4";
     auto unavailable = session.open(unavailable_path, options);
     require(!unavailable && unavailable.error().code() == lfs::ErrorCode::Unavailable && !session.isOpen(),
@@ -121,7 +184,11 @@ nlohmann::json runEncodeSessionContracts(const nlohmann::json& request) {
     auto opened = session.open(path, options);
     if (!opened)
         throw std::runtime_error(std::string(opened.error().detail()));
-    require(session.isOpen() && session.backend() == VideoEncodeBackend::Software, "software session open");
+    require(session.isOpen(), "session open");
+    const auto backend = session.backend();
+    if (!request.value("videotoolbox", false) || options.codec == VideoEncodeCodec::AV1)
+        require(backend == VideoEncodeBackend::Software, "software session open");
+    writer.expected_backend = backend;
     require(session.open(path, options).error().code() == lfs::ErrorCode::FailedPrecondition, "overlapping open rejected");
     writer.reenter = &session;
     writer.options = &options;
@@ -149,8 +216,10 @@ nlohmann::json runEncodeSessionContracts(const nlohmann::json& request) {
     writer.reenter = &destination;
     writer.options = &options;
     writer.path = path;
-    for (int frame = 0; frame < 4; ++frame) {
-        writer.luma = 32 + frame * 32;
+    const int frames = request.value("frames", 4);
+    require(frames > 0 && frames <= 40, "bounded contract frame count");
+    for (int frame = 0; frame < frames; ++frame) {
+        writer.luma = 32 + (frame % 4) * 32;
         auto result = destination.writeFrame(writer);
         if (!result)
             throw std::runtime_error(std::string(result.error().detail()));
@@ -158,5 +227,26 @@ nlohmann::json runEncodeSessionContracts(const nlohmann::json& request) {
     require(writer.reentrant_checked, "callback reentrancy exercised");
     require(destination.close().has_value() && !destination.isOpen() && destination.close().has_value(), "flush and repeat close");
     require(destination.writeFrame(writer).error().code() == lfs::ErrorCode::FailedPrecondition, "write after close rejected");
-    return {{"success", true}, {"frames", 4}, {"writer_calls", writer.calls}, {"comment", options.comment}};
+    nlohmann::json report{{"success", true}, {"frames", frames}, {"writer_calls", writer.calls}, {"comment", options.comment}, {"backend", static_cast<int>(backend)}};
+#ifdef __linux__
+    if (request.value("non_utf8_filename", false)) {
+        require(std::filesystem::is_regular_file(path), "encoder writes the exact native filename");
+    }
+#endif
+    if (request.value("verify_apple_recovery", false)) {
+        require(backend == VideoEncodeBackend::VideoToolboxSoftware, "8K must use Apple's software encoder");
+        auto small = options;
+        small.width = 64;
+        small.height = 48;
+        const auto recovery_path = path.parent_path() / "apple-recovery.mp4";
+        require(destination.open(recovery_path, small).has_value(), "same session reopens at a hardware-supported extent");
+        require(destination.backend() == VideoEncodeBackend::VideoToolbox, "same session returns to Apple hardware after fallback");
+        Writer recovery_writer;
+        recovery_writer.expected_backend = VideoEncodeBackend::VideoToolbox;
+        require(destination.writeFrame(recovery_writer).has_value(), "recovered hardware session accepts a frame");
+        require(destination.close().has_value(), "recovered hardware session flushes");
+        report["recovery_backend"] = static_cast<int>(VideoEncodeBackend::VideoToolbox);
+        report["recovery_output"] = lfs::core::path_to_utf8(recovery_path);
+    }
+    return report;
 }

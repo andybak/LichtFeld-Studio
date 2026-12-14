@@ -17,6 +17,34 @@ namespace lfs::rendering {
         ThreeDgut = 3,
     };
 
+    enum class GaussianTransparencyMode : int {
+        AlphaBlend = 0,
+        Stochastic = 1,
+        SteadySplats = 2,
+    };
+
+    inline constexpr int DEFAULT_STOCHASTIC_REFINEMENT_FRAMES = 16;
+
+    inline bool isGaussianTransparencyModeId(const std::string_view id) {
+        return id == "alpha_blend" || id == "stochastic" || id == "steady_splats";
+    }
+
+    inline std::string_view gaussianTransparencyModeId(const GaussianTransparencyMode mode) {
+        switch (mode) {
+        case GaussianTransparencyMode::Stochastic: return "stochastic";
+        case GaussianTransparencyMode::SteadySplats: return "steady_splats";
+        default: return "alpha_blend";
+        }
+    }
+
+    inline GaussianTransparencyMode gaussianTransparencyModeFromId(const std::string_view id) {
+        if (id == "stochastic")
+            return GaussianTransparencyMode::Stochastic;
+        if (id == "steady_splats")
+            return GaussianTransparencyMode::SteadySplats;
+        return GaussianTransparencyMode::AlphaBlend;
+    }
+
     enum class DepthVisualizationMode : int {
         Palette = 0,
         Grayscale = 1,
@@ -74,6 +102,10 @@ namespace lfs::rendering {
     constexpr float MAX_FOCAL_LENGTH_MM = 200.0f;
     constexpr float DEFAULT_FOCAL_LENGTH_MM = 35.0f;
 
+    // Orthographic scale is screen pixels per world unit. The minimum must let
+    // kilometre-scale scenes fit a viewport, so it sits well below 1.
+    constexpr float MIN_ORTHO_SCALE = 1.0e-3f;
+    constexpr float MAX_ORTHO_SCALE = 10000.0f;
     constexpr float DEFAULT_ORTHO_SCALE = 100.0f;
 
     struct CameraIntrinsics {

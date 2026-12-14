@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include <functional>
 
 #include "lfs/training/ops/domain_types.hpp"
 #include "lfs/training/ops/types.hpp"
@@ -75,11 +76,14 @@ namespace lfs::gpu_ops {
         float screen_share_limit = 0.f;
         float screen_share_penalty = 0.f;
         bool enabled = false;
+        // When valid, backward adds this group's raw gradient into it, laid out like the
+        // optimizer gradient, and leaves the parameter and its moments untouched.
+        Tensor gradient;
     };
 
     // A successful backward schedules exactly one update of every enabled Adam
     // binding, including its moment and bound updates and the requested
-    // regularization and sparsity contributions. Those writes are ordered
+    // regularization contributions. Those writes are ordered
     // before later dependent work. The trainer does its existing bookkeeping
     // once and does not run another parameter update. CUDA performs the update
     // inside backward with the fused kernels. Another backend may compute
@@ -88,7 +92,6 @@ namespace lfs::gpu_ops {
     struct BackwardAdam {
         std::array<BackwardAdamParam, 6> groups;
         Out scale_reg_loss, opacity_reg_loss;
-        In sparsity_sigmoid, sparsity_z, sparsity_u;
 
         float beta1 = 0.9f;
         float beta2 = 0.999f;
@@ -96,8 +99,6 @@ namespace lfs::gpu_ops {
         float scale_reg_weight = 0.f;
         float flatten_reg_weight = 0.f;
         float opacity_reg_weight = 0.f;
-        float sparsity_rho = 0.f;
-        float sparsity_grad_loss = 0.f;
         bool per_splat_mean_step = false;
         float mean_step_median_extent = 0.f;
         Tensor mean_step_far_mask;
@@ -107,6 +108,21 @@ namespace lfs::gpu_ops {
         float dc_reg_weight = 0.f;
         float sh_rest_reg_weight = 0.f;
         Tensor rendered_count, erank_reg_loss, dc_reg_loss, sh_rest_reg_loss;
+        // Optional per-splat [N] float32 outputs: summed and peak per-pixel blend weight.
+        Tensor impact_sum, impact_peak;
+        Tensor blend_peak;
+        bool reg_rendered_only = false;
+        // SteadySplats color variance loss against the expected splat color, off at
+        // weight 0. The saved forward image must retain the raw render until backward.
+        // color_variance_loss is an optional
+        // caller-zeroed float32 scalar that receives the weighted loss, and
+        // color_variance_pixel_weight optional float32 [H, W] pixel weights (the crop box
+        // ROI). Only backends whose FastRasterOps::color_variance is set accept it.
+        float color_variance_weight = 0.f;
+        Tensor color_variance_loss, color_variance_pixel_weight;
+        Tensor grad_w2c, grad_cam_position;
+        Tensor ray_depth_state;
+        float ray_depth_lr = 0.f, ray_depth_mean_lr = 0.f;
     };
 
     struct RasterResult {
@@ -127,6 +143,9 @@ namespace lfs::gpu_ops {
 
     struct FastRasterOps {
         State (*create)();
+        // The backward implements BackwardAdam::color_variance_weight.
+        bool color_variance = false;
+        bool camera_gradient = false;
 
         RasterResult (*forward)(
             FastSaved&, const SplatInputs&, In view, In camera_position,
@@ -155,6 +174,12 @@ namespace lfs::gpu_ops {
         void (*set_deferred_count)(FastSaved&, bool) = nullptr;
         RasterResult (*resolve_deferred_count)(FastSaved&, bool wait) = nullptr;
         void (*set_instance_capacity_for_testing)(FastSaved&, uint32_t) = nullptr;
+
+        // Adds the live forward frame's POPSpa removal energy, the sum over pixels of
+        // |T * alpha * (color - color behind)|^2, into scores ([N, 8], the PopspaOps
+        // encoding). The frame stays live; backward or release still follows.
+        void (*pop_scores)(const FastSaved&, In bg_color, In bg_image, Out scores) = nullptr;
+        StepScratchAllocator (*begin_loss_phase)(FastSaved&) = nullptr;
     };
 
 } // namespace lfs::gpu_ops

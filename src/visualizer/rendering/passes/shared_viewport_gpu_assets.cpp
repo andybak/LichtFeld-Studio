@@ -14,6 +14,7 @@
 #include "core/tensor.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "internal/resource_paths.hpp"
+#include "rendering/vulkan_buffer_copy.hpp"
 #include "rendering/vulkan_wait.hpp"
 #include "window/vulkan_barrier2.hpp"
 #include "window/vulkan_result.hpp"
@@ -788,6 +789,9 @@ namespace lfs::vis {
         ubo.roughness_flags[2] = has_normal ? 1.0f : 0.0f;
         ubo.roughness_flags[3] = has_mr ? 1.0f : 0.0f;
         ubo.vertex_color_flags[0] = has_vc ? 1.0f : 0.0f;
+        ubo.vertex_color_flags[1] = mat.alpha_mode == lfs::core::AlphaMode::Mask ? 1.0f : 0.0f;
+        ubo.vertex_color_flags[2] = mat.alpha_cutoff;
+        out.binding.alpha_mode = mat.alpha_mode;
         std::memcpy(out.binding.uniform.data(), &ubo, sizeof(ubo));
         const auto pick_view = [&](const GpuTexture& t) {
             return t.view != VK_NULL_HANDLE ? t.view : white_pixel.view;
@@ -987,12 +991,10 @@ namespace lfs::vis {
             destroyMesh(gpu);
             return false;
         }
-        VkBufferCopy vertex_copy{};
-        vertex_copy.size = static_cast<VkDeviceSize>(vbytes);
-        VkBufferCopy index_copy{};
-        index_copy.size = static_cast<VkDeviceSize>(ibytes);
-        vkCmdCopyBuffer(upload_commands, vertex_staging, gpu.vertex_buffer, 1, &vertex_copy);
-        vkCmdCopyBuffer(upload_commands, index_staging, gpu.index_buffer, 1, &index_copy);
+        lfs::rendering::copy_buffer_in_pieces(upload_commands, vertex_staging, gpu.vertex_buffer,
+                                              static_cast<VkDeviceSize>(vbytes));
+        lfs::rendering::copy_buffer_in_pieces(upload_commands, index_staging, gpu.index_buffer,
+                                              static_cast<VkDeviceSize>(ibytes));
         std::array<VkBufferMemoryBarrier2, 2> barriers{};
         for (auto& barrier : barriers) {
             barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
@@ -1046,12 +1048,20 @@ namespace lfs::vis {
         if (!mesh.submeshes.empty()) {
             gpu.submeshes.reserve(mesh.submeshes.size());
             for (const auto& sm : mesh.submeshes) {
+                glm::vec3 submesh_min(std::numeric_limits<float>::max());
+                glm::vec3 submesh_max(std::numeric_limits<float>::lowest());
+                for (std::size_t index = sm.start_index; index < sm.start_index + sm.index_count; ++index) {
+                    const auto vertex_index = static_cast<std::size_t>(idx[index]);
+                    const glm::vec3 position(pos[vertex_index * 3], pos[vertex_index * 3 + 1], pos[vertex_index * 3 + 2]);
+                    submesh_min = glm::min(submesh_min, position);
+                    submesh_max = glm::max(submesh_max, position);
+                }
                 gpu.submeshes.push_back({static_cast<std::uint32_t>(sm.start_index),
                                          static_cast<std::uint32_t>(sm.index_count),
-                                         sm.material_index});
+                                         sm.material_index, (submesh_min + submesh_max) * 0.5f});
             }
         } else {
-            gpu.submeshes.push_back({0, gpu.total_index_count, 0});
+            gpu.submeshes.push_back({0, gpu.total_index_count, 0, (aabb_min + aabb_max) * 0.5f});
         }
         gpu.aabb_min = aabb_min;
         gpu.aabb_max = aabb_max;
@@ -1065,7 +1075,7 @@ namespace lfs::vis {
         gpu.draw.submeshes.clear();
         gpu.draw.submeshes.reserve(gpu.submeshes.size());
         for (const auto& sm : gpu.submeshes) {
-            gpu.draw.submeshes.push_back({sm.start_index, sm.index_count, sm.material_index});
+            gpu.draw.submeshes.push_back({sm.start_index, sm.index_count, sm.material_index, sm.local_center});
         }
         gpu.draw.materials.clear();
         gpu.draw.materials.reserve(gpu.materials.size());
@@ -1458,23 +1468,23 @@ namespace lfs::vis {
     }
 
     void SharedViewportGpuAssets::Impl::prepareEnvironment(const VulkanEnvironmentParams& params) {
-        if (!params.enabled || params.map_path.empty()) {
+        if (!params.enabled || !params.map_path || params.map_path->empty()) {
             retireEnvironmentImages(false);
             return;
         }
         environment_last_enabled_epoch = epoch;
-        if (environment_load_failed && params.map_path == environment_failed_path) {
+        if (environment_load_failed && *params.map_path == environment_failed_path) {
             return;
         }
         if (hasLiveEnvironmentTexture() &&
-            environment_images[live_environment_index].path == params.map_path) {
+            environment_images[live_environment_index].path == *params.map_path) {
             environment_images[live_environment_index].last_used_epoch = epoch;
             environment_images[live_environment_index].retire_after_epoch = 0;
             retireEnvironmentImages(false);
             return;
         }
         for (std::size_t i = 0; i < environment_images.size(); ++i) {
-            if (environment_images[i].path == params.map_path &&
+            if (environment_images[i].path == *params.map_path &&
                 environment_images[i].view != VK_NULL_HANDLE) {
                 if (hasLiveEnvironmentTexture() && live_environment_index != i) {
                     environment_images[live_environment_index].retire_after_epoch = epoch;
@@ -1488,9 +1498,9 @@ namespace lfs::vis {
                 return;
             }
         }
-        const bool ok = loadEnvironmentFromPath(params.map_path);
+        const bool ok = loadEnvironmentFromPath(*params.map_path);
         environment_load_failed = !ok;
-        environment_failed_path = ok ? std::filesystem::path{} : params.map_path;
+        environment_failed_path = ok ? std::filesystem::path{} : *params.map_path;
         retireEnvironmentImages(false);
     }
 

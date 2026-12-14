@@ -58,6 +58,7 @@ namespace lfs::vis {
     class LFS_VIS_API GraphicsContext {
     public:
         virtual ~GraphicsContext() = default;
+        virtual void setAuxiliaryWindow(bool auxiliary) { (void)auxiliary; }
 
         virtual bool initialize(SDL_Window* window, int framebuffer_width,
                                 int framebuffer_height) = 0;
@@ -85,6 +86,12 @@ namespace lfs::vis {
         [[nodiscard]] virtual bool presentBootstrapFrame(float r, float g, float b, float a) = 0;
         [[nodiscard]] virtual bool hasActiveFrame() const noexcept = 0;
         [[nodiscard]] virtual lfs::Result<WindowCapture> captureFinalFrameRgba() = 0;
+        [[nodiscard]] virtual lfs::Result<WindowCapture> captureSceneRgba() {
+            return captureFinalFrameRgba();
+        }
+        virtual void cancelSceneCaptureRequest() noexcept {}
+        // Keep the frame's scene composite, before overlays, for captureSceneRgba().
+        virtual void snapshotSceneCapture(const GraphicsFrame&) {}
 
         [[nodiscard]] virtual bool waitForNextFrameSlot() = 0;
         [[nodiscard]] virtual bool waitForSubmittedFrames() = 0;
@@ -93,6 +100,7 @@ namespace lfs::vis {
         [[nodiscard]] virtual RendererTerminalState terminalState() const noexcept = 0;
         [[nodiscard]] virtual const std::string& lastError() const noexcept = 0;
         [[nodiscard]] virtual GraphicsCapabilities capabilities() const noexcept = 0;
+        [[nodiscard]] virtual std::string deviceName() const { return {}; }
         virtual void flushPipelineCache() = 0;
         [[nodiscard]] virtual lfs::core::SplatTensorAllocator
         splatTensorAllocator(bool preserve_float_shN = false) = 0;
@@ -101,6 +109,9 @@ namespace lfs::vis {
         // keeps native tensor adoption out of WindowManager and its callers.
         virtual void connectTensorBackend() = 0;
         virtual void disconnectTensorBackend() = 0;
+        // Called only by the primary window; auxiliary contexts must not replace
+        // the application GPU identity or trainer publication policy.
+        virtual void publishPrimaryGpuState() {}
     };
 
     [[nodiscard]] LFS_VIS_API std::unique_ptr<GraphicsContext> createGraphicsContext();

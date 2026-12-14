@@ -1,6 +1,35 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+.area {
+    border-radius: @{radius.surface}dp;
+}
+
+.area-header {
+    border-top-left-radius: @{radius.surface}dp;
+    border-top-right-radius: @{radius.surface}dp;
+}
+
+.editor-switch {
+    border-radius: @{radius.control}dp;
+}
+
+.hitem {
+    border-radius: @{radius.control}dp;
+}
+
+.tab {
+    border-radius: 6dp 0 0 6dp;
+}
+
+.tab-nav {
+    border-radius: @{radius.control}dp;
+}
+
+.tab-close {
+    border-radius: @{radius.control}dp;
+}
+
 /* Theme colours of the area frames and headers. */
 
 .area {
@@ -14,7 +43,7 @@
 
 .area-header {
     background-color: @{blend(surface,background,0.35)};
-    border-bottom-color: @{alpha(border,0.4)};
+    border-bottom-color: @{border};
 }
 
 .area.view .area-header {
@@ -26,7 +55,7 @@
 }
 
 .area.view.active .area-header {
-    border-bottom-color: @{alpha(primary,0.55)};
+    border-bottom-color: @{primary};
 }
 
 .editor-switch {
@@ -80,25 +109,47 @@
     background-color: @{alpha(primary,0.32)};
 }
 
-.hitem.tab {
-    background-color: transparent;
-    border-bottom-color: transparent;
-}
-
-.hitem.tab.active {
-    background-color: @{alpha(primary,0.10)};
-    border-bottom-color: @{primary};
-}
-
-.hitem.tab.active .hitem-label {
-    color: @{text};
-}
-
 .view-label {
     color: #b8b8b8;
     font-effect: shadow(1dp 1dp #000000d0);
     background-color: #00000040;
     border-radius: @{num(size.frame_rounding)}dp;
+}
+
+.tab {
+    background-color: @{alpha(surface_bright,0.36)};
+    border-color: @{border};
+    color: @{text_dim};
+}
+
+.tab:hover {
+    background-color: @{alpha(surface_bright,0.5)};
+    color: @{text};
+}
+
+.tab.active {
+    background-color: transparent;
+    border-color: @{primary};
+    color: @{text};
+}
+
+.tab-edge {
+    background-color: @{alpha(primary,0.55)};
+}
+
+.tab-nav {
+    background-color: @{alpha(surface_bright,0.2)};
+    color: @{text_dim};
+}
+
+.tab-nav:hover {
+    background-color: @{alpha(surface_bright,0.55)};
+    color: @{text};
+}
+
+.tab-nav[disabled] {
+    background-color: transparent;
+    color: @{alpha(text_dim,0.35)};
 }
 
 .tab-close {

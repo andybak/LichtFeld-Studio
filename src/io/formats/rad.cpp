@@ -4,6 +4,7 @@
 
 #include "rad.hpp"
 #include "core/host_metrics.hpp"
+#include "core/native_fs.hpp"
 #include "core/rad_dequant_math.hpp"
 
 #include "core/bhatt_lod.hpp"
@@ -162,6 +163,13 @@ namespace lfs::io {
         constexpr const char* PROP_SH3 = "sh3";
         constexpr const char* PROP_CHILD_COUNT = "child_count";
         constexpr const char* PROP_CHILD_START = "child_start";
+
+        // Per-component properties (center0..center2, rgb0..rgb2, scales0..scales2) carry the component
+        // index as the final character of the name. Only 0..2 is a valid index.
+        inline bool is_component_suffix(const std::string& property) {
+            const char ch = property.back();
+            return ch >= '0' && ch <= '2';
+        }
 
         // ============================================================================
         // Utility Functions
@@ -384,7 +392,8 @@ namespace lfs::io {
                 strm.next_out = chunk.data();
 
                 ret = inflate(&strm, Z_NO_FLUSH);
-                if (ret == Z_STREAM_ERROR || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) {
+                // Z_BUF_ERROR (truncated input) and Z_NEED_DICT make no further progress, so they end the attempt.
+                if (ret != Z_OK && ret != Z_STREAM_END) {
                     inflateEnd(&strm);
                     return std::nullopt;
                 }
@@ -1114,7 +1123,7 @@ namespace lfs::io {
                 meta.count = j.at("count").get<uint64_t>();
                 meta.payload_bytes = j.at("payloadBytes").get<uint64_t>(); // camelCase
                 if (j.contains("maxSh"))
-                    meta.max_sh = j.at("maxSh").get<int>();
+                    meta.max_sh = std::clamp(j.at("maxSh").get<int>(), 0, 3);
                 if (j.contains("lodTree"))
                     meta.lod_tree = j.at("lodTree").get<bool>();
                 if (j.contains("splatEncoding")) {
@@ -1211,7 +1220,7 @@ namespace lfs::io {
                 meta.type = j.at("type").get<std::string>();
                 meta.count = j.at("count").get<uint64_t>();
                 if (j.contains("maxSh"))
-                    meta.max_sh = j.at("maxSh").get<int>();
+                    meta.max_sh = std::clamp(j.at("maxSh").get<int>(), 0, 3);
                 if (j.contains("lodTree"))
                     meta.lod_tree = j.at("lodTree").get<bool>();
                 if (j.contains("chunkSize"))
@@ -1740,7 +1749,8 @@ namespace lfs::io {
                         if (means != nullptr) {
                             PropertyDecoder::decode_center(prop_data.data(), means, 3, chunk_count, prop.encoding);
                         }
-                    } else if (prop.property.find(PROP_CENTER) == 0 && prop.property != PROP_CENTER && means != nullptr) {
+                    } else if (prop.property.find(PROP_CENTER) == 0 && prop.property != PROP_CENTER && means != nullptr &&
+                               is_component_suffix(prop.property)) {
                         const int comp = prop.property.back() - '0';
                         PropertyDecoder::decode_center(prop_data.data(), comp_data.data(), 1, chunk_count, prop.encoding);
                         for (std::size_t i = 0; i < chunk_count; ++i) {
@@ -1765,7 +1775,8 @@ namespace lfs::io {
                                                         prop.max_val.value_or(1.0f),
                                                         prop.base.value_or(0.0f),
                                                         prop.scale.value_or(1.0f));
-                    } else if (prop.property.find(PROP_RGB) == 0 && prop.property != PROP_RGB && sh0 != nullptr) {
+                    } else if (prop.property.find(PROP_RGB) == 0 && prop.property != PROP_RGB && sh0 != nullptr &&
+                               is_component_suffix(prop.property)) {
                         const int comp = prop.property.back() - '0';
                         PropertyDecoder::decode_rgb(prop_data.data(),
                                                     comp_data.data(),
@@ -1788,7 +1799,8 @@ namespace lfs::io {
                                                            prop.encoding,
                                                            prop.min_val.value_or(0.0f),
                                                            prop.max_val.value_or(prop.scale.value_or(1.0f)));
-                    } else if (prop.property.find(PROP_SCALES) == 0 && prop.property != PROP_SCALES && scales != nullptr) {
+                    } else if (prop.property.find(PROP_SCALES) == 0 && prop.property != PROP_SCALES && scales != nullptr &&
+                               is_component_suffix(prop.property)) {
                         const int comp = prop.property.back() - '0';
                         PropertyDecoder::decode_scales(prop_data.data(),
                                                        comp_data.data(),
@@ -3254,6 +3266,7 @@ namespace lfs::io {
             std::uint64_t chunk_table_offset = 0;
             std::uint8_t lod_opacity_encoded = 0;
             std::uint8_t complete = 0;
+            std::uint8_t reserved[6]{}; // The header is written byte for byte, so its padding must be zeros.
         };
         static_assert(sizeof(RadMetaHeader) == 96);
         static_assert(sizeof(RadMetaHeader) <= RAD_META_HEADER_BYTES);
@@ -3284,11 +3297,11 @@ namespace lfs::io {
             const std::size_t chunk_area_start) {
             RadSourceStamp stamp;
             std::error_code ec;
-            stamp.file_size = std::filesystem::file_size(rad_path, ec);
+            stamp.file_size = lfs::core::native_fs::file_size(rad_path, ec);
             if (ec) {
                 return std::unexpected(std::format("Failed to stat RAD file: {}", ec.message()));
             }
-            const auto mtime = std::filesystem::last_write_time(rad_path, ec);
+            const auto mtime = lfs::core::native_fs::last_write_time(rad_path, ec);
             if (ec) {
                 return std::unexpected(std::format("Failed to read RAD mtime: {}", ec.message()));
             }
@@ -4599,7 +4612,7 @@ namespace lfs::io {
             std::chrono::high_resolution_clock::now() - start);
 
         // Get file size
-        auto file_size = std::filesystem::file_size(options.output_path);
+        auto file_size = lfs::core::native_fs::file_size(options.output_path);
         LOG_INFO("RAD saved: {} gaussians, {:.1f} MB in {}ms",
                  splat_data.size(),
                  static_cast<double>(file_size) / (1024.0 * 1024.0),
@@ -4648,7 +4661,7 @@ namespace lfs::io {
                 meta_path_ = rad_meta_sidecar_path(rad_path);
                 {
                     std::error_code ec;
-                    const auto space = std::filesystem::space(meta_path_.parent_path(), ec);
+                    const auto space = lfs::core::native_fs::space(meta_path_.parent_path(), ec);
                     if (!ec && space.available < total_bytes + (std::uint64_t{1} << 28)) {
                         return std::unexpected(
                             std::format("not enough disk space for sidecar: need {} GB, {} GB free",
@@ -4678,7 +4691,7 @@ namespace lfs::io {
                             "failed to size sidecar temp file: {}", io_error_detail()));
                     }
                 }
-                out_.open(tmp_path_, std::ios::binary | std::ios::in | std::ios::out);
+                out_.open(lfs::core::native_fs::native_path(tmp_path_), std::ios::binary | std::ios::in | std::ios::out);
                 if (!out_.is_open()) {
                     removeTmp();
                     return std::unexpected(std::format(
@@ -4765,7 +4778,7 @@ namespace lfs::io {
                 out_.close();
 
                 std::error_code rename_ec;
-                std::filesystem::rename(tmp_path_, meta_path_, rename_ec);
+                lfs::core::native_fs::rename(tmp_path_, meta_path_, rename_ec);
                 if (rename_ec) {
                     removeTmp();
                     open_ = false;
@@ -4794,7 +4807,7 @@ namespace lfs::io {
         private:
             void removeTmp() {
                 std::error_code ec;
-                std::filesystem::remove(tmp_path_, ec);
+                lfs::core::native_fs::remove(tmp_path_, ec);
             }
 
             RadMetaHeader header_{};
@@ -5483,7 +5496,7 @@ namespace lfs::io {
         const auto meta_path = rad_meta_sidecar_path(rad_path);
         {
             std::error_code ec;
-            const auto space = std::filesystem::space(meta_path.parent_path(), ec);
+            const auto space = lfs::core::native_fs::space(meta_path.parent_path(), ec);
             if (!ec && space.available < total_bytes + (std::uint64_t{1} << 28)) {
                 return make_error(ErrorCode::WRITE_FAILURE,
                                   std::format("Not enough disk space for sidecar: need {} GB, {} GB free",
@@ -5505,7 +5518,7 @@ namespace lfs::io {
             ~TmpGuard() {
                 if (!keep) {
                     std::error_code ec;
-                    std::filesystem::remove(path, ec);
+                    lfs::core::native_fs::remove(path, ec);
                 }
             }
         } tmp_guard{.path = tmp_path};
@@ -5573,7 +5586,7 @@ namespace lfs::io {
                         record_error("Failed to open RAD file for sidecar build");
                         return;
                     }
-                    scratch.out.open(tmp_path, std::ios::binary | std::ios::in | std::ios::out);
+                    scratch.out.open(lfs::core::native_fs::native_path(tmp_path), std::ios::binary | std::ios::in | std::ios::out);
                     if (!scratch.out.is_open()) {
                         record_error(std::format("Failed to open sidecar temp file: {}", io_error_detail()));
                         return;
@@ -5686,9 +5699,12 @@ namespace lfs::io {
                 }
             });
 
+        // Close rather than flush: Windows cannot rename or remove the temp file
+        // below while a worker's handle to it is still open.
         for (auto& scratch : scratch_tls) {
             if (scratch.open_ok) {
-                scratch.out.flush();
+                scratch.out.close();
+                scratch.rad.close();
             }
         }
         if (cancelled.load()) {
@@ -5699,7 +5715,7 @@ namespace lfs::io {
         }
 
         {
-            std::fstream rmw(tmp_path, std::ios::binary | std::ios::in | std::ios::out);
+            std::fstream rmw(lfs::core::native_fs::native_path(tmp_path), std::ios::binary | std::ios::in | std::ios::out);
             if (!rmw.is_open()) {
                 return make_error(ErrorCode::WRITE_FAILURE,
                                   std::format("Failed to reopen sidecar temp file: {}", io_error_detail()),
@@ -5732,7 +5748,7 @@ namespace lfs::io {
         }
 
         std::error_code rename_ec;
-        std::filesystem::rename(tmp_path, meta_path, rename_ec);
+        lfs::core::native_fs::rename(tmp_path, meta_path, rename_ec);
         if (rename_ec) {
             // A concurrent builder may have won the race; adopt its result if
             // it validates, otherwise surface the rename failure.

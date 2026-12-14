@@ -4,6 +4,8 @@
 
 #include "gui/rmlui/rml_panel_host.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
+#include "core/path_utils.hpp"
 #include "gui/gui_input.hpp"
 #include "gui/rmlui/rml_document_utils.hpp"
 #include "gui/rmlui/rml_input_utils.hpp"
@@ -11,9 +13,13 @@
 #include "gui/rmlui/rml_theme.hpp"
 #include "gui/rmlui/rml_tooltip.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
+#include "input/sdl_coordinate_utils.hpp"
 #include "internal/resource_paths.hpp"
 #include "theme/theme.hpp"
 #include "visualizer/app_store.hpp"
+#include "visualizer/preferences.hpp"
+#include "window/window_state_utils.hpp"
+#include <SDL3/SDL.h>
 
 #include "gui/rmlui/sdl_rml_key_mapping.hpp"
 
@@ -124,12 +130,12 @@ namespace lfs::vis::gui {
         }
 
         std::filesystem::path resolveDocumentPath(const std::string& rml_path) {
-            const auto requested_path = std::filesystem::path(rml_path);
+            const auto requested_path = lfs::core::utf8_to_path(rml_path);
             return requested_path.is_absolute() ? requested_path : lfs::vis::getAssetPath(rml_path);
         }
 
         bool isThemeProvidedStaticStylesheet(const std::filesystem::path& rcss_path) {
-            const auto filename = rcss_path.filename().string();
+            const auto filename = lfs::core::path_to_utf8(rcss_path.filename());
             return filename == "components.rcss" || filename == "font_fallback.rcss";
         }
 
@@ -141,14 +147,14 @@ namespace lfs::vis::gui {
 
             const auto normalized_path = rcss_path.lexically_normal();
             std::error_code ec;
-            if (!std::filesystem::exists(normalized_path, ec))
+            if (!lfs::core::native_fs::exists(normalized_path, ec))
                 return;
 
-            const std::string key = normalized_path.generic_string();
+            const std::string key = lfs::core::path_to_generic_utf8(normalized_path);
             if (!loaded_paths.insert(key).second)
                 return;
 
-            const std::string rcss = rml_theme::loadBaseRCSS(normalized_path.string());
+            const std::string rcss = rml_theme::loadBaseRCSS(lfs::core::path_to_utf8(normalized_path));
             if (rcss.empty())
                 return;
 
@@ -206,18 +212,34 @@ namespace lfs::vis::gui {
         last_theme_signature_ = theme_signature;
         has_theme_signature_ = true;
 
-        if (!base_rcss_loaded_) {
+        if (!stylesheets_loaded_) {
+            panel_theme_rcss_ = rml_theme::loadBaseRCSS("rmlui/panel_host.theme.rcss");
             try {
                 const auto document_path = resolveDocumentPath(rml_path_);
-                std::unordered_set<std::string> loaded_rcss;
-                for (const auto& linked_rcss :
-                     rml_documents::loadLinkedStylesheetPaths(document_path)) {
-                    appendBaseRCSS(base_rcss_, loaded_rcss, linked_rcss);
-                }
+                const auto linked_rcss = rml_documents::loadLinkedStylesheetPaths(document_path);
+                std::unordered_set<std::string> loaded_base;
+                for (const auto& path : linked_rcss)
+                    appendBaseRCSS(base_rcss_, loaded_base, path);
 
                 auto sibling_rcss = document_path;
                 sibling_rcss.replace_extension(".rcss");
-                appendBaseRCSS(base_rcss_, loaded_rcss, sibling_rcss);
+                appendBaseRCSS(base_rcss_, loaded_base, sibling_rcss);
+
+                std::unordered_set<std::string> loaded_themes;
+                const auto append_theme = [&](std::filesystem::path path) {
+                    if (isThemeProvidedStaticStylesheet(path))
+                        return;
+                    path.replace_extension(".theme.rcss");
+                    // The widget theme is shared by immediate and hybrid panels.
+                    if (path.filename() == "im_mode_panel.theme.rcss" &&
+                        path.lexically_normal() == lfs::vis::getAssetPath("rmlui/im_mode_panel.theme.rcss").lexically_normal())
+                        return;
+                    appendBaseRCSS(panel_theme_rcss_, loaded_themes, path);
+                };
+                // Shared linked theme rules precede the document-specific overrides.
+                for (const auto& path : linked_rcss)
+                    append_theme(path);
+                append_theme(document_path);
             } catch (const std::exception& e) {
                 LOG_INFO("RCSS load failed for '{}': {}", rml_path_, e.what());
             }
@@ -226,25 +248,11 @@ namespace lfs::vis::gui {
                     base_rcss_ += "\n";
                 base_rcss_ += inline_rcss_;
             }
-            base_rcss_loaded_ = true;
-        }
-
-        std::string panel_theme = rml_theme::loadBaseRCSS("rmlui/panel_host.theme.rcss");
-        try {
-            auto theme_path = resolveDocumentPath(rml_path_);
-            theme_path.replace_extension(".theme.rcss");
-            std::error_code ec;
-            if (std::filesystem::exists(theme_path, ec)) {
-                if (!panel_theme.empty())
-                    panel_theme += "\n";
-                panel_theme += rml_theme::loadBaseRCSS(theme_path.string());
-            }
-        } catch (const std::exception&) {
-            // Sibling theme files are optional; missing ones should not produce startup noise.
+            stylesheets_loaded_ = true;
         }
 
         LOG_TIMER_THRESHOLD(context_name_ + ".rml_theme_apply", 2.0);
-        rml_theme::applyTheme(document_, base_rcss_, panel_theme);
+        rml_theme::applyTheme(document_, base_rcss_, panel_theme_rcss_);
         content_dirty_ = true;
         direct_cache_dirty_ = true;
         return true;
@@ -253,8 +261,34 @@ namespace lfs::vis::gui {
     bool RmlPanelHost::ensureContext() {
         if (rml_context_)
             return true;
-        rml_context_ = manager_->createContext(context_name_, 100, 100);
+        const std::optional<WindowRectangle> bounds = desktop_requested_
+                                                          ? std::optional<WindowRectangle>{{static_cast<int>(desktop_bounds_[0]), static_cast<int>(desktop_bounds_[1]),
+                                                                                            static_cast<int>(desktop_bounds_[2]), static_cast<int>(desktop_bounds_[3])}}
+                                                          : std::nullopt;
+        rml_context_ = manager_->createContext(context_name_, bounds ? bounds->width : 100, bounds ? bounds->height : 100,
+                                               desktop_requested_, bounds);
         return rml_context_ != nullptr;
+    }
+
+    bool RmlPanelHost::configureExternal(float x, float y, float w, float h, bool desktop_coordinates) {
+        if (rml_context_ || !externalAllowed() || w <= 0 || h <= 0)
+            return false;
+        if (!desktop_coordinates) {
+            auto* main = manager_->mainWindow();
+            int px = 0, py = 0;
+            SDL_GetWindowPosition(main, &px, &py);
+            const auto scale = input::windowPixelScale(main);
+            x = px + x / scale.x;
+            y = py + y / scale.y;
+            w /= scale.x;
+            h /= scale.y;
+        }
+        desktop_bounds_[0] = x;
+        desktop_bounds_[1] = y;
+        desktop_bounds_[2] = w;
+        desktop_bounds_[3] = h;
+        desktop_requested_ = true;
+        return true;
     }
 
     bool RmlPanelHost::ensureDocumentLoaded() {
@@ -262,6 +296,15 @@ namespace lfs::vis::gui {
             return false;
         syncLocalizedContent();
         return true;
+    }
+
+    SDL_Window* RmlPanelHost::nativeWindow() const {
+        return manager_ ? manager_->nativeWindow(rml_context_) : nullptr;
+    }
+
+    bool RmlPanelHost::nativeDragActive() const {
+        auto* window = nativeWindow();
+        return window && SDL_GetBooleanProperty(SDL_GetWindowProperties(window), "lfs.drag_handoff", false);
     }
 
     // The cached panel texture survives a language switch, so the document has to be
@@ -283,9 +326,12 @@ namespace lfs::vis::gui {
             return false;
 
         const float scroll_top = scroll_el_ ? scroll_el_->GetScrollTop() : 0.0f;
-        // The live resize target belongs to the current document. Never retain
-        // it across UnloadDocument(), where it immediately becomes dangling.
+        // Element pointers belong to the current document. Never retain them
+        // across UnloadDocument(), where they immediately become dangling.
         live_inspector_resize_target_ = nullptr;
+        close_button_ = nullptr;
+        pin_button_ = minimize_button_ = maximize_button_ = nullptr;
+        close_button_bound_ = false;
         resize_cursor_override_.clear();
         if (document_) {
             rml_context_->UnloadDocument(document_);
@@ -298,7 +344,8 @@ namespace lfs::vis::gui {
         content_el_ = nullptr;
         scroll_el_ = nullptr;
         base_rcss_.clear();
-        base_rcss_loaded_ = false;
+        panel_theme_rcss_.clear();
+        stylesheets_loaded_ = false;
         has_text_focus_ = false;
         wants_keyboard_ = false;
         has_theme_signature_ = false;
@@ -315,6 +362,8 @@ namespace lfs::vis::gui {
         manual_dropdown_mouse_captured_ = false;
         for (auto& captured : mouse_captured_)
             captured = false;
+        for (auto& pressed : pointer_press_target_)
+            pressed.reset();
 
         if (!loadDocument())
             return false;
@@ -328,7 +377,7 @@ namespace lfs::vis::gui {
         if (document_)
             return true;
         try {
-            const auto requested_path = std::filesystem::path(rml_path_);
+            const auto requested_path = lfs::core::utf8_to_path(rml_path_);
             const auto full_path = requested_path.is_absolute()
                                        ? requested_path
                                        : lfs::vis::getAssetPath(rml_path_);
@@ -338,6 +387,8 @@ namespace lfs::vis::gui {
                 syncThemeProperties();
                 document_->Show();
                 cacheContentElements();
+                bindCloseButton();
+                syncWindowControls();
                 applyPanelSpaceClass();
                 render_needed_ = true;
             } else {
@@ -358,7 +409,7 @@ namespace lfs::vis::gui {
     }
 
     int RmlPanelHost::renderPadding() const {
-        if (!floating_ || !manager_)
+        if (!floating_ || !manager_ || nativeWindow() || windowState() != FloatingWindowState::Normal)
             return 0;
         return static_cast<int>(std::ceil(
             rml_theme::layeredShadowPadding(lfs::vis::theme(), 4) *
@@ -368,6 +419,8 @@ namespace lfs::vis::gui {
     void RmlPanelHost::applyPanelSpaceClass() {
         if (document_)
             document_->SetClass("floating-panel", floating_);
+        if (document_)
+            document_->SetClass("native-panel", nativeWindow() != nullptr);
     }
 
     float RmlPanelHost::computeScrollHeightCap() const {
@@ -443,6 +496,18 @@ namespace lfs::vis::gui {
     }
 
     void RmlPanelHost::syncDirectLayout(float w, float h) {
+        if (auto* native = nativeWindow()) {
+            int pw = 0, ph = 0;
+            SDL_GetWindowSizeInPixels(native, &pw, &ph);
+            w = static_cast<float>(pw);
+            h = static_cast<float>(ph);
+            const float preference = SDL_GetFloatProperty(SDL_GetWindowProperties(native), "lfs.ui_scale", 0.0f);
+            const float ratio = preference > 0 ? preference : std::max(1.0f, SDL_GetWindowDisplayScale(native));
+            if (rml_context_->GetDensityIndependentPixelRatio() != ratio) {
+                rml_context_->SetDensityIndependentPixelRatio(ratio);
+                markContentDirty();
+            }
+        }
         if (w <= 0 || h <= 0)
             return;
 
@@ -464,7 +529,7 @@ namespace lfs::vis::gui {
         if (!need_layout)
             return;
 
-        const float saved_scroll = scroll_el_ ? scroll_el_->GetScrollTop() : 0.0f;
+        const float saved_scroll = window_scroll_top_.value_or(scroll_el_ ? scroll_el_->GetScrollTop() : 0.0f);
         if (!updateContextLayout(pw, ph))
             return;
 
@@ -520,10 +585,10 @@ namespace lfs::vis::gui {
             content_dirty_ || render_needed_ || theme_dirty || size_dirty;
 
         const bool need_content_measure =
-            height_mode_ == PanelHeightMode::Content &&
+            windowState() == FloatingWindowState::Normal && height_mode_ == PanelHeightMode::Content &&
             (pw != last_measure_w_ || ph != last_layout_h_ || content_dirty_ ||
              last_content_height_ <= 0.0f);
-        const float saved_scroll = scroll_el_ ? scroll_el_->GetScrollTop() : 0.0f;
+        const float saved_scroll = window_scroll_top_.value_or(scroll_el_ ? scroll_el_->GetScrollTop() : 0.0f);
         float converged_content_h = last_content_height_;
 
         if (need_content_measure) {
@@ -605,8 +670,10 @@ namespace lfs::vis::gui {
         if (needs_post_layout_update)
             rml_context_->Update();
 
+        if (windowState() != FloatingWindowState::Minimized)
+            window_scroll_top_.reset();
         content_dirty_ = false;
-        if (height_mode_ != PanelHeightMode::Content)
+        if (windowState() == FloatingWindowState::Normal && height_mode_ != PanelHeightMode::Content)
             last_content_height_ = display_h;
 
         const double next_delay = rml_context_->GetNextUpdateDelay();
@@ -623,7 +690,7 @@ namespace lfs::vis::gui {
         last_fbo_padding_ = padding;
         render_needed_ = false;
 
-        if (height_mode_ == PanelHeightMode::Content) {
+        if (windowState() == FloatingWindowState::Normal && height_mode_ == PanelHeightMode::Content) {
             const float actual_content_h = computeContentHeight();
             last_content_height_ = actual_content_h;
 
@@ -718,7 +785,7 @@ namespace lfs::vis::gui {
         manager_->queueContext(rml_context_,
                                pos_x - screen_origin_x,
                                pos_y - screen_origin_y,
-                               foreground_,
+                               foreground_ && windowState() != FloatingWindowState::Minimized,
                                true,
                                clip_x1 - screen_origin_x,
                                clip_y1 - screen_origin_y,
@@ -727,6 +794,11 @@ namespace lfs::vis::gui {
     }
 
     void RmlPanelHost::resolveDirectRenderHeight(float requested_h, int& ph, float& display_h) const {
+        if (nativeWindow() || windowState() != FloatingWindowState::Normal) {
+            ph = std::clamp(static_cast<int>(requested_h), 1, kMaxFboSize);
+            display_h = static_cast<float>(ph);
+            return;
+        }
         if (height_mode_ == PanelHeightMode::Content) {
             const float ch = last_content_height_;
             if (ch > 0 && requested_h < ch) {
@@ -766,6 +838,15 @@ namespace lfs::vis::gui {
         if (!ensureDocumentLoaded())
             return;
 
+        auto* native = nativeWindow();
+        if (native) {
+            const float density = SDL_GetWindowPixelDensity(native);
+            const auto properties = SDL_GetWindowProperties(native);
+            SDL_SetNumberProperty(properties, "lfs.default_width", static_cast<int>(std::ceil(w / density)));
+            SDL_SetNumberProperty(properties, "lfs.default_height", static_cast<int>(std::ceil(h / density)));
+            syncDirectLayout(w, h);
+        }
+
         const int pw = static_cast<int>(w);
         int ph = 0;
         float display_h = 0.0f;
@@ -780,6 +861,10 @@ namespace lfs::vis::gui {
 
         if (!ensureDocumentLoaded())
             return;
+        if (nativeWindow()) {
+            syncDirectLayout(w, h);
+            manager_->showNativeWindow(rml_context_);
+        }
 
         const int pw = static_cast<int>(w);
         int ph;
@@ -798,6 +883,8 @@ namespace lfs::vis::gui {
     bool RmlPanelHost::drawDirectCached(float x, float y, float w, float h) {
         if (w <= 0 || h <= 0)
             return false;
+        if (nativeWindow())
+            syncDirectLayout(w, h);
         if (!document_ || !rml_context_ || last_fbo_w_ <= 0 || last_fbo_h_ <= 0)
             return false;
         forwardInput(x, y);
@@ -1077,7 +1164,7 @@ namespace lfs::vis::gui {
             manager_->queueContext(rml_context_,
                                    screen_x,
                                    screen_y,
-                                   foreground_,
+                                   foreground_ && windowState() != FloatingWindowState::Minimized,
                                    true,
                                    screen_clip_x1,
                                    screen_clip_y1,
@@ -1103,7 +1190,7 @@ namespace lfs::vis::gui {
                 .draw_width = draw_w,
                 .draw_height = draw_h,
                 .refresh = direct_cache_dirty_,
-                .foreground = foreground_,
+                .foreground = foreground_ && windowState() != FloatingWindowState::Minimized,
                 .clip_enabled = true,
                 .cache_visible_region = true,
                 .clip = {
@@ -1138,6 +1225,160 @@ namespace lfs::vis::gui {
                                   frame_el_->GetComputedValues().border_radius());
     }
 
+    void RmlPanelHost::CloseButtonListener::ProcessEvent(Rml::Event&) {
+        PanelRegistry::instance().set_panel_enabled(std::string(host_->panelId()), false);
+    }
+
+    void RmlPanelHost::WindowControlListener::ProcessEvent(Rml::Event& event) {
+        auto* target = event.GetTargetElement();
+        while (target && target->GetId() != "pin-btn" && target->GetId() != "minimize-btn" && target->GetId() != "maximize-btn" && target->GetId() != "title-text")
+            target = target->GetParentNode();
+        if (!target)
+            return;
+        const auto& id = target->GetId();
+        auto& registry = PanelRegistry::instance();
+        const std::string panel_id(host_->panelId());
+        if (id == "pin-btn") {
+            if (const auto pinned = host_->manager_->nativeWindowPinned(panel_id)) {
+                host_->manager_->setNativeWindowPinned(panel_id, !*pinned);
+                host_->syncWindowControls();
+            }
+        } else if (id == "minimize-btn") {
+            if (host_->nativeWindow())
+                host_->manager_->minimizeNativeWindow(host_->rml_context_);
+            else
+                registry.set_floating_window_state(panel_id, FloatingWindowState::Minimized);
+        } else if (id == "maximize-btn") {
+            if (host_->nativeWindow())
+                host_->manager_->toggleNativeWindowMaximized(host_->rml_context_);
+            else
+                registry.set_floating_window_state(panel_id, host_->windowState() == FloatingWindowState::Maximized ? FloatingWindowState::Normal : FloatingWindowState::Maximized);
+        } else if (id == "title-text" && host_->windowState() == FloatingWindowState::Minimized) {
+            registry.restore_floating_window(panel_id);
+        }
+        if (id != "title-text" || host_->windowState() == FloatingWindowState::Minimized)
+            event.StopPropagation();
+    }
+
+    void RmlPanelHost::suspendInput(const bool keep_pointer_input) {
+        if (!rml_context_)
+            return;
+        manager_->deactivateInput(rml_context_, keep_pointer_input);
+        manager_->setContextNeedsPassiveMouseMoveFrames(rml_context_, false);
+        manager_->setContextTooltipRevealDeadline(rml_context_, std::nullopt);
+        rml_context_->ProcessMouseLeave();
+        tooltip_.setHover({}, nullptr);
+        input_ = nullptr;
+        last_hovered_ = false;
+        last_forwarded_mx_ = last_forwarded_my_ = -1;
+        manual_dropdown_hover_ = nullptr;
+        manual_dropdown_mouse_captured_ = false;
+        for (auto& captured : mouse_captured_)
+            captured = false;
+        for (auto& pressed : pointer_press_target_)
+            pressed.reset();
+        resize_cursor_override_.clear();
+        live_inspector_resize_target_ = nullptr;
+        has_text_focus_ = wants_keyboard_ = false;
+        direct_cache_dirty_ = render_needed_ = true;
+    }
+
+    void RmlPanelHost::setWindowPresentation(std::optional<FloatingWindowState> state) {
+        if (!desktop_requested_ && presentation_ == state)
+            return;
+        if (auto* native = nativeWindow(); native && state)
+            state = (SDL_GetWindowFlags(native) & SDL_WINDOW_MAXIMIZED) ? FloatingWindowState::Maximized : FloatingWindowState::Normal;
+        if (presentation_ == state) {
+            if (desktop_requested_)
+                syncWindowControls();
+            return;
+        }
+        presentation_ = state;
+        syncWindowControls();
+    }
+
+    void RmlPanelHost::syncWindowControls() {
+        if (!document_)
+            return;
+        const bool allowed = floating_ && presentation_.has_value();
+        if (pin_button_) {
+            const auto pinned = manager_->nativeWindowPinned(panelId());
+            if (pin_button_->IsClassSet("available") != (allowed && pinned.has_value())) {
+                pin_button_->SetClass("available", allowed && pinned.has_value());
+                render_needed_ = direct_cache_dirty_ = true;
+            }
+            if (pin_button_->IsClassSet("pinned") != pinned.value_or(false)) {
+                pin_button_->SetClass("pinned", pinned.value_or(false));
+                pin_button_->SetAttribute("aria-pressed", pinned.value_or(false) ? "true" : "false");
+                render_needed_ = direct_cache_dirty_ = true;
+            }
+        }
+        const auto desired = allowed ? windowState() : FloatingWindowState::Normal;
+        const bool was_minimized = document_->IsClassSet("window-minimized");
+        const bool was_maximized = document_->IsClassSet("window-maximized");
+        if (was_minimized != (desired == FloatingWindowState::Minimized) ||
+            was_maximized != (desired == FloatingWindowState::Maximized)) {
+            if (desired == FloatingWindowState::Minimized && scroll_el_)
+                window_scroll_top_ = scroll_el_->GetScrollTop();
+            document_->SetClass("window-minimized", desired == FloatingWindowState::Minimized);
+            document_->SetClass("window-maximized", desired == FloatingWindowState::Maximized);
+            if (desired == FloatingWindowState::Minimized)
+                suspendInput(true);
+            if (was_minimized || desired == FloatingWindowState::Normal)
+                last_content_height_ = 0.0f;
+            content_dirty_ = render_needed_ = direct_cache_dirty_ = true;
+        }
+        if (document_->IsClassSet("window-controls") != allowed) {
+            document_->SetClass("window-controls", allowed);
+            render_needed_ = direct_cache_dirty_ = true;
+        }
+        if (maximize_button_) {
+            const bool maximized = desired == FloatingWindowState::Maximized;
+            if (maximize_button_->IsClassSet("maximized") != maximized) {
+                maximize_button_->SetClass("maximized", maximized);
+                maximize_button_->SetAttribute("data-tooltip", maximized ? "ui.restore_window" : "ui.maximize_window");
+            }
+        }
+    }
+
+    std::optional<PanelDrawBounds> RmlPanelHost::titleControlsBounds() const {
+        std::optional<PanelDrawBounds> bounds;
+        for (auto* control : {pin_button_, minimize_button_, maximize_button_, close_button_}) {
+            if (!control || !control->IsVisible())
+                continue;
+            const auto pos = control->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto size = control->GetBox().GetSize(Rml::BoxArea::Border);
+            if (size.x <= 0 || size.y <= 0)
+                continue;
+            const PanelDrawBounds box{pos.x - last_fbo_padding_, pos.y - last_fbo_padding_, size.x, size.y};
+            if (!bounds) {
+                bounds = box;
+            } else {
+                const float right = std::max(bounds->x + bounds->width, box.x + box.width);
+                const float bottom = std::max(bounds->y + bounds->height, box.y + box.height);
+                bounds->x = std::min(bounds->x, box.x);
+                bounds->y = std::min(bounds->y, box.y);
+                bounds->width = right - bounds->x;
+                bounds->height = bottom - bounds->y;
+            }
+        }
+        return bounds;
+    }
+
+    void RmlPanelHost::bindCloseButton() {
+        if (close_button_bound_ || !document_)
+            return;
+        close_button_bound_ = true;
+        close_button_ = document_->GetElementById("close-btn");
+        if (close_button_)
+            close_button_->AddEventListener("click", &close_listener_);
+        minimize_button_ = document_->GetElementById("minimize-btn");
+        pin_button_ = document_->GetElementById("pin-btn");
+        maximize_button_ = document_->GetElementById("maximize-btn");
+        if (auto* title = document_->GetElementById("title-bar"))
+            title->AddEventListener("click", &window_control_listener_);
+    }
+
     bool RmlPanelHost::forwardInput(float panel_x, float panel_y) {
         assert(rml_context_);
 
@@ -1150,6 +1391,7 @@ namespace lfs::vis::gui {
                 render_needed_ |= forwardInput(panel_x, panel_y);
                 input_ = saved; }, false, [this](float x, float y) { return !floating_ && PanelRegistry::instance().isPositionOverFloatingPanel(x, y); }))
             return false;
+        bindCloseButton();
         bool had_input = false;
         const auto& input = *input_;
         auto* const text_input_handler = manager_ ? manager_->getTextInputHandler() : nullptr;
@@ -1178,11 +1420,16 @@ namespace lfs::vis::gui {
                 rml_input::shouldCancelOnEscape(rml_context_->GetFocusElement(), composing)) {
                 had_input |= rml_input::cancelFocusedElement(*rml_context_);
             } else {
+                // Enter ends an edit in a single-line input that already had focus.
+                // An input this key press focused (a scrub field opening its
+                // editor) stays open.
+                auto* const focused_before = rml_context_->GetFocusElement();
                 had_input |= rml_input::processKeyboardEvent(*rml_context_, event, text_input_handler);
                 if (!composing && event.kind == FrameInputEventKind::KeyDown &&
                     (event.scancode == SDL_SCANCODE_RETURN || event.scancode == SDL_SCANCODE_KP_ENTER) &&
-                    rml_input::isSingleLineTextInput(rml_context_->GetFocusElement())) {
-                    rml_context_->GetFocusElement()->Blur();
+                    rml_context_->GetFocusElement() == focused_before &&
+                    rml_input::isSingleLineTextInput(focused_before)) {
+                    focused_before->Blur();
                 }
             }
             sync_text_focus();
@@ -1308,10 +1555,32 @@ namespace lfs::vis::gui {
         }
 
         const auto deliver_button_down = [&](const int button) {
+            auto* const pressed = rml_context_->GetHoverElement();
+            pointer_press_target_[button] =
+                pressed ? pressed->GetObserverPtr() : Rml::ObserverPtr<Rml::Element>{};
             rml_context_->ProcessMouseButtonDown(button, mods);
             mouse_captured_[button] = true;
         };
-        const auto deliver_button_up = [&](const int button) {
+        const auto deliver_button_up = [&](const int button, const int x, const int y) {
+            auto pressed = pointer_press_target_[button];
+            pointer_press_target_[button].reset();
+            // Mouseup goes to the hover element, and a click only when that hover
+            // is still the pressed element. Outside the panel the hover is empty,
+            // so deliver mouseup to the pressed element and leave the click out.
+            if (pressed && rml_context_->GetHoverElement() == nullptr) {
+                Rml::Dictionary parameters;
+                parameters["mouse_x"] = x;
+                parameters["mouse_y"] = y;
+                parameters["button"] = button;
+                parameters["ctrl_key"] = static_cast<int>((mods & Rml::Input::KM_CTRL) != 0);
+                parameters["shift_key"] = static_cast<int>((mods & Rml::Input::KM_SHIFT) != 0);
+                parameters["alt_key"] = static_cast<int>((mods & Rml::Input::KM_ALT) != 0);
+                parameters["meta_key"] = static_cast<int>((mods & Rml::Input::KM_META) != 0);
+                parameters["caps_lock_key"] = static_cast<int>((mods & Rml::Input::KM_CAPSLOCK) != 0);
+                parameters["num_lock_key"] = static_cast<int>((mods & Rml::Input::KM_NUMLOCK) != 0);
+                parameters["scroll_lock_key"] = static_cast<int>((mods & Rml::Input::KM_SCROLLLOCK) != 0);
+                pressed->DispatchEvent(Rml::EventId::Mouseup, parameters);
+            }
             rml_context_->ProcessMouseButtonUp(button, mods);
             mouse_captured_[button] = false;
             had_input = true;
@@ -1332,8 +1601,10 @@ namespace lfs::vis::gui {
                  (event.y >= clip_y_min_ && event.y <= clip_y_max_)) &&
                 hitTestPanelShape(event_x, event_y, logical_w, logical_h);
             if (!event_hovered) {
-                if (event.down && event.button == 0)
+                if (event.down && event.button == 0) {
                     had_input |= blur_focused_element();
+                    had_input |= rml_input::hideOpenSelectBoxes(*rml_context_);
+                }
                 if (!mouse_captured_[event.button])
                     return;
             }
@@ -1341,7 +1612,7 @@ namespace lfs::vis::gui {
             if (event.down)
                 deliver_button_down(event.button);
             else
-                deliver_button_up(event.button);
+                deliver_button_up(event.button, static_cast<int>(event_x), static_cast<int>(event_y));
             sync_text_focus();
             had_input = true;
         };
@@ -1402,6 +1673,7 @@ namespace lfs::vis::gui {
                 beginLiveInspectorResize(mouse_y);
         } else if (!replayed_button_events && input.mouse_clicked[0]) {
             had_input |= blur_focused_element();
+            had_input |= rml_input::hideOpenSelectBoxes(*rml_context_);
         }
 
         if (manual_dropdown_mouse_captured_ &&
@@ -1425,7 +1697,7 @@ namespace lfs::vis::gui {
         for (int button = 0; button < 2; ++button) {
             if (mouse_captured_[button] &&
                 (input.mouse_released[button] || !input.mouse_down[button])) {
-                deliver_button_up(button);
+                deliver_button_up(button, rml_mx, rml_my);
             }
         }
 
@@ -1433,7 +1705,8 @@ namespace lfs::vis::gui {
 
         // Dragging over a titled element must not trigger a tooltip layout pass.
         // Restart the hover delay only after all buttons have been released.
-        if (hovered && !input.mouse_down[0] && !input.mouse_down[1] && !input.mouse_down[2]) {
+        if (hovered && windowState() != FloatingWindowState::Minimized &&
+            !input.mouse_down[0] && !input.mouse_down[1] && !input.mouse_down[2]) {
             if (auto* const hover = rml_context_->GetHoverElement())
                 tooltip_.setHover(resolveRmlTooltip(hover), hover);
             else

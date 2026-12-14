@@ -268,12 +268,13 @@ namespace lfs::vis::screen {
             return;
         }
         if (enabled) {
-            constexpr float kMinScale = 1.0f;
-            constexpr float kMaxScale = 10000.0f;
             const float distance = glm::length(view.camera.camera.pivot - view.camera.camera.t);
             const float half_tan = std::tan(lfs::rendering::focalLengthToVFovRad(s.focal_length_mm) * 0.5f);
             if (viewport_height > 0.0f && std::isfinite(distance) && distance > 0.01f && half_tan > 0.0f)
-                s.ortho_scale = std::clamp(viewport_height / (2.0f * distance * half_tan), kMinScale, kMaxScale);
+                s.ortho_scale = std::clamp(viewport_height / (2.0f * distance * half_tan),
+                                           lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
+            else
+                s.ortho_scale = 100.0f;
         }
         s.orthographic = enabled;
         sanitizeGTComparisonSettings(s);
@@ -309,7 +310,7 @@ namespace lfs::vis::screen {
             s.show_rings = mode == "rings";
             s.show_center_markers = mode == "centers";
         } else if (command == "depth") {
-            s.depth_view = !s.depth_view;
+            s.render_mode_controls_open = !s.render_mode_controls_open;
         } else if (command == "projection") {
             setOrthographic(view, !s.orthographic, viewport_height);
         } else if (command.starts_with("axis:")) {
@@ -366,12 +367,14 @@ namespace lfs::vis::screen {
             {"show_center_markers", s.show_center_markers},
             {"show_camera_frustums", s.show_camera_frustums},
             {"camera_frustum_scale", s.camera_frustum_scale},
+            {"hide_disabled_camera_frustums", s.hide_disabled_camera_frustums},
             {"show_pivot", s.show_pivot},
             {"split_view_mode", static_cast<int>(s.split_view_mode)},
             {"gt_comparison_mode", static_cast<int>(s.gt_comparison_mode)},
             {"split_position", s.split_position},
             {"split_view_offset", s.split_view_offset},
             {"depth_view", s.depth_view},
+            {"normal_view", s.normal_view},
             {"depth_view_min", s.depth_view_min},
             {"depth_view_max", s.depth_view_max},
             {"depth_visualization_mode", static_cast<int>(s.depth_visualization_mode)},
@@ -419,12 +422,14 @@ namespace lfs::vis::screen {
         r.boolean("show_center_markers", s.show_center_markers);
         r.boolean("show_camera_frustums", s.show_camera_frustums);
         r.number("camera_frustum_scale", s.camera_frustum_scale, 0.0f, kHuge);
+        r.boolean("hide_disabled_camera_frustums", s.hide_disabled_camera_frustums);
         r.boolean("show_pivot", s.show_pivot);
         r.enumeration("split_view_mode", s.split_view_mode, 0, static_cast<int>(SplitViewMode::GTComparison));
         r.enumeration("gt_comparison_mode", s.gt_comparison_mode, 0, static_cast<int>(GTComparisonMode::Loss));
         r.number("split_position", s.split_position, 0.0f, 1.0f);
         r.count("split_view_offset", s.split_view_offset);
         r.boolean("depth_view", s.depth_view);
+        r.boolean("normal_view", s.normal_view);
         r.number("depth_view_min", s.depth_view_min, 0.0f, kHuge);
         r.number("depth_view_max", s.depth_view_max, 0.0f, kHuge);
         r.enumeration("depth_visualization_mode", s.depth_visualization_mode, 0,

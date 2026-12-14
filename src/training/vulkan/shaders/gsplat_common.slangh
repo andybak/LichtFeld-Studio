@@ -3,6 +3,7 @@
 
 // Gsplat camera and unscented projection math. Matrices store columns as rows
 // so indexed quaternion derivatives agree with the CUDA implementation.
+#include "../../../core/include/core/gpu_address.slangh"
 #include "../../../core/tensor/backend/vulkan/shaders/sh_decode.slangh"
 static const uint kGsplatTile = 16u;
 static const uint kGsplatBatch = 64u;
@@ -441,7 +442,11 @@ void gsplat_camera_setup(GsplatSetupParams p) {
             max_angle = (!converged || x <= 0.0f) ? 3.402823466e38f : x;
         }
         cam.max_angle = min(min(max_angle, kGsplatPi), max(max_radius / p.fx, max_radius / p.fy));
-        cam.backward_slope = cam.max_angle / max(res.x / 2.0f / p.fx, res.y / 2.0f / p.fy);
+        // Newton seeds on the line through the origin and the radius the lens reaches at
+        // max_angle, so it starts below the turning point for every radius up to it: a lens
+        // whose widest angle lies beyond half the image width keeps its rim.
+        const float t2 = cam.max_angle * cam.max_angle;
+        cam.backward_slope = cam.max_angle / (cam.max_angle * (1.0f + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4)))));
     }
     gsplat_camera_store((Ptr<float, Access.ReadWrite>)p.camera, cam);
 }
@@ -450,15 +455,23 @@ void gsplat_camera_setup(GsplatSetupParams p) {
 // Gaussian math (Utils.cuh)
 
 static float3 gsplat_load3(Ptr<float, Access.ReadWrite> p, const uint i) {
-    return float3(p[i * 3u], p[i * 3u + 1u], p[i * 3u + 2u]);
+    return loadFloat3(p, i);
 }
 
 static float4 gsplat_load4(Ptr<float, Access.ReadWrite> p, const uint i) {
-    return float4(p[i * 4u], p[i * 4u + 1u], p[i * 4u + 2u], p[i * 4u + 3u]);
+    const Ptr<float, Access.ReadWrite> r = rowAt(p, i, 4u);
+    return float4(r[0], r[1], r[2], r[3]);
 }
 
 static float gsplat_sigmoid(const float raw) {
     return 1.0f / (1.0f + exp(-raw));
+}
+
+// From the raw logit: sigmoid(x) * (1 - sigmoid(x)) is zero once sigmoid(x) rounds to one.
+static float gsplat_sigmoid_derivative_from_logit(const float raw) {
+    const float e = exp(-abs(raw));
+    const float d = 1.0f + e;
+    return e / (d * d);
 }
 
 // Rotation of a unit (w, x, y, z) quaternion, column-major as glm.
@@ -567,12 +580,6 @@ static void gsplat_sh_basis(const float3 dir, const uint degree, out float b[16]
     b[15] = -0.5900435899266435f * fC2;
 }
 
-// Float index of SH-rest value (coeff, channel) in swizzled float storage.
-static uint gsplat_sh_float_index(const uint g, const uint coeff, const uint channel, const uint layout_rest) {
-    const uint offset = coeff * 3u + channel;
-    return shOffset(g, offset, layout_rest, false);
-}
-
 // ---------------------------------------------------------------------------
 // Projection, SH colour and tile count per gaussian (ProjectionUT3DGSFused.cu,
 // IntersectTile.cu first pass, spherical_harmonics_swizzled_fwd).
@@ -598,7 +605,17 @@ struct GsplatProjectParams {
     uint degree;
     uint layout_rest;
     uint sh_format;
+    uint64_t mip;
 };
+
+float3 gsplat_filtered_scale(float3 scale, uint64_t mip, uint i) {
+    if (mip == 0) return scale;
+    return sqrt(scale * scale + ((Ptr<float2, Access.Read>)mip)[i].x);
+}
+float gsplat_filter_compensation(uint64_t mip, uint i) {
+    if (mip == 0) return 1;
+    return ((Ptr<float2, Access.Read>)mip)[i].y;
+}
 
 struct GsplatTileRect {
     uint x0, y0, x1, y1;
@@ -666,10 +683,36 @@ void gsplat_project(GsplatProjectParams p, uint g) {
         image_mean -= cam.offset;
 
     const float det_orig = c00 * c11 - c01 * c01;
-    c00 += kGsplatEps2d;
-    c11 += kGsplatEps2d;
+    float blur = kGsplatEps2d;
+    float mipCompensation = 1;
+    if (p.mip != 0) {
+        const float3 direction = normalize(mean_c);
+        const float3 u = normalize(cross(direction, abs(direction.x) < 0.9f ? float3(1,0,0) : float3(0,1,0)));
+        float h = 1e-3f * length(mean_c);
+        float2 pu, pv;
+        float sigma2 = 0;
+        blur = 0.1f;
+        if (gsplat_camera_to_image(cam, mean_c + h * u, pu) &&
+            gsplat_camera_to_image(cam, mean_c + h * cross(direction,u), pv)) {
+            float2 ju = (pu - image_points[0]) / h, jv = (pv - image_points[0]) / h;
+            float determinant = ju.x*jv.y - jv.x*ju.y;
+            if (abs(determinant) > 0 && isfinite(blur / abs(determinant))) {
+                sigma2 = blur / abs(determinant);
+                float halfTrace = 0.5f * (dot(ju,ju) + dot(jv,jv));
+                blur = max(blur, sigma2 * (halfTrace + sqrt(max(0.f,halfTrace*halfTrace-determinant*determinant))));
+            }
+        }
+        float3 d = mul(rotation, normalize(mean-cam.origin));
+        float3 a = scale*scale, b = a + sigma2;
+        float original = dot(d*d, a.yzx*a.zxy);
+        float dilated = dot(d*d, b.yzx*b.zxy);
+        mipCompensation = dilated > 0 ? sqrt(original / dilated) : 1;
+        ((Ptr<float2, Access.ReadWrite>)p.mip)[g] = float2(sigma2, mipCompensation);
+    }
+    c00 += blur;
+    c11 += blur;
     const float det = c00 * c11 - c01 * c01;
-    const float compensation = sqrt(max(0.0f, det_orig / det));
+    const float compensation = p.mip != 0 ? mipCompensation : sqrt(max(0.0f, det_orig / det));
     if (det <= 0.0f)
         return;
     const float opacity = gsplat_sigmoid(p.opacities[g]) * compensation;
@@ -700,13 +743,14 @@ void gsplat_project(GsplatProjectParams p, uint g) {
     float basis[16];
     gsplat_sh_basis(mean - cam.origin, p.degree, basis);
     const uint bases = (p.degree + 1u) * (p.degree + 1u);
+    const Ptr<float, Access.ReadWrite> sh0_row = rowAt(p.sh0, g, 3u), color_row = rowAt(p.colors, g, 3u);
     for (uint c = 0; c < 3u; ++c) {
-        float color = basis[0] * p.sh0[g * 3u + c];
+        float color = basis[0] * sh0_row[c];
         for (uint k = 1; k < bases; ++k) {
             color += basis[k] * shReadCell(p.sh_rest, p.sh_bounds, p.sh_format,
                                            p.layout_rest, p.count, g, (k - 1u) * 3u + c);
         }
-        p.colors[g * 3u + c] = color + 0.5f;
+        color_row[c] = color + 0.5f;
     }
 }
 

@@ -3,6 +3,7 @@
 #include "scene_overlay_params.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include <algorithm>
+#include <cmath>
 #include <format>
 namespace lfs::vis {
     namespace {
@@ -49,7 +50,7 @@ namespace lfs::vis {
             const std::size_t node_mask_count,
             const bool node_visibility_cull) {
             try {
-                std::vector<float> cpu(static_cast<std::size_t>(ParamCount) * 4u, 0.0f);
+                std::vector<float> cpu(static_cast<std::size_t>(TableParamCount) * 4u, 0.0f);
                 float* const dst = cpu.data();
 
                 const auto write_crop = [&](const lfs::rendering::GaussianScopedBoxFilter& crop,
@@ -96,6 +97,30 @@ namespace lfs::vis {
                     }
                 } else if (request.filters.ellipsoid_region) {
                     write_ellipsoid(*request.filters.ellipsoid_region, EllipsoidFlags);
+                }
+
+                std::size_t polygon_slot = 0;
+                for (const auto& polygon : request.filters.crop_polygon_regions) {
+                    const auto& vertices = polygon.bounds.vertices;
+                    if (polygon_slot >= CropPolygonCount ||
+                        vertices.size() < lfs::core::crop_polygon::kMinVertices ||
+                        vertices.size() > lfs::core::crop_polygon::kMaxVertices) {
+                        continue;
+                    }
+                    const std::size_t flags_index = CropPolygonBase + polygon_slot++ * CropPolygonParamStride;
+                    writeVec4(dst,
+                              flags_index,
+                              glm::vec4(1.0f,
+                                        polygon.inverse ? 1.0f : 0.0f,
+                                        polygon.desaturate ? 1.0f : 0.0f,
+                                        static_cast<float>(polygon.parent_node_index)));
+                    writeVec4(dst, flags_index + CropPolygonParams,
+                              glm::vec4(polygon.bounds.half_depth, static_cast<float>(vertices.size()), 0.0f, 0.0f));
+                    writeMat4Rows(dst, flags_index + CropPolygonTransform, polygon.bounds.transform);
+                    for (std::size_t i = 0; i < vertices.size(); i += 2) {
+                        const glm::vec2 next = i + 1 < vertices.size() ? vertices[i + 1] : glm::vec2(0.0f);
+                        writeVec4(dst, flags_index + CropPolygonVertices + i / 2, glm::vec4(vertices[i], next));
+                    }
                 }
 
                 if (request.filters.view_volume) {
@@ -156,8 +181,8 @@ namespace lfs::vis {
                           MarkerFlags,
                           glm::vec4(request.overlay.markers.show_rings ? 1.0f : 0.0f,
                                     request.overlay.markers.show_center_markers ? 1.0f : 0.0f,
-                                    0.0f,
-                                    0.0f));
+                                    request.overlay.markers.show_object_outline ? 1.0f : 0.0f,
+                                    std::isfinite(request.overlay.markers.outline_threshold) ? std::clamp(request.overlay.markers.outline_threshold, 0.05f, 0.95f) : 0.5f));
                 const bool cursor_selection_enabled =
                     !request.overlay.cursor.saturation_preview &&
                     request.overlay.cursor.enabled &&
@@ -180,6 +205,16 @@ namespace lfs::vis {
                 return cpu;
             } catch (const std::exception& e) {
                 return std::unexpected(std::format("Scene renderer failed to stage overlay parameters: {}", e.what()));
+            }
+        }
+
+        void appendVksplatRevealParams(std::vector<float>& table, const lfs::rendering::ViewportRenderRequest& request) {
+            table.resize(static_cast<std::size_t>(VksplatTableParamCount) * 4u, 0.0f);
+            if (request.reveal) {
+                const auto& reveal = *request.reveal;
+                float* const dst = table.data();
+                writeVec4(dst, RevealParams, glm::vec4(1.0f + std::clamp(reveal.softness, 0.001f, 1.0f), reveal.min_y, reveal.max_y, std::clamp(reveal.progress, 0.0f, 1.0f)));
+                writeVec4(dst, RevealEffectBounds, glm::vec4(static_cast<float>(reveal.effect), reveal.center_x, reveal.center_z, reveal.radius));
             }
         }
 

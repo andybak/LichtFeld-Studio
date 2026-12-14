@@ -28,6 +28,8 @@ def _install_lf_stub(monkeypatch):
         PanelHeightMode=panel_height_mode,
         PanelOption=panel_option,
         tr=lambda key: key,
+        property_group_info=lambda _group: {"properties": []},
+        confirm_dialog=lambda *args, **kwargs: None,
     )
     lf_stub.optimization_params = lambda: None
     lf_stub.training_backends = lambda: [
@@ -36,9 +38,11 @@ def _install_lf_stub(monkeypatch):
     lf_stub.dataset_params = lambda: None
     lf_stub.get_scene = lambda: None
     lf_stub.start_training = lambda: None
+    lf_stub.trainer_error_key = lambda: None
     lf_stub.trainer_saving_model = lambda: False
     lf_stub.training_start_overwrite_conflict = lambda: None
     lf_stub.loss_buffer = lambda: []
+    lf_stub.trainer_densification_vram = lambda: None
     lf_stub.push_loss_to_element = lambda _element, _data: (0.0, 0.0)
     lf_stub.get_render_settings = lambda: None
     lf_stub.detect_dataset_info = lambda _path: None
@@ -280,59 +284,12 @@ def test_toolbar_fit_uses_measured_width_and_can_restore_captions(training_panel
     assert "is-compact" in classes
 
 
-def test_sparsity_is_a_collapsible_advanced_group():
-    """Keep the sparsity activation outside the collapsed parameter section so it remains usable."""
-    from xml.etree import ElementTree as ET
-    root = ET.parse(Path(__file__).parents[2] / "src/visualizer/gui/rmlui/resources/training.rml")
-    advanced = root.find(".//*[@id='sec-advanced-params']")
-    header = advanced.find(".//*[@id='hdr-sparsity']")
-    assert header.get("data-event-click") == "toggle_section('sparsity')"
-    assert header.find(".//*[@id='arrow-sparsity']") is not None
-    content = advanced.find(".//*[@id='sec-sparsity']")
-    assert "collapsed" in content.get("class")
-    assert content.find(".//*[@data-for='row : pv_basic_sparsity_toggle_rows']") is None
-    activation = advanced.find(".//*[@data-for='row : pv_basic_sparsity_toggle_rows']")
-    assert activation is not None
-    nodes = list(advanced.iter())
-    assert nodes.index(activation) < nodes.index(header)
-    assert content.find(".//*[@data-if='dep_sparsity']") is not None
-    assert content.find(".//*[@data-for='row : pv_sparsity_rows']") is not None
-    assert content.find(".//*[@id='sec-save-steps']") is None
-
-
-
-def test_advanced_has_single_real_activation_for_each_optional_feature():
-    """Feature checkboxes must have one live value-change binding and remain outside their details."""
-    from xml.etree import ElementTree as ET
-    root = ET.parse(Path(__file__).parents[2] / "src/visualizer/gui/rmlui/resources/training.rml")
-    advanced = root.find(".//*[@id='sec-advanced-params']")
-    assert root.find(".//*[@id='advanced-feature-activations']") is None
-    for run in ("basic_depth_toggle", "basic_normal_toggle", "basic_bilateral_toggle",
-                "basic_ppisp_toggle", "basic_sparsity_toggle", "dataset_eval", "feature_random"):
-        rows = root.findall(f".//*[@data-for='row : pv_{run}_rows']")
-        assert len(rows) == 1
-        assert advanced.find(f".//*[@data-for='row : pv_{run}_rows']") is rows[0]
-        checkbox = rows[0].find("input")
-        assert checkbox.get("data-checked") == "row.checked"
-        assert checkbox.get("data-event-click") == "pv_value_change(row.id, !row.checked)"
-    positions = list(advanced.iter())
-    for run, section in {
-        "basic_depth_toggle": "depth", "basic_normal_toggle": "normal",
-        "basic_ppisp_toggle": "ppisp", "basic_bilateral_toggle": "bilateral",
-        "dataset_eval": "evaluation", "feature_random": "random-init",
-        "basic_sparsity_toggle": "sparsity",
-    }.items():
-        activation = advanced.find(f".//*[@data-for='row : pv_{run}_rows']")
-        details = advanced.find(f".//*[@id='sec-{section}']")
-        assert positions.index(activation) < positions.index(details)
-
-
 def test_bundled_locales_define_training_panel_strategy_and_color_keys():
     project_root = Path(__file__).parent.parent.parent
     locale_dir = project_root / "src" / "visualizer" / "gui" / "resources" / "locales"
 
     for locale_path in locale_dir.glob("*.json"):
-        data = json.loads(locale_path.read_text())
+        data = json.loads(locale_path.read_text(encoding="utf-8"))
         assert data["training"]["options.strategy.igs_plus"] == "IGS+"
         assert data["training"]["start_fix_settings"]
         assert data["training"]["action_start"]
@@ -351,6 +308,43 @@ def test_bundled_locales_define_training_panel_strategy_and_color_keys():
         assert data["training_panel"]["color_red_prefix"] == "R:"
         assert data["training_panel"]["color_green_prefix"] == "G:"
         assert data["training_panel"]["color_blue_prefix"] == "B:"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_sparsity_toggle_controls_popspa_rows_and_search(
+    training_panel_module, monkeypatch, enabled
+):
+    module = training_panel_module
+    params = SimpleNamespace(
+        has_params=lambda: True, mask_mode=SimpleNamespace(value=0),
+        use_depth_loss=False, use_normal_loss=False, ppisp=False,
+        use_exposure_correction=False, ppisp_use_controller=False,
+        use_bilateral_grid=False, strategy="mcmc", random=False,
+        enable_sparsity=enabled, enable_eval=False, eval_mask="", undistort=False,
+        noise_infill_mesh="",
+    )
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    panel = module.TrainingPanel()
+    assert panel._property_view_condition_visible("dep_sparsity") is enabled
+    view = module.property_view
+    sparsity_run = next(run for run in view.BASIC_RUNS if run.id == "sparsity")
+    assert sparsity_run.prop_ids == view.POPSPA_PROPS
+    assert sparsity_run.visibility_condition_id == "dep_sparsity"
+    assert not set(view.POPSPA_PROPS) & set(view.PROP_VISIBILITY_CONDITION_IDS)
+    # Search hides the whole run while sparsity is off, like ordinary rendering.
+    rows = [
+        dict(id=prop_id, kind="number", label_key="", name=prop_id,
+             tooltip_key="", precision=0, text="0", strategies=())
+        for prop_id in ("popspa_target_count", "popspa_sparsify_steps")
+    ]
+    binding = view.SectionBinding(
+        "sparsity", rows, lambda: params, {}, lambda _binding: None,
+        search_accessor=lambda: "s",
+        visibility_condition_id="dep_sparsity",
+        visibility_predicate=panel._property_view_condition_visible,
+    )
+    visible = {row["id"] for row in binding._records()}
+    assert visible == ({"popspa_target_count", "popspa_sparsify_steps"} if enabled else set())
 
 
 @pytest.fixture
@@ -506,6 +500,7 @@ def test_start_igs_gut_conflict_keeps_one_click_resolution(
     class Params:
         strategy = "igs+"
         gut = True
+        undistort = False
 
         def has_params(self):
             return True
@@ -708,9 +703,11 @@ def test_valid_start_preserves_point_cloud_save_flow(
 ):
     panel = training_panel_module.TrainingPanel()
     actions = []
-    params = SimpleNamespace(has_params=lambda: True, validate=lambda: "")
+    # No distortion: Start passes the distorted-camera check straight through.
+    params = SimpleNamespace(has_params=lambda: True, validate=lambda: "", undistort=False, gut=False)
     monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
     monkeypatch.setattr(training_panel_module.lf, "start_training", lambda: actions.append("start"))
+    monkeypatch.setattr(panel, "_scene_has_active_distorted_cameras", lambda: False)
     monkeypatch.setattr(panel, "_should_offer_pc_save", lambda: offer_save)
     monkeypatch.setattr(panel, "_show_save_pc_dialog", lambda: actions.append("save"))
     panel._start_after_consent()
@@ -736,6 +733,28 @@ def test_igs_conflict_resolution_synchronizes_viewer(training_panel_module, monk
     assert params.gut is False
     assert params.strategy == "igs+"
     assert updates == [("raster_backend", "3dgs")]
+
+
+@pytest.mark.parametrize(
+    ("enable_eval", "enabled", "noise_mesh", "eval_mask", "visible"),
+    [
+        (True, False, "scan.obj", "", True),
+        (True, False, "", "scan.obj", True),
+        (True, False, "", "cropbox", False),
+        (True, True, "", "cropbox", True),
+        (False, True, "scan.obj", "", False),
+    ],
+)
+def test_enabled_green_infill_stays_visible_once_its_mesh_is_gone(
+    training_panel_module, enable_eval, enabled, noise_mesh, eval_mask, visible
+):
+    params = SimpleNamespace(
+        enable_eval=enable_eval,
+        eval_green_infill=enabled,
+        noise_infill_mesh=noise_mesh,
+        eval_mask=eval_mask,
+    )
+    assert bool(training_panel_module._green_infill_option_visible(params)) is visible
 
 
 class _HandleStub:
@@ -839,8 +858,8 @@ def test_rejected_enable_does_not_change_other_features(training_panel_module, m
     ("3DGS", "basic_params", "backend"),
     ("strategy", "basic_params", "strategy"),
     ("SH_degree", "basic_params", "sh_degree"),
-    ("bg_image", "background", "background_fields"),
-    ("ppisp", "ppisp", "appearance"),
+    ("bg_image", "basic_params", "background_fields"),
+    ("ppisp", "appearance", "appearance"),
     ("resize_factor", "dataset", "dataset_fields"),
     ("save_steps", "save_steps", "save_steps"),
 ])
@@ -854,60 +873,6 @@ def test_search_keeps_bespoke_controls_reachable(training_panel_module, query, s
     panel._pv_search_query = "no-such-setting"
     assert not panel._bespoke_matches(field)
     assert not panel._bespoke_section_visible(section)
-
-
-def test_dataset_default_open_preserves_saved_chrome(training_panel_module):
-    panel = training_panel_module.TrainingPanel()
-    assert "dataset" not in panel._collapsed
-    assert "advanced_params" in panel._collapsed
-    panel.apply_chrome({"collapsed": ["dataset", "advanced_params"], "steps_scaling_lock": False})
-    assert "dataset" in panel._collapsed
-    saved = panel.capture_chrome()
-    restored = training_panel_module.TrainingPanel()
-    restored.apply_chrome(saved)
-    assert restored.capture_chrome() == saved
-    panel.apply_chrome({})
-    assert "dataset" not in panel._collapsed
-    assert "advanced_params" in panel._collapsed
-
-
-def test_dataset_is_a_main_section_before_advanced(training_panel_module):
-    """Dataset controls must remain available when the advanced section is collapsed."""
-    from xml.etree import ElementTree as ET
-
-    root = Path(__file__).resolve().parents[2]
-    document = ET.parse(root / "src/visualizer/gui/rmlui/resources/training.rml")
-    parents = {child: parent for parent in document.iter() for child in parent}
-    dataset = document.find(".//*[@data-if='pv_section_dataset_visible']")
-    advanced = document.find(".//*[@id='hdr-advanced-params']")
-    assert parents[dataset] is parents[advanced]
-    siblings = list(parents[advanced])
-    assert siblings.index(dataset) + 1 == siblings.index(advanced)
-    assert dataset.get("class") == "training-panel-block"
-    assert dataset.find(".//*[@id='hdr-dataset']").get("data-event-click") == "toggle_section('dataset')"
-    assert dataset.find(".//*[@id='sec-dataset']") is not None
-    assert "collapsed" not in dataset.find(".//*[@id='sec-dataset']").get("class").split()
-    assert dataset.find(".//*[@id='arrow-dataset']").text == "\u25bc"
-    assert dataset.find(".//*[@data-class-disabled-overlay='dataset_disabled']") is not None
-    assert dataset.find(".//select[@data-value='resize_factor_str']") is not None
-    assert dataset.find(".//input[@data-value='max_width_str']") is not None
-    for name in ("use_cpu_cache", "use_16bit_color"):
-        assert dataset.find(f".//input[@data-checked='{name}']") is not None
-    assert "dataset" not in training_panel_module.property_view.ADVANCED_SECTIONS
-
-
-
-@pytest.mark.parametrize("query", ["resize_factor", "max_width", "dataset path"])
-def test_dataset_search_does_not_open_advanced(training_panel_module, query):
-    module = training_panel_module
-    panel = module.TrainingPanel()
-    panel._pv_search_query = query
-    panel._collapsed = {"advanced_params", "dataset"}
-    assert panel._bespoke_section_visible("dataset")
-    assert not panel._bespoke_section_visible("advanced_params")
-    assert module.property_view.section_is_visible((), "dataset", panel._bespoke_section_visible)
-    assert not module.property_view.section_is_visible((), "advanced_params", panel._bespoke_section_visible)
-    assert panel._collapsed == {"advanced_params", "dataset"}
 
 
 def test_redesigned_rml_preserves_locks_and_groups_all_controls():
@@ -925,15 +890,12 @@ def test_redesigned_rml_preserves_locks_and_groups_all_controls():
     assert any(node.attrib.get("data-class-disabled-overlay") == "step_scaling_params_locked"
                for node in document.iter("div"))
     for section, runs in {
-        "camera": ("basic_undistort", "basic_mip_filter"),
-        "appearance": ("basic_exposure_correction",),
-        "masking": ("basic_live_start", "mask_invert", "mask_threshold", "mask_alpha", "mask_penalties"),
-        "depth": ("basic_depth_weight",),
-        "normal": ("basic_normal_weights",),
-        "background": ("basic_background", "bg_mode"),
-        "ppisp": ("appearance_tuning",),
-        "bilateral": ("bilateral",),
-        "random-init": ("init_random",),
+        "appearance": ("bilateral_toggle", "bilateral", "exposure_grid_start", "ppisp_toggle", "ppisp_registry"),
+        "refinement": ("refinement_locked", "refinement_registry"),
+        "learning-rates": ("learning_rates", "learning_rates_registry"),
+        "losses": ("loss_numbers", "losses_registry"),
+        "init": ("init_main", "init_random", "init_mesh"),
+        "evaluation": ("dataset_eval",),
     }.items():
         mounted = {node.attrib.get("data-for") for node in by_id[f"sec-{section}"].iter()}
         assert all(f"row : pv_{run}_rows" in mounted for run in runs)
@@ -986,21 +948,29 @@ class _ParamsStub:
         self.sh_degree_interval = 1000
         self.ppisp_controller_activation_step = 5678
         self.enable_eval = False
+        self.noise_infill_mesh = ""
+        self.eval_green_infill = False
         self.eval_mask = ""
-        self.eval_mask_invert = False
+        self.eval_mask_report = ""
         self.save_steps = [7000]
         self.eval_steps = []
         self.bg_color = (0.0, 0.0, 0.0)
         self.bg_image_path = ""
         self.auto_scaled_for = None
+        self.undistort = False
+        self.gut = False
+        self.strategy = "mrnf"
 
     def has_params(self):
         return True
 
-    def apply_step_scaling(self, value):
-        scale = value / self.steps_scaler if self.steps_scaler else value
-        self.steps_scaler = value
-        self.iterations = int(self.iterations * scale)
+    def validate(self):
+        return ""
+
+    def set_scaled_iterations(self, target):
+        scale = target / self.iterations
+        self.steps_scaler *= scale
+        self.iterations = target
         self.start_refine = int(self.start_refine * scale)
         self.stop_refine = int(self.stop_refine * scale)
         self.grow_until_iter = int(self.grow_until_iter * scale)
@@ -1021,6 +991,7 @@ class _ParamsStub:
 class _StrategyParamsStub:
     def __init__(self):
         self._strategy = "mrnf"
+        self.eval_mask = ""
         self._slots = {
                 "mrnf": {
                 "max_cap": 5_000_000,
@@ -1028,7 +999,6 @@ class _StrategyParamsStub:
                 "scaling_lr": 0.007,
                 "lambda_dssim": 0.2,
                 "init_opacity": 0.5,
-                "prune_ratio": 0.6,
                 "sh_degree": 3,
                 "depth_loss_mode": "ssi",
                 "ppisp_controller_activation_step": 25_000,
@@ -1042,7 +1012,6 @@ class _StrategyParamsStub:
                 "scaling_lr": 0.02,
                 "lambda_dssim": 0.35,
                 "init_opacity": 0.1,
-                "prune_ratio": 0.4,
                 "sh_degree": 2,
                 "depth_loss_mode": "ssi-depth",
                 "ppisp_controller_activation_step": 12_000,
@@ -1215,7 +1184,6 @@ def test_strategy_switch_resyncs_generated_rows_and_requests_panel_update(
     assert panel._text_bufs[binding.input_key("scaling_lr")] == "0.020000"
     assert panel._get_scrub_value("lambda_dssim") == pytest.approx(0.35)
     assert panel._get_scrub_value("init_opacity") == pytest.approx(0.1)
-    assert panel._get_scrub_value("prune_ratio") == pytest.approx(0.4)
     assert model.bindings["sh_degree_str"][0]() == "2"
     assert model.bindings["depth_loss_mode_str"][0]() == "ssi-depth"
     assert panel._text_bufs["ppisp_activation_step_str"] == "12,000"
@@ -1250,6 +1218,25 @@ def test_auto_scale_marker_survives_reset_but_not_dataset_change(
     assert params.auto_scaled_for == 600
 
 
+def test_failed_auto_scale_retries_same_camera_count(training_panel_module, monkeypatch):
+    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
+    scene = SimpleNamespace(active_camera_count=480)
+    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
+    panel = training_panel_module.TrainingPanel()
+    params = _ParamsStub()
+    assert panel._try_auto_scale_steps(params)
+    scene.active_camera_count = 560
+    with monkeypatch.context() as patch:
+        def reject(count):
+            raise ValueError("iterations out of range")
+        patch.setattr(params, "auto_scale_steps", reject)
+        with pytest.raises(ValueError, match="iterations"):
+            panel._try_auto_scale_steps(params)
+    assert panel._auto_scaled_for_cameras == 480
+    assert panel._try_auto_scale_steps(params)
+    assert params.auto_scaled_for == 560
+
+
 def test_auto_scale_user_override_survives_camera_change_until_relocked(
     training_panel_module, monkeypatch
 ):
@@ -1277,6 +1264,29 @@ def test_auto_scale_user_override_survives_camera_change_until_relocked(
     assert params.auto_scaled_for == 800
 
 
+def test_paused_iteration_limit_rejects_current_step_without_scaling(
+    training_panel_module, monkeypatch
+):
+    params = _ParamsStub()
+    params.iterations = 100
+    params.steps_scaler = 2.0
+    params.grow_until_iter = 50
+    monkeypatch.setattr(
+        training_panel_module,
+        "RuntimeState",
+        SimpleNamespace(
+            training_state=SimpleNamespace(value="paused"),
+            iteration=SimpleNamespace(value=100),
+        ),
+    )
+    panel = training_panel_module.TrainingPanel()
+
+    assert panel._set_iterations(params, 99) is False
+    assert params.iterations == 100
+    assert params.steps_scaler == 2.0
+    assert params.grow_until_iter == 50
+
+
 def test_training_panel_progress_updates_bound_value(training_panel_module, monkeypatch):
     panel = training_panel_module.TrainingPanel()
     panel._handle = _HandleStub()
@@ -1293,6 +1303,46 @@ def test_training_panel_progress_updates_bound_value(training_panel_module, monk
     assert panel._update_progress() is True
     assert panel._progress_value == "0.25"
     assert panel._handle.dirty_fields == ["progress_value"]
+
+
+def test_densify_vram_bar_counts_down_the_room_until_vram_is_full(training_panel_module, monkeypatch):
+    module = training_panel_module
+    texts = {
+        "training_panel.densify_vram_left": "+%s Gaussians · %s GiB left",
+        "training_panel.densify_vram_full": "Full at %s Gaussians",
+    }
+    monkeypatch.setattr(module.lf.ui, "tr", lambda key: texts.get(key, key))
+    runtime = SimpleNamespace(
+        trainer_state=_make_signal("running"),
+        iteration=_make_signal(1000),
+        num_gaussians=_make_signal(1_500_000),
+    )
+    monkeypatch.setattr(module, "RuntimeState", runtime)
+    room = None
+    monkeypatch.setattr(module.lf, "trainer_densification_vram", lambda: room)
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+    model = _ModelStub()
+    panel._bind_status(model, None)
+
+    def value(name):
+        return model.bindings[name][0]()
+
+    # Hidden until a refine measured the room.
+    assert panel._update_densify_vram() is False
+    assert value("show_densify_vram") is False
+
+    room = {"capacity": 2_000_000, "bytes_per_gaussian": 1024}
+    runtime.iteration.value = 1100
+    assert panel._update_densify_vram() is True
+    assert value("show_densify_vram") is True
+    assert value("densify_vram_text") == "+500.0K Gaussians · 0.48 GiB left"
+    assert value("densify_vram_value") == "0.75"
+    assert value("densify_vram_class").endswith("densify-vram--level-2")
+
+    runtime.num_gaussians.value = 2_000_000
+    assert value("densify_vram_text") == "Full at 2,000,000 Gaussians"
+    assert value("densify_vram_class").endswith("densify-vram--level-4")
 
 
 def test_training_panel_uses_dirty_update_policy(training_panel_module):
@@ -1836,6 +1886,30 @@ def test_training_rml_no_longer_includes_ppisp_auto_toggle():
     assert "label_ppisp_auto" not in content
 
 
+def test_training_rml_makes_every_panel_section_collapsible(training_panel_module):
+    project_root = Path(__file__).parent.parent.parent
+    training_rml = project_root / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "training.rml"
+    content = training_rml.read_text()
+
+    panel_blocks = {"basic_params", "advanced_params"}
+    for name in training_panel_module.SECTIONS:
+        if name in panel_blocks:
+            continue
+        dom_name = name.replace("_", "-")
+        assert f'id="hdr-{dom_name}" data-event-click="toggle_section(\'{name}\')"' in content
+        assert f'id="arrow-{dom_name}"' in content
+        assert f'class="section-content collapsed" id="sec-{dom_name}"' in content
+
+
+def test_training_panel_restores_new_sections_collapsed(training_panel_module):
+    panel = training_panel_module.TrainingPanel.__new__(training_panel_module.TrainingPanel)
+    panel._handle = None
+    panel.apply_chrome({"expanded": ["losses", "retired_section"]})
+
+    assert panel._collapsed == training_panel_module.INITIALLY_COLLAPSED - {"losses"}
+    assert panel.capture_chrome()["expanded"] == ["basic_params", "losses"]
+
+
 def test_training_rml_exposes_mrnf_grow_until_iter():
     project_root = Path(__file__).parent.parent.parent
     training_rml = project_root / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "training.rml"
@@ -1926,20 +2000,53 @@ def test_browse_background_image_uses_current_image_dialog(training_panel_module
     assert panel._handle.dirty_all_count == 1
 
 
-# Catches a cleared path leaving inversion active or a browse action ignoring its start directory.
-def test_eval_mesh_browser_sets_path_and_clear_resets_invert(
-    training_panel_module, monkeypatch
+# Catches the mesh resolution row showing for splat or point inits, or a file probe on every redraw.
+def test_mesh_resolution_row_follows_the_init_file(training_panel_module, monkeypatch):
+    dataset = SimpleNamespace(init_path="", has_params=lambda: True)
+    probes = []
+
+    def is_mesh_file(path):
+        probes.append(path)
+        return path.endswith(".obj")
+
+    monkeypatch.setattr(
+        training_panel_module,
+        "lf",
+        SimpleNamespace(dataset_params=lambda: dataset, io=SimpleNamespace(is_mesh_file=is_mesh_file)),
+    )
+    panel = training_panel_module.TrainingPanel()
+
+    assert panel._property_view_condition_visible("dep_init_mesh") is False
+    dataset.init_path = "/scan/model.obj"
+    assert panel._property_view_condition_visible("dep_init_mesh") is True
+    assert panel._property_view_condition_visible("dep_init_mesh") is True
+    dataset.init_path = "/scan/points.ply"
+    assert panel._property_view_condition_visible("dep_init_mesh") is False
+    assert probes == ["/scan/model.obj", "/scan/points.ply"]
+
+    training_rml = Path(__file__).parent.parent.parent / "src/visualizer/gui/rmlui/resources/training.rml"
+    content = training_rml.read_text()
+    guard = content.index('<div data-if="dep_init_mesh">')
+    assert guard < content.index("pv_init_mesh_rows") < content.index("</div>", guard + 1)
+
+
+# Catches a cleared path leaving pixel sets listed or a browse action ignoring its start directory.
+def test_eval_mesh_browser_sets_path_and_clear_resets_the_report(
+    training_panel_module, monkeypatch, tmp_path
 ):
     panel = training_panel_module.TrainingPanel()
     panel._handle = _HandleStub()
     params = _ParamsStub()
-    params.eval_mask = "/tmp/current/mask.obj"
-    params.eval_mask_invert = True
+    current_dir = tmp_path / "current"
+    current_dir.mkdir()
+    params.eval_mask = str(current_dir / "mask.obj")
+    selected_path = str(tmp_path / "new" / "mask.ply")
+    params.eval_mask_report = "inverted,mask"
     calls = []
 
     def open_mesh_file_dialog(start_dir):
         calls.append(start_dir)
-        return "/tmp/new/mask.ply"
+        return selected_path
 
     monkeypatch.setattr(
         training_panel_module,
@@ -1951,13 +2058,36 @@ def test_eval_mesh_browser_sets_path_and_clear_resets_invert(
     )
 
     panel._on_action(None, None, ["browse_eval_mask"])
-    assert calls == ["/tmp/current"]
-    assert params.eval_mask == "/tmp/new/mask.ply"
+    assert calls == [str(current_dir)]
+    assert params.eval_mask == selected_path
 
     panel._on_action(None, None, ["clear_eval_mask"])
     assert params.eval_mask == ""
-    assert params.eval_mask_invert is False
+    assert params.eval_mask_report == ""
     assert panel._handle.dirty_all_count == 2
+
+
+# Catches the headline select or the also-score checkboxes writing a list that loses the headline, keeps the headline
+# as an extra set, or stores the plain mask as a report.
+def test_eval_report_headline_and_also_scored_sets(training_panel_module, monkeypatch):
+    panel = training_panel_module.TrainingPanel()
+    panel._handle = _HandleStub()
+    params = _ParamsStub()
+    params.eval_mask = "cropbox"
+    monkeypatch.setattr(training_panel_module, "lf", SimpleNamespace(optimization_params=lambda: params))
+
+    panel._set_eval_also_scored("inverted", True)
+    assert params.eval_mask_report == "mask,inverted"
+    panel._set_eval_also_scored("unmasked", True)
+    assert params.eval_mask_report == "mask,unmasked,inverted"
+    panel._set_eval_report("inverted", training_panel_module._eval_report_sets(params)[1:])
+    assert params.eval_mask_report == "inverted,unmasked"
+    panel._set_eval_also_scored("mask", True)
+    assert params.eval_mask_report == "inverted,mask,unmasked"
+    assert training_panel_module._eval_report_sets(params)[0] == "inverted"
+    panel._set_eval_report("mask", ["unmasked"])
+    panel._set_eval_also_scored("unmasked", False)
+    assert params.eval_mask_report == ""
 
 
 def test_training_panel_no_longer_uses_removed_image_dialog_alias():
@@ -2561,6 +2691,64 @@ def test_paused_stored_session_shows_paused_badge_and_resume(
         runtime.total_iterations._fallback = 0
 
 
+def test_late_restore_failure_notifies_panel_and_keeps_resume_disabled(
+    training_panel_module, monkeypatch
+):
+    session = {
+        "available": True,
+        "iteration": 7000,
+        "max_iterations": 30000,
+        "strategy": "mrnf",
+        "completed": False,
+        "hydrated": False,
+        "restoring": True,
+        "error": "",
+    }
+    monkeypatch.setattr(training_panel_module, "_training_session_state", lambda: session)
+    panel = training_panel_module.TrainingPanel()
+    panel._handle = _HandleStub()
+    model = _ModelStub()
+    runtime = training_panel_module.RuntimeState
+    elapsed = [0.0]
+    scheduled = []
+    monkeypatch.setattr(
+        training_panel_module, "time",
+        SimpleNamespace(monotonic=lambda: elapsed[0], time=lambda: elapsed[0]),
+    )
+    monkeypatch.setattr(panel, "_schedule_deferred_update", scheduled.append)
+    for name in "_sync_auto_scale_markers _sync_text_bufs _update_step_repeat " \
+                "_update_progress _update_save_steps _update_color_swatch " \
+                "_update_loss_graph _update_psnr_graph".split():
+        monkeypatch.setattr(panel, name, lambda *_args: False)
+    monkeypatch.setattr(panel._scrub_fields, "sync_all", lambda: False)
+    panel._bind_visibility(model, lambda: _ParamsStub(), lambda: _DatasetStub())
+    panel._subscribe_reactive_state()
+
+    try:
+        runtime.has_trainer.value = True
+        runtime.trainer_state.value = "paused"
+        panel._handle.request_update_count = 0
+        panel.on_update(None)
+        assert scheduled == []
+        assert model.bindings["show_ctrl_paused"][0]() is False
+        generation = runtime.stored_session_generation.value
+
+        # Simulate a restore that finishes well beyond the old 30-second cap.
+        elapsed[0] = 60.0
+        session.update(restoring=False, error="Project trainer restore failed")
+        runtime.stored_session_generation.value = generation + 1
+
+        assert panel._handle.request_update_count == 1
+        assert model.bindings["show_ctrl_paused"][0]() is False
+        assert model.bindings["show_ctrl_error"][0]() is True
+    finally:
+        panel._unsubscribe_reactive_state()
+        runtime.has_trainer._fallback = False
+        runtime.training_state._fallback = "idle"
+        runtime.iteration._fallback = 0
+        runtime.total_iterations._fallback = 0
+
+
 def test_stopped_stored_session_keeps_stopped_mode_and_edit_controls(
     training_panel_module, monkeypatch
 ):
@@ -2759,42 +2947,6 @@ def test_show_save_pc_dialog_message_depends_on_project_binding(
     ]
 
 
-def test_enabled_features_have_independent_parameter_sections():
-    """Collapsing one feature must not hide another feature or expose incompatible PPISP controls."""
-    from xml.etree import ElementTree as ET
-
-    root = Path(__file__).resolve().parents[2]
-    document = ET.parse(root / "src/visualizer/gui/rmlui/resources/training.rml")
-    advanced = document.find(".//*[@id='sec-advanced-params']")
-    sections = {name: advanced.find(f".//*[@id='sec-{name}']") for name in (
-        "depth", "normal", "ppisp", "bilateral", "exposure", "evaluation", "random-init", "sparsity")}
-    for name, section in sections.items():
-        assert section is not None, name
-        for other in sections:
-            if name != other:
-                assert section.find(f".//*[@id='sec-{other}']") is None
-    assert sections["depth"].find(".//*[@data-for='row : pv_basic_normal_weights_rows']") is None
-    assert sections["normal"].find(".//*[@data-for='row : pv_basic_depth_weight_rows']") is None
-    assert sections["evaluation"].find(".//*[@data-value='test_every_str']") is not None
-    eval_all = sections["evaluation"].find(".//*[@data-for='row : pv_dataset_eval_train_rows']")
-    assert eval_all is not None
-    holdout = sections["evaluation"].find(".//*[@data-tooltip='training.tooltip.test_every']")
-    assert "dep_eval_holdout" in holdout.get("data-if")
-    assert sections["random-init"].find(".//*[@data-for='row : pv_init_random_rows']") is not None
-    basic_params = document.find(
-        ".//div[@class='training-panel-block'][@data-if='pv_section_basic_params_visible']"
-    )
-    assert basic_params is not None
-    assert basic_params.find(".//*[@data-value='sh_degree_str']") is not None
-    assert advanced.find(".//*[@data-value='sh_degree_str']") is None
-    for name in ("ppisp", "bilateral"):
-        parent = next(node for node in advanced.iter() if sections[name] in list(node))
-        assert "!dep_exposure_correction" in parent.get("data-if")
-    for run in ("ppisp_exif", "appearance_tuning", "bilateral", "exposure_grid_start"):
-        assert sections["exposure"].find(f".//*[@data-for='row : pv_{run}_rows']") is not None
-
-
-
 def test_error_details_do_not_participate_in_toolbar_layout():
     """Long training errors must remain outside the action row so recovery buttons stay usable."""
     from xml.etree import ElementTree as ET
@@ -2858,3 +3010,692 @@ def test_restored_control_echo_is_not_an_edit(
     assert getattr(params, prop) == changed
     setter(*args, changed)
     assert params.writes == [(prop, changed)]
+
+
+@pytest.mark.parametrize(
+    ("prop", "saved", "control_echo"),
+    [
+        ("init_opacity", 0.5, 0.4999999701976776),
+        ("lambda_dssim", 0.2, 0.20000000298023224),
+    ],
+)
+def test_slider_float_echo_does_not_edit_saved_value(
+    training_panel_module, monkeypatch, prop, saved, control_echo
+):
+    class Params:
+        def __init__(self):
+            self.value = saved
+            self.writes = []
+
+        def has_params(self):
+            return True
+
+        def __getattr__(self, name):
+            if name == prop:
+                return self.value
+            raise AttributeError(name)
+
+        def set(self, name, value):
+            self.writes.append((name, value))
+            self.value = value
+
+    params = Params()
+    monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
+    panel = training_panel_module.TrainingPanel()
+    panel._set_slider_prop(prop, control_echo)
+    assert params.writes == []
+    assert params.value == saved
+
+    panel._set_slider_prop(prop, saved + 0.01)
+    assert params.writes == [(prop, saved + 0.01)]
+
+    panel._set_slider_prop(prop, saved + 0.010002)
+    assert params.writes[-1] == (prop, saved + 0.010002)
+
+
+@pytest.mark.parametrize("completed", [False, True])
+@pytest.mark.parametrize("runtime_iteration", [0, 1776])
+def test_stored_session_iteration_does_not_report_a_live_rate(
+    training_panel_module, monkeypatch, completed, runtime_iteration
+):
+    module = training_panel_module
+    runtime = SimpleNamespace(iteration=_make_signal(0), has_trainer=_make_signal(False))
+    monkeypatch.setattr(module, "RuntimeState", runtime)
+    now = [10.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    panel = module.TrainingPanel()
+    model = _ModelStub()
+    panel._bind_status(model, lambda: None)
+    status = model.bindings["status_iteration"][0]
+    status()  # The panel is evaluated before a project is opened.
+    session = _stub_stored_session(
+        module, monkeypatch, iteration=1776, completed=completed
+    )
+    runtime.iteration.value = runtime_iteration
+    now[0] += 0.4
+
+    assert status() == "status.iteration 1,776"
+    assert module._rate_tracker.samples == []
+
+    # Hydrating and resuming starts a fresh measurement at the stored counter.
+    session["hydrated"] = True
+    runtime.has_trainer.value = True
+    runtime.iteration.value = 1776
+    assert "(0.0 training_panel.iters_per_sec)" in status()
+    now[0] += 1.0
+    runtime.iteration.value += 373
+    assert "(373.0 training_panel.iters_per_sec)" in status()
+
+
+def test_live_iteration_rate_matches_existing_window(training_panel_module, monkeypatch):
+    module = training_panel_module
+    runtime = SimpleNamespace(iteration=_make_signal(0), has_trainer=_make_signal(True))
+    monkeypatch.setattr(module, "RuntimeState", runtime)
+    # Saving a live run also exposes a stored session. It must not hide live rates.
+    _stub_stored_session(module, monkeypatch, iteration=373, hydrated=False)
+    now = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    model = _ModelStub()
+    module.TrainingPanel()._bind_status(model, lambda: None)
+    status = model.bindings["status_iteration"][0]
+    samples = []
+    for elapsed, iteration in [(0, 0), (1, 373), (2, 746), (3, 746), (6, 1119)]:
+        now[0] = elapsed
+        runtime.iteration.value = iteration
+        # Reference the existing five-second estimator, including paused updates.
+        shown_iteration = iteration or 373
+        samples.append((shown_iteration, elapsed))
+        samples = [(i, t) for i, t in samples if elapsed - t <= 5.0]
+        dt = samples[-1][1] - samples[0][1]
+        expected = (samples[-1][0] - samples[0][0]) / dt if dt > 0 else 0.0
+        assert status() == (
+            f"status.iteration {shown_iteration:,} ({expected:.1f} training_panel.iters_per_sec)"
+        )
+
+
+@pytest.mark.parametrize("key", ["messages.err_distorted_images", "messages.err_non_pinhole"])
+def test_camera_error_resolves_locale_when_presented(training_panel_module, monkeypatch, key):
+    panel = training_panel_module.TrainingPanel()
+    model = _ModelStub()
+    panel._bind_status(model, lambda: None)
+    monkeypatch.setattr(training_panel_module.lf, "trainer_error", lambda: "Readable English guidance", raising=False)
+    monkeypatch.setattr(training_panel_module.lf, "trainer_error_key", lambda: key, raising=False)
+    get_message = model.bindings["error_message"][0]
+    for translation in ("Aktivieren Sie GUT im Trainingspanel.", "Activez GUT dans le panneau Entraînement."):
+        monkeypatch.setattr(training_panel_module.lf.ui, "tr", lambda value: translation if value == key else value)
+        assert get_message() == translation
+    monkeypatch.setattr(training_panel_module.lf, "trainer_error", lambda: "Other diagnostic")
+    monkeypatch.setattr(training_panel_module.lf, "trainer_error_key", lambda: None)
+    assert get_message() == "Other diagnostic"
+    monkeypatch.setattr(training_panel_module.lf, "trainer_error_key", lambda: "unknown.key")
+    assert get_message() == "Other diagnostic"
+    monkeypatch.setattr(training_panel_module.lf, "trainer_error", lambda: None)
+
+    def unexpected_key_lookup():
+        pytest.fail("No localization lookup is needed without an error")
+
+    monkeypatch.setattr(training_panel_module.lf, "trainer_error_key", unexpected_key_lookup)
+    assert get_message() == ""
+
+
+def test_camera_guidance_locales_use_gui_options():
+    locale_dir = Path(__file__).resolve().parents[2] / "src/visualizer/gui/resources/locales"
+    locales = list(locale_dir.glob("*.json"))
+    assert len(locales) == 10
+    for path in locales:
+        messages = json.loads(path.read_text(encoding="utf-8"))["messages"]
+        for key in ("err_distorted_images", "err_non_pinhole"):
+            assert "--gut" not in messages[key], path.name
+            assert "--undistort" not in messages[key], path.name
+            assert "GUT" in messages[key], path.name
+
+
+def test_trainer_error_api_without_manager(lf):
+    assert lf.trainer_error() is None
+    assert lf.trainer_error_key() is None
+
+
+@pytest.fixture
+def ready_panel_settings(training_panel_module, monkeypatch):
+    module = training_panel_module
+    callbacks = {}
+    monkeypatch.setattr(module.lf.ui, "schedule_on_ui_thread", lambda callback: callback(), raising=False)
+    next_token = iter(range(1000))
+
+    def subscribe(path, callback):
+        token = next(next_token)
+        callbacks[token] = (path, callback)
+        return token
+
+    monkeypatch.setattr(module.lf, "on_property_change", subscribe, raising=False)
+    monkeypatch.setattr(module.lf, "unsubscribe_property_change", callbacks.pop, raising=False)
+    monkeypatch.setattr(module.lf.ui, "property_group_info", lambda group: {
+        "properties": [{"id": name} for name in (
+            ("iterations", "max_cap", "enable_eval", "bg_mode", "strategy", "bg_color", "eval_mask", "ppisp_controller_activation_step", "steps_scaler")
+            if group == "optimization" else ("max_width", "test_every")
+        )]
+    })
+    params = _ParamsStub()
+    params.max_cap = 5_000_000
+    params.iterations = 30_000
+    dataset = _DatasetStub()
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    monkeypatch.setattr(module.lf, "dataset_params", lambda: dataset)
+    monkeypatch.setattr(module, "RuntimeState", SimpleNamespace(**{
+        name: _make_signal(value) for name, value in {
+            "trainer_state": "ready", "language_generation": 0,
+            "iteration": 0, "num_gaussians": 0,
+        }.items()
+    }))
+    # Use the real native-signal facade for subscription lifetime tests.
+    native_state = import_module("lfs_plugins.ui").RuntimeState
+    for name in ("training_running", "training_state", "trainer_loaded", "total_iterations",
+                 "loss", "eval_psnr", "scene_generation", "stored_session_generation"):
+        setattr(module.RuntimeState, name, getattr(native_state, name))
+    for name in ("iteration", "num_gaussians", "language_generation"):
+        setattr(module.RuntimeState, name, getattr(native_state, name))
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+    rows = [{"id": name, "kind": "number", "is_int": True, "precision": 0,
+             "strategies": (), "name": name, "label_key": "", "tooltip_key": "",
+             "step": 1, "min": 0, "max": 10_000_000, "items": []}
+            for name in ("iterations", "max_cap")]
+    binding = module.property_view.SectionBinding(
+        "limits", rows, lambda: params, panel._text_bufs, panel._queue_pv_publish)
+    panel._pv_bindings = (binding,)
+    for name in ("_sync_section_states", "_update_step_repeat", "_update_progress",
+                 "_update_save_steps", "_update_color_swatch", "_update_loss_graph",
+                 "_update_psnr_graph", "_flush_pv_publish", "_sync_start_feedback"):
+        monkeypatch.setattr(panel, name, lambda *_args: False)
+    monkeypatch.setattr(panel._scrub_fields, "sync_all", lambda: False)
+    panel.on_update(None)
+    panel.on_update(None)
+    panel._handle = _HandleStub()
+    panel._subscribe_reactive_state()
+
+    def change(group, name, value):
+        target = params if group == "optimization" else dataset
+        old = getattr(target, name, None)
+        setattr(target, name, value)
+        for path, callback in list(callbacks.values()):
+            if path == f"{group}.{name}":
+                callback(old, value)
+
+    yield panel, params, dataset, binding, change, callbacks
+    panel._unsubscribe_reactive_state()
+
+
+def test_external_settings_refresh_ready_panel_before_start(ready_panel_settings):
+    panel, params, dataset, binding, change, _ = ready_panel_settings
+    change("optimization", "iterations", 600)
+    change("optimization", "max_cap", 100_000)
+    change("optimization", "bg_mode", "random")
+    assert panel._handle.request_update_count == 1
+    assert panel.on_update(None)
+    assert panel._text_bufs[binding.input_key("iterations")] == "600"
+    assert panel._text_bufs[binding.input_key("max_cap")] == "100,000"
+    assert panel._handle.dirty_all_count == 1
+    assert params.iterations == 600
+    assert dataset.test_every == 8
+
+
+def test_external_dataset_settings_refresh_text_fields(ready_panel_settings):
+    panel, _, _, _, change, _ = ready_panel_settings
+    change("dataset", "max_width", 1024)
+    change("dataset", "test_every", 16)
+    assert panel._handle.request_update_count == 1
+    panel.on_update(None)
+    assert panel._text_bufs["max_width_str"] == "1,024"
+    assert panel._text_bufs["test_every_str"] == "16"
+
+
+def test_settings_subscriptions_close_and_remount_once(ready_panel_settings):
+    panel, _, _, _, change, callbacks = ready_panel_settings
+    count = len(callbacks)
+    assert count == 11
+    panel._subscribe_reactive_state()
+    assert len(callbacks) == count
+    panel._unsubscribe_reactive_state()
+    assert not callbacks
+    change("optimization", "iterations", 600)
+    assert panel._handle.request_update_count == 0
+    panel._subscribe_reactive_state()
+    assert len(callbacks) == count
+    change("optimization", "iterations", 700)
+    assert panel._handle.request_update_count == 1
+
+
+def test_idle_updates_preserve_draft_and_do_not_republish(ready_panel_settings):
+    panel, _, _, binding, _, _ = ready_panel_settings
+    key = binding.input_key("iterations")
+    panel._text_bufs[key] = "123"
+    for _ in range(3):
+        assert panel.on_update(None) is False
+    assert panel._text_bufs[key] == "123"
+    assert panel._handle.dirty_all_count == 0
+    assert panel._handle.request_update_count == 0
+
+
+def test_settings_notification_defers_ui_work(
+    ready_panel_settings, training_panel_module, monkeypatch
+):
+    panel, _, _, _, change, _ = ready_panel_settings
+    scheduled = []
+    monkeypatch.setattr(training_panel_module.lf.ui, "schedule_on_ui_thread", scheduled.append)
+    change("optimization", "iterations", 600)
+    change("optimization", "max_cap", 100_000)
+    assert len(scheduled) == 1
+    assert panel._handle.request_update_count == 0
+    assert panel._handle.dirty_all_count == 0
+    scheduled.pop()()
+    assert panel._handle.request_update_count == 1
+    panel.on_update(None)
+    assert panel._handle.dirty_all_count == 1
+
+
+@pytest.mark.parametrize("changed_property", ["max_cap", "iterations"])
+def test_external_change_preserves_active_numeric_draft(ready_panel_settings, changed_property):
+    panel, params, _, binding, change, _ = ready_panel_settings
+    binding.begin_edit("iterations")
+    binding.update_draft("iterations", "123")
+    change("optimization", changed_property, 100_000)
+    panel.on_update(None)
+    assert panel._text_bufs[binding.input_key("iterations")] == "123"
+    if changed_property == "max_cap":
+        assert panel._text_bufs[binding.input_key("max_cap")] == "100,000"
+    binding.commit("iterations")
+    binding.finish_edit("iterations")
+    assert params.iterations == 123
+    change("optimization", "iterations", 700)
+    panel.on_update(None)
+    assert panel._text_bufs[binding.input_key("iterations")] == "700"
+
+
+class _DraftInput:
+    def __init__(self):
+        self.listeners = {}
+
+    def add_event_listener(self, name, callback):
+        self.listeners[name] = callback
+
+    def parent(self):
+        return self
+
+
+@pytest.mark.parametrize("key,group,prop,value", [
+    ("max_width_str", "dataset", "max_width", 1024),
+    ("test_every_str", "dataset", "test_every", 16),
+    ("eval_mask_spec_str", "optimization", "eval_mask", "changed"),
+    ("ppisp_activation_step_str", "optimization", "ppisp_controller_activation_step", 2000),
+    ("bg_color_hex", "optimization", "bg_color", (0.5, 0.25, 1.0)),
+    ("bg_color_r", "optimization", "bg_color", (0.5, 0.25, 1.0)),
+])
+def test_external_change_preserves_manual_draft(
+    ready_panel_settings, training_panel_module, key, group, prop, value
+):
+    panel, _, _, _, change, _ = ready_panel_settings
+    element = _DraftInput()
+    panel._escape_revert.bind(element, key,
+                             lambda: panel._canonical_text_buf_value(key),
+                             lambda snapshot: panel._restore_number_input_snapshot(key, snapshot))
+    element.listeners["focus"](None)
+    panel._text_bufs[key] = "123"
+    change("optimization", "max_cap", 100_000)
+    panel.on_update(None)
+    assert panel._text_bufs[key] == "123"
+    change(group, prop, value)
+    panel.on_update(None)
+    if prop == "bg_color":
+        training_panel_module.TrainingPanel._update_color_swatch(
+            panel, SimpleNamespace(get_element_by_id=lambda _id: None))
+    assert panel._text_bufs[key] == "123"
+    element.listeners["blur"](None)
+    change(group, prop, value)
+    panel.on_update(None)
+    assert panel._text_bufs[key] == panel._canonical_text_buf_value(key)
+
+
+def test_unrelated_notification_does_not_reset_unedited_buffers(ready_panel_settings):
+    panel, _, _, binding, change, _ = ready_panel_settings
+    key = binding.input_key("iterations")
+    panel._text_bufs[key] = "030000"
+    panel._text_bufs["new_step_str"] = "123"
+    change("dataset", "max_width", 1024)
+    panel.on_update(None)
+    assert panel._text_bufs[key] == "030000"
+    assert panel._text_bufs["new_step_str"] == "123"
+    assert panel._text_bufs["max_width_str"] == "1,024"
+
+
+def test_pending_settings_callback_does_not_cross_unmount(
+    ready_panel_settings, training_panel_module, monkeypatch
+):
+    panel, _, _, _, change, callbacks = ready_panel_settings
+    scheduled = []
+    monkeypatch.setattr(training_panel_module.lf.ui, "schedule_on_ui_thread", scheduled.append)
+    stale_callback = next(callback for path, callback in callbacks.values()
+                          if path == "optimization.iterations")
+    change("optimization", "iterations", 600)
+    assert len(scheduled) == 1
+    old_handle = panel._handle
+    panel.on_unmount(SimpleNamespace(remove_data_model=lambda _name: None))
+    scheduled[0]()
+    stale_callback(600, 700)
+    assert old_handle.request_update_count == 0
+    assert not panel._params_refresh_pending
+    panel._handle = _HandleStub()
+    panel._subscribe_reactive_state()
+    scheduled[0]()
+    stale_callback(700, 800)
+    assert panel._handle.request_update_count == 0
+    assert not panel._params_refresh_pending
+    change("optimization", "iterations", 900)
+    assert len(scheduled) == 2
+    scheduled[1]()
+    assert panel._handle.request_update_count == 1
+
+
+@pytest.mark.parametrize("prop,value,expected", [("iterations", 40000, "35,000"), ("steps_scaler", 2.0, "20,000")])
+def test_external_change_refreshes_derived_activation_step(ready_panel_settings, prop, value, expected):
+    panel, params, _, _, change, _ = ready_panel_settings
+    params.ppisp_controller_activation_step = -1
+    change("optimization", prop, value)
+    panel.on_update(None)
+    assert panel._text_bufs["ppisp_activation_step_str"] == expected
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_label_reset_respects_coupled_step_lock(training_panel_module, monkeypatch, locked):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._auto_scale_steps_locked = locked
+    monkeypatch.setattr(panel, "_can_edit_parameters", lambda: True)
+    params = SimpleNamespace(has_params=lambda: True, strategy="mrnf",
+        prop_info=lambda prop: {"readonly": False}, builtin_default=lambda prop: 100)
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    prop = next(run.prop_ids[0] for run in module.property_view.RUNS
+                if run.disabled_condition_id == "step_scaling_params_locked")
+    assert panel._reset_default(prop) == (None if locked else 100)
+
+
+@pytest.mark.parametrize("state,iteration,editable", [
+    ("ready", 0, True),
+    ("ready", 100, False),
+    ("running", 100, False),
+    ("paused", 100, False),
+    ("completed", 100, True),
+    ("stopped", 100, True),
+    ("error", 100, True),
+])
+def test_configuration_editability_follows_run_state(
+    training_panel_module, monkeypatch, state, iteration, editable
+):
+    module = training_panel_module
+    monkeypatch.setattr(module, "RuntimeState", SimpleNamespace(
+        trainer_state=_make_signal(state), iteration=_make_signal(iteration)))
+    params = SimpleNamespace(has_params=lambda: True, strategy="mrnf",
+        prop_info=lambda prop: {"readonly": False}, builtin_default=lambda prop: 100)
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    panel = module.TrainingPanel()
+    model = _ModelStub()
+    panel._bind_disabled(model, lambda: params)
+
+    # Parameters reopen once a run finishes; the backend selector (_can_edit_configuration) stays locked.
+    assert panel._can_edit_parameters() is editable
+    for binding in ("struct_disabled", "live_disabled", "adv_disabled"):
+        assert model.bindings[binding][0]() is (not editable)
+    assert panel._reset_default("means_lr") == (100 if editable else None)
+
+
+def test_label_reset_rejects_training_runtime_and_forced_method_fields(training_panel_module, monkeypatch):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    params = SimpleNamespace(has_params=lambda: True, strategy="igs+",
+        prop_info=lambda prop: {"readonly": False}, builtin_default=lambda prop: False)
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    monkeypatch.setattr(panel, "_can_edit_parameters", lambda: False)
+    monkeypatch.setattr(module, "_trainer_run_is_finished", lambda: False)
+    assert panel._reset_default("iterations") is None
+    monkeypatch.setattr(panel, "_can_edit_parameters", lambda: True)
+    assert panel._reset_default("gut") is None
+    assert panel._reset_default("strategy") is None
+
+
+def test_label_reset_uses_iterations_scaling_path(training_panel_module, monkeypatch):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._auto_scale_steps_locked = True
+    calls = []
+    params = SimpleNamespace(has_params=lambda: True, strategy="mrnf", iterations=60000, steps_scaler=2.)
+
+    def set_scaled_iterations(target):
+        calls.append(target)
+        params.iterations = target
+
+    params.set_scaled_iterations = set_scaled_iterations
+    params.get = lambda prop: getattr(params, prop)
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    monkeypatch.setattr(panel, "_reset_default", lambda prop: 30000)
+    monkeypatch.setattr(panel, "_sync_text_bufs", lambda: None)
+    assert panel._apply_reset("iterations", 30000)
+    assert calls == [30000] and params.iterations == 30000
+
+
+def test_distorted_images_shows_prompt_and_handles_undistort(training_panel_module, monkeypatch):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+
+    params = _ParamsStub()
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+
+    scene = SimpleNamespace(
+        has_active_distorted_cameras=lambda: True,
+        can_undistort_active_cameras=lambda: True,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+
+    started = []
+    monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+
+    dialog_opened = []
+    def mock_confirm_dialog(title, message, buttons, callback, style="info"):
+        dialog_opened.append((title, message, buttons, callback, style))
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", mock_confirm_dialog)
+
+    panel._check_distortion_and_start()
+
+    assert len(dialog_opened) == 1
+    title, message, buttons, callback, style = dialog_opened[0]
+    assert style == "warning"
+    assert len(buttons) == 3
+    btn_undistort, btn_gut, btn_cancel = buttons
+
+    assert len(started) == 0
+    callback(btn_undistort)
+    assert params.undistort is True
+    assert panel._handle.dirty_all_count == 1
+    assert len(started) == 1
+
+
+def test_distorted_images_shows_prompt_and_handles_gut(training_panel_module, monkeypatch):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+
+    params = _ParamsStub()
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+
+    scene = SimpleNamespace(
+        has_active_distorted_cameras=lambda: True,
+        can_undistort_active_cameras=lambda: True,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+
+    started = []
+    monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+
+    dialog_opened = []
+    def mock_confirm_dialog(title, message, buttons, callback, style="info"):
+        dialog_opened.append((title, message, buttons, callback, style))
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", mock_confirm_dialog)
+
+    panel._check_distortion_and_start()
+
+    assert len(dialog_opened) == 1
+    _, _, buttons, callback, _ = dialog_opened[0]
+    btn_undistort, btn_gut, btn_cancel = buttons
+
+    callback(btn_gut)
+    assert params.gut is True
+    assert panel._handle.dirty_all_count == 1
+    assert len(started) == 1
+
+
+def test_distorted_images_shows_prompt_and_handles_cancel(training_panel_module, monkeypatch):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+
+    params = _ParamsStub()
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+
+    scene = SimpleNamespace(
+        has_active_distorted_cameras=lambda: True,
+        can_undistort_active_cameras=lambda: True,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+
+    started = []
+    monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+
+    dialog_opened = []
+    def mock_confirm_dialog(title, message, buttons, callback, style="info"):
+        dialog_opened.append((title, message, buttons, callback, style))
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", mock_confirm_dialog)
+
+    panel._check_distortion_and_start()
+
+    assert len(dialog_opened) == 1
+    _, _, buttons, callback, _ = dialog_opened[0]
+    btn_undistort, btn_gut, btn_cancel = buttons
+
+    callback(btn_cancel)
+    assert params.undistort is False
+    assert params.gut is False
+    assert len(started) == 0
+
+
+def test_distorted_images_without_undistort_support_offer_only_gut(training_panel_module, monkeypatch):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+
+    params = _ParamsStub()
+    params.strategy = "mrnf"
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+
+    scene = SimpleNamespace(
+        has_active_distorted_cameras=lambda: True,
+        can_undistort_active_cameras=lambda: False,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+
+    started = []
+    monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+
+    dialog_opened = []
+    def mock_confirm_dialog(title, message, buttons, callback, style="info"):
+        dialog_opened.append((title, message, buttons, callback, style))
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", mock_confirm_dialog)
+
+    panel._check_distortion_and_start()
+
+    assert len(dialog_opened) == 1
+    _, _, buttons, callback, _ = dialog_opened[0]
+    assert len(buttons) == 2
+    btn_gut, btn_cancel = buttons
+
+    callback(btn_gut)
+    assert params.gut is True
+    assert panel._handle.dirty_all_count == 1
+    assert len(started) == 1
+
+
+def test_distorted_images_igs_strategy_offers_only_undistort(training_panel_module, monkeypatch):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+
+    params = _ParamsStub()
+    params.strategy = "igs+"
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+
+    scene = SimpleNamespace(
+        has_active_distorted_cameras=lambda: True,
+        can_undistort_active_cameras=lambda: True,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+
+    started = []
+    monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+
+    dialog_opened = []
+    def mock_confirm_dialog(title, message, buttons, callback, style="info"):
+        dialog_opened.append((title, message, buttons, callback, style))
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", mock_confirm_dialog)
+
+    panel._check_distortion_and_start()
+
+    assert len(dialog_opened) == 1
+    _, _, buttons, callback, _ = dialog_opened[0]
+    assert len(buttons) == 2
+    btn_undistort, btn_cancel = buttons
+
+    callback(btn_undistort)
+    assert params.undistort is True
+    assert panel._handle.dirty_all_count == 1
+    assert len(started) == 1
+
+
+def test_distorted_images_skipped_if_already_undistorted_or_gut(training_panel_module, monkeypatch):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+
+    scene = SimpleNamespace(
+        has_active_distorted_cameras=lambda: True,
+        can_undistort_active_cameras=lambda: True,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+
+    dialog_opened = []
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", lambda *args, **kwargs: dialog_opened.append(args))
+
+    # Case 1: undistort is True
+    started = []
+    monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+    params = _ParamsStub()
+    params.undistort = True
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    panel._check_distortion_and_start()
+    assert len(dialog_opened) == 0
+    assert len(started) == 1
+
+    # Case 2: gut is True
+    started.clear()
+    params = _ParamsStub()
+    params.gut = True
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    panel._check_distortion_and_start()
+    assert len(dialog_opened) == 0
+    assert len(started) == 1
+
+    # Case 3: no distorted cameras
+    started.clear()
+    scene.has_active_distorted_cameras = lambda: False
+    params = _ParamsStub()
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    panel._check_distortion_and_start()
+    assert len(dialog_opened) == 0
+    assert len(started) == 1

@@ -26,14 +26,18 @@ namespace lfs::vis::gui::panels {
         lfs::io::video::VideoPreset preset = lfs::io::video::VideoPreset::YOUTUBE_1080P;
         int custom_width = 1920;
         int custom_height = 1080;
+        int camera_width = 16;
+        int camera_height = 9;
         int framerate = 30;
+        int framerate_denominator = 1;
+        int export_fit = 0;
         int quality = 18;
         lfs::io::video::VideoReconstructionSelection reconstruction{};
 
         // Snapshot the saved selection for both the Sequencer button and Python.
         [[nodiscard]] lfs::core::events::cmd::SequencerExportVideo videoExportRequest(
             const int width, const int height, const int fps, const int crf,
-            std::string path = {}, const bool include_provenance = true) const {
+            std::string path = {}, const bool include_provenance = true, std::string codec = "h264") const {
             return {
                 .width = width,
                 .height = height,
@@ -45,6 +49,7 @@ namespace lfs::vis::gui::panels {
                 .reconstruction_preset_id = reconstruction.preset_id,
                 .reconstruction_fallback = std::string(
                     lfs::io::video::videoReconstructionFallbackId(reconstruction.fallback)),
+                .codec = std::move(codec),
             };
         }
 

@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for hook-driven viewport toolbar updates."""
 
+import inspect
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 import json
 import re
 import sys
 
 import pytest
+
+from rcss_test_support import rule_body
 
 
 def _install_stub_modules(monkeypatch):
@@ -17,6 +21,9 @@ def _install_stub_modules(monkeypatch):
     remove_calls = []
 
     lf_stub = ModuleType("lichtfeld")
+    lf_stub.get_collision_state = lambda: {"has_collision": False}
+    lf_stub.get_render_mode_controls_open = lambda: False
+    lf_stub.set_render_mode_controls_open = lambda _open: None
     lf_stub.ui = SimpleNamespace(
         PanelSpace=SimpleNamespace(FLOATING="FLOATING", BOTTOM_DOCK="BOTTOM_DOCK"),
         add_hook=lambda panel, section, callback, position="append": hook_calls.append(
@@ -242,6 +249,7 @@ def toolbar_module(monkeypatch):
 
     sys.modules.pop("lfs_plugins", None)
     sys.modules.pop("lfs_plugins.toolbar", None)
+    sys.modules.pop("lfs_plugins.depth_view_controls", None)
     sys.modules.pop("lfs_plugins.selection_controls", None)
     sys.modules.pop("lfs_plugins.transform_controls", None)
     sys.modules.pop("lfs_plugins.viewport_export_controls", None)
@@ -278,6 +286,11 @@ def test_toolbar_binds_overlay_model_fields(toolbar_module):
     assert "show_transform_space_controls" in model.bound_funcs
     assert "show_transform_pivot_controls" in model.bound_funcs
     assert "show_align_toolbar" in model.bound_funcs
+    assert "show_scale_distance_toolbar" in model.bound_funcs
+    assert "scale_distance_can_apply" in model.bound_funcs
+    assert "scale_distance_can_reset" in model.bound_funcs
+    assert "scale_distance_measured_str" in model.bound_funcs
+    assert "scale_distance_target_str" in model.bound_binds
     assert "show_crop_toolbar" in model.bound_funcs
     assert "show_crop_edit_controls" in model.bound_funcs
     assert "show_crop_enable_separator" in model.bound_funcs
@@ -288,6 +301,11 @@ def test_toolbar_binds_overlay_model_fields(toolbar_module):
     assert "label_cropbox_loss_weight" in model.bound_funcs
     assert "cropbox_lr_scale" in model.bound_binds
     assert "cropbox_loss_weight" in model.bound_binds
+    assert "label_cropbox_growth_inside" in model.bound_funcs
+    assert "cropbox_growth_inside_percent" in model.bound_funcs
+    assert "cropbox_growth_inside" in model.bound_binds
+    assert "label_crop_to_cropbox" in model.bound_funcs
+    assert "crop_to_cropbox" in model.bound_binds
     assert "show_selection_volume_gizmos" in model.bound_funcs
     assert "toolbar_action" in model.bound_events
     assert "selection_tool_label" not in model.bound_funcs
@@ -442,7 +460,6 @@ def test_shortcut_buttons_declare_actions_without_cached_text(toolbar_module):
     assert 'data-keymap-action="asset_gallery_copy_link"' in projects
     scene = (resources / "scene_tree.rml").read_text(encoding="utf-8")
     assert 'data-keymap-action="toggle_scene_selection_training"' in scene
-    assert 'data-tooltip="common.undo" data-action="undo"' in scene
     assert 'data-keymap-action="toggle_grid"' in (resources / "rendering.rml").read_text(encoding="utf-8")
     assert 'data-keymap-action="toggle_camera_frustums"' in (resources / "rendering.rml").read_text(encoding="utf-8")
     assert 'data-keymap-action="toggle_ui"' in (resources / "menubar.rml").read_text(encoding="utf-8")
@@ -478,7 +495,7 @@ def test_selection_tool_uses_centered_modes(toolbar_module, monkeypatch):
 
     monkeypatch.setattr(lf_stub.ui, "get_active_tool", lambda: state.active_tool, raising=False)
     monkeypatch.setattr(lf_stub.ui, "get_active_submode", lambda: state.active_submode, raising=False)
-    monkeypatch.setattr(lf_stub.ui, "set_selection_mode", lambda mode: setattr(state, "active_submode", mode), raising=False)
+    monkeypatch.setattr(lf_stub.ui, "set_selection_mode", lambda mode, mark_session_dirty=True: setattr(state, "active_submode", mode), raising=False)
     monkeypatch.setattr(module.ToolRegistry, "get_all", staticmethod(lambda: [select_tool]), raising=False)
     monkeypatch.setattr(
         module.ToolRegistry,
@@ -535,6 +552,64 @@ def test_selection_tool_uses_centered_modes(toolbar_module, monkeypatch):
     assert state.active_tool == ""
     assert snapshot["selection_group_buttons"][0]["selected"] is False
 
+
+def test_histogram_toolbar_entry_is_a_selection_mode_not_a_utility(toolbar_module, monkeypatch):
+    module, _hook_calls, _remove_calls = toolbar_module
+    lf_stub = sys.modules["lichtfeld"]
+    select_tool = SimpleNamespace(
+        id="builtin.select",
+        icon="selection",
+        label="Select",
+        submodes=(SimpleNamespace(id="centers", label="Centers", icon="circle-dot"),),
+        can_activate=lambda _context: True,
+    )
+    monkeypatch.setattr(module, "histogram_mode_available", lambda _context: True)
+    monkeypatch.setattr(lf_stub.ui, "get_active_submode", lambda: "centers", raising=False)
+    monkeypatch.setattr(lf_stub.ui, "is_panel_enabled", lambda _panel_id: False, raising=False)
+
+    _groups, modes = module._GizmoToolbarController()._build_selection_records(
+        select_tool, "builtin.select", SimpleNamespace()
+    )
+    utility_source = inspect.getsource(module._UtilityToolbarController.snapshot)
+
+    histogram = next(button for button in modes if button["button_id"] == "selection-histogram")
+    assert histogram["action"] == "toggle_histogram"
+    assert histogram["tooltip_text"] == "Histogram"
+    assert "util-histogram" not in utility_source
+
+
+def test_toolbar_default_submodes_do_not_mark_session_dirty(toolbar_module, monkeypatch):
+    module, _hook_calls, _remove_calls = toolbar_module
+    lf_stub = sys.modules["lichtfeld"]
+    calls = []
+    monkeypatch.setattr(
+        lf_stub.ui,
+        "set_selection_mode",
+        lambda mode, mark_session_dirty=True: calls.append((mode, mark_session_dirty)),
+        raising=False,
+    )
+    monkeypatch.setattr(lf_stub.ui, "get_transform_space", lambda: 0, raising=False)
+    monkeypatch.setattr(lf_stub.ui, "get_active_submode", lambda: "", raising=False)
+    select_tool = SimpleNamespace(
+        id="builtin.select",
+        icon="selection",
+        label="Select",
+        can_activate=lambda _context: True,
+        submodes=(SimpleNamespace(id="centers", label="Centers", icon="circle-dot"),),
+    )
+    crop_tool = SimpleNamespace(
+        id="builtin.cropbox",
+        submodes=(SimpleNamespace(id="translate", label="Translate", icon="move"),),
+    )
+
+    module._GizmoToolbarController()._build_selection_records(
+        select_tool, "builtin.select", SimpleNamespace()
+    )
+    module._GizmoToolbarController()._build_submode_records(
+        "builtin.cropbox", crop_tool
+    )
+
+    assert calls == [("centers", False), ("translate", False)]
 
 def test_transform_and_mirror_tools_use_centered_subtool_rows(toolbar_module, monkeypatch):
     module, _hook_calls, _remove_calls = toolbar_module
@@ -757,6 +832,14 @@ def test_crop_tool_uses_centered_object_and_transform_rows(toolbar_module, monke
     monkeypatch.setattr(lf_stub.ui, "apply_crop_tool", lambda: state.calls.append(("apply_crop_tool",)), raising=False)
     monkeypatch.setattr(lf_stub.ui, "reset_crop_tool", lambda: state.calls.append(("reset_crop_tool",)), raising=False)
     monkeypatch.setattr(lf_stub.ui, "delete_crop_tool_volume", lambda: state.calls.append(("delete_crop_tool_volume",)), raising=False)
+    state.crop_inverse = False
+
+    def toggle_crop_tool_inverse():
+        state.calls.append(("toggle_crop_tool_inverse",))
+        state.crop_inverse = not state.crop_inverse
+
+    monkeypatch.setattr(lf_stub.ui, "get_crop_tool_inverse", lambda: state.crop_inverse, raising=False)
+    monkeypatch.setattr(lf_stub.ui, "toggle_crop_tool_inverse", toggle_crop_tool_inverse, raising=False)
     monkeypatch.setattr(module.ToolRegistry, "get_all", staticmethod(lambda: [crop_tool]), raising=False)
     monkeypatch.setattr(
         module.ToolRegistry,
@@ -770,12 +853,13 @@ def test_crop_tool_uses_centered_object_and_transform_rows(toolbar_module, monke
 
     assert snapshot["show_crop_toolbar"] is True
     assert snapshot["crop_group_buttons"][0]["selected"] is True
-    assert [button["value"] for button in snapshot["crop_object_buttons"]] == ["box", "ellipsoid"]
+    assert [button["value"] for button in snapshot["crop_object_buttons"]] == ["box", "ellipsoid", "polygon"]
     assert [button["value"] for button in snapshot["crop_transform_buttons"]] == ["translate", "rotate", "scale"]
     assert [button["action"] for button in snapshot["crop_action_buttons"]] == [
         "crop_fit",
         "crop_trim",
         "crop_reset",
+        "crop_toggle_inverse",
         "crop_apply",
         "crop_delete",
     ]
@@ -784,6 +868,7 @@ def test_crop_tool_uses_centered_object_and_transform_rows(toolbar_module, monke
         "../icon/arrows-maximize.png",
         "../icon/arrows-minimize.png",
         "../icon/reset.png",
+        "../icon/select-invert.png",
         "../icon/check.png",
         "../icon/scene/trash.png",
     ]
@@ -791,6 +876,7 @@ def test_crop_tool_uses_centered_object_and_transform_rows(toolbar_module, monke
         "scene.fit_to_scene",
         "scene.fit_to_scene_trimmed",
         "scene.reset_crop",
+        "toolbar.invert_crop",
         "common.apply",
         "scene.delete",
     ]
@@ -829,6 +915,127 @@ def test_crop_tool_uses_centered_object_and_transform_rows(toolbar_module, monke
     controller.dispatch("crop_delete", "")
 
     assert state.calls[-1] == ("delete_crop_tool_volume",)
+
+    # Invert shows the crop volume's state and toggles it like the pie menu's Invert.
+    invert = next(button for button in controller.snapshot()["crop_action_buttons"] if button["action"] == "crop_toggle_inverse")
+    assert invert["enabled"] is True
+    assert invert["selected"] is False
+    controller.dispatch("crop_toggle_inverse", "")
+    assert state.calls[-1] == ("toggle_crop_tool_inverse",)
+    invert = next(button for button in controller.snapshot()["crop_action_buttons"] if button["action"] == "crop_toggle_inverse")
+    assert invert["selected"] is True
+    # Without a crop volume to invert, the button is disabled.
+    state.crop_inverse = None
+    invert = next(button for button in controller.snapshot()["crop_action_buttons"] if button["action"] == "crop_toggle_inverse")
+    assert invert["enabled"] is False
+
+
+def test_crop_polygon_button_starts_drawing_and_enables_fit_and_reset(toolbar_module, monkeypatch):
+    module, _hook_calls, _remove_calls = toolbar_module
+    lf_stub = sys.modules["lichtfeld"]
+    state = SimpleNamespace(active_tool="builtin.cropbox", gizmo_type="translate", calls=[], crop_shape="box")
+    crop_tool = SimpleNamespace(
+        id="builtin.cropbox",
+        icon="cropbox",
+        label="Crop",
+        shortcut="",
+        group="utility",
+        submodes=(),
+        pivot_modes=(),
+        selected=None,
+        can_activate=lambda _context: True,
+    )
+    splat = SimpleNamespace(id=1, name="Model", type=SimpleNamespace(name="SPLAT"), children=())
+    scene = SimpleNamespace(
+        get_node=lambda name: splat if name == splat.name else None,
+        get_node_by_id=lambda node_id: splat if node_id == splat.id else None,
+    )
+
+    def set_active_operator(tool_id, gizmo_type=""):
+        state.calls.append(("set_active_operator", tool_id, gizmo_type))
+        state.active_tool = tool_id
+        state.gizmo_type = gizmo_type
+
+    monkeypatch.setattr(lf_stub, "get_scene", lambda: scene, raising=False)
+    monkeypatch.setattr(lf_stub, "get_selected_node_names", lambda: [splat.name], raising=False)
+    monkeypatch.setattr(lf_stub.ui, "get_active_tool", lambda: state.active_tool, raising=False)
+    monkeypatch.setattr(lf_stub.ui, "get_gizmo_type", lambda: state.gizmo_type, raising=False)
+    monkeypatch.setattr(lf_stub.ui, "set_active_operator", set_active_operator, raising=False)
+    monkeypatch.setattr(lf_stub.ui, "get_crop_tool_shape", lambda: state.crop_shape, raising=False)
+    monkeypatch.setattr(
+        lf_stub.ui,
+        "set_crop_tool_shape",
+        lambda shape: (state.calls.append(("set_crop_tool_shape", shape)), setattr(state, "crop_shape", shape)),
+        raising=False,
+    )
+    monkeypatch.setattr(lf_stub.ui, "start_crop_polygon", lambda: state.calls.append(("start_crop_polygon",)), raising=False)
+    monkeypatch.setattr(lf_stub.ui, "add_cropbox", lambda name: state.calls.append(("add_cropbox", name)), raising=False)
+    monkeypatch.setattr(lf_stub.ui, "apply_crop_tool", lambda: state.calls.append(("apply_crop_tool",)), raising=False)
+    monkeypatch.setattr(
+        lf_stub.ui, "fit_crop_tool", lambda trimmed: state.calls.append(("fit_crop_tool", trimmed)), raising=False
+    )
+    monkeypatch.setattr(lf_stub.ui, "get_crop_tool_inverse", lambda: False, raising=False)
+    monkeypatch.setattr(lf_stub.ui, "reset_crop_tool", lambda: state.calls.append(("reset_crop_tool",)), raising=False)
+    monkeypatch.setattr(lf_stub.ui, "delete_crop_tool_volume", lambda: state.calls.append(("delete_crop_tool_volume",)), raising=False)
+    monkeypatch.setattr(module.ToolRegistry, "get_all", staticmethod(lambda: [crop_tool]), raising=False)
+    monkeypatch.setattr(
+        module.ToolRegistry,
+        "get",
+        staticmethod(lambda tool_id: crop_tool if tool_id == "builtin.cropbox" else None),
+        raising=False,
+    )
+
+    controller = module._GizmoToolbarController()
+    polygon_button = next(button for button in controller.snapshot()["crop_object_buttons"] if button["value"] == "polygon")
+    # The selection tool's polygon icon is reused; the label is localized.
+    assert polygon_button["icon_src"] == "../icon/polygon.png"
+    assert polygon_button["tooltip_key"] == "toolbar.crop_polygon"
+    assert polygon_button["enabled"] is True
+    assert polygon_button["selected"] is False
+
+    controller.dispatch("crop_object", "polygon")
+
+    assert state.calls == [
+        ("set_crop_tool_shape", "polygon"),
+        ("start_crop_polygon",),
+        ("set_active_operator", "builtin.cropbox", "translate"),
+    ]
+    snapshot = controller.snapshot()
+    assert next(button for button in snapshot["crop_object_buttons"] if button["value"] == "polygon")["selected"] is True
+    actions = {button["action"]: button["enabled"] for button in snapshot["crop_action_buttons"]}
+    assert actions == {
+        "crop_fit": True,
+        "crop_trim": True,
+        "crop_reset": True,
+        "crop_toggle_inverse": True,
+        "crop_apply": True,
+        "crop_delete": True,
+    }
+
+    controller.dispatch("crop_fit", "")
+    controller.dispatch("crop_trim", "")
+    controller.dispatch("crop_reset", "")
+    controller.dispatch("crop_apply", "")
+    controller.dispatch("crop_delete", "")
+    assert state.calls[-5:] == [
+        ("fit_crop_tool", False),
+        ("fit_crop_tool", True),
+        ("reset_crop_tool",),
+        ("apply_crop_tool",),
+        ("delete_crop_tool_volume",),
+    ]
+
+    # A selected polygon node reopens the tool on the polygon shape.
+    polygon_node = SimpleNamespace(id=2, name="Model_crop_polygon", type=SimpleNamespace(name="CROP_POLYGON"), children=())
+    splat.children = (polygon_node.id,)
+    scene.get_node_by_id = lambda node_id: {1: splat, 2: polygon_node}.get(node_id)
+    state.crop_shape = "box"
+    state.calls.clear()
+    state.active_tool = ""
+    controller.dispatch("tool", "builtin.cropbox")
+    assert ("set_crop_tool_shape", "polygon") in state.calls
+    assert ("start_crop_polygon",) in state.calls
+    assert ("add_cropbox", "Model") not in state.calls
 
 
 def test_crop_enable_toggle_tracks_dataset_stages_and_uses_cropbox_operator(
@@ -903,9 +1110,20 @@ def test_crop_enable_toggle_tracks_dataset_stages_and_uses_cropbox_operator(
     controller = module._GizmoToolbarController()
     snapshot = controller.snapshot()
 
-    assert snapshot["show_crop_toolbar"] is True
-    assert snapshot["show_crop_edit_controls"] is True
-    assert snapshot["show_crop_enable_separator"] is True
+    assert snapshot["show_crop_toolbar"] is False
+    assert snapshot["show_crop_numeric_controls"] is True
+    assert snapshot["show_crop_edit_controls"] is False
+    assert snapshot["show_crop_enable_separator"] is False
+    fallback = controller.snapshot(numeric_overlay_available=False)
+    assert fallback["show_crop_toolbar"] is True
+    assert fallback["show_crop_edit_controls"] is True
+    assert fallback["show_crop_numeric_controls"] is False
+    # Parent selection still needs the ordinary crop toolbar; numeric inputs
+    # only take its place when a matching crop volume itself is selected.
+    crop_node.type = SimpleNamespace(name="POINTCLOUD")
+    parent_snapshot = controller.snapshot()
+    assert parent_snapshot["show_crop_edit_controls"] is True
+    crop_node.type = SimpleNamespace(name="CROPBOX")
     assert snapshot["crop_enable_buttons"] == [
         {
             "button_id": "crop-enabled",
@@ -980,10 +1198,15 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
     class Params:
         cropbox_lr_scale = 0.1
         cropbox_loss_weight = 0.1
+        cropbox_growth_inside = 0.8
+        crop_to_cropbox = False
 
         @staticmethod
         def has_params():
             return True
+
+        def get(self, name):
+            return getattr(self, name)
 
         def set(self, name, value):
             set_calls.append((name, value))
@@ -1019,6 +1242,8 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
 
     lr_getter, lr_setter = model.bound_binds["cropbox_lr_scale"]
     loss_getter, loss_setter = model.bound_binds["cropbox_loss_weight"]
+    growth_getter, growth_setter = model.bound_binds["cropbox_growth_inside"]
+    growth_percent = model.bound_funcs["cropbox_growth_inside_percent"]
 
     assert controller._gizmo.cropbox_toolbar_signature() == (
         "bicycle_cropbox",
@@ -1026,47 +1251,125 @@ def test_crop_roi_settings_write_live_params_and_track_external_values(
         True,
         0.1,
         0.1,
+        0.8,
+        False,
     )
     assert controller._gizmo._build_crop_settings_records(True)[0]["selected"] is True
 
     lr_setter("0.35")
     loss_setter("0.65")
+    growth_setter("0.5")
 
     assert set_calls == [
         ("cropbox_lr_scale", 0.35),
         ("cropbox_loss_weight", 0.65),
+        ("cropbox_growth_inside", 0.5),
     ]
     assert lr_getter() == "0.350"
     assert loss_getter() == "0.650"
-    assert model.handle.request_update_calls == 2
+    assert growth_getter() == "0.50"
+    assert growth_percent() == "50%"
+    assert model.handle.request_update_calls == 3
+
+    crop_getter, crop_setter = model.bound_binds["crop_to_cropbox"]
+    crop_setter(True)
+    assert set_calls[-1] == ("crop_to_cropbox", True)
+    assert crop_getter() is True
+    assert model.handle.request_update_calls == 4
 
     params.cropbox_lr_scale = 0.42
     params.cropbox_loss_weight = 0.73
+    params.cropbox_growth_inside = 1.0
+    params.crop_to_cropbox = False
     signature = controller._gizmo.cropbox_toolbar_signature()
-    assert signature[-2:] == (0.42, 0.73)
+    assert signature[3:] == (0.42, 0.73, 1.0, False)
 
     controller._sync_crop_roi_params(signature)
 
     assert lr_getter() == "0.420"
     assert loss_getter() == "0.730"
+    assert growth_percent() == "100%"
     assert "cropbox_lr_scale" in model.handle.dirty_calls
     assert "cropbox_loss_weight" in model.handle.dirty_calls
+    assert "cropbox_growth_inside_percent" in model.handle.dirty_calls
+    assert crop_getter() is False
+    assert "crop_to_cropbox" in model.handle.dirty_calls
+
+    # 0 is Auto: growth follows the error, no fixed share.
+    params.cropbox_growth_inside = 0.0
+    controller._sync_crop_roi_params(controller._gizmo.cropbox_toolbar_signature())
+    assert growth_percent() == "Auto"
 
 
-@pytest.mark.parametrize("signature", [None, ("crop", True, False, 0.1, 0.1)])
+def test_crop_roi_controls_and_enable_toggle_serve_a_crop_polygon(toolbar_module, monkeypatch):
+    module, _hook_calls, _remove_calls = toolbar_module
+    lf_stub = sys.modules["lichtfeld"]
+    operator_calls = []
+    polygon = SimpleNamespace(enabled=True)
+    polygon_node = SimpleNamespace(
+        id=8,
+        name="Model_crop_polygon",
+        type=SimpleNamespace(name="CROP_POLYGON"),
+        children=(),
+        crop_polygon=lambda: polygon,
+    )
+    model_node = SimpleNamespace(id=7, name="Model", type=SimpleNamespace(name="SPLAT"), children=(8,))
+    nodes = {7: model_node, 8: polygon_node}
+    scene = SimpleNamespace(
+        get_node=lambda name: next((node for node in nodes.values() if node.name == name), None),
+        get_node_by_id=nodes.get,
+    )
+    params = SimpleNamespace(
+        cropbox_lr_scale=0.2,
+        cropbox_loss_weight=0.3,
+        cropbox_growth_inside=0.5,
+        has_params=lambda: True,
+        get=lambda name: False,
+    )
+
+    def invoke(operator_id, **kwargs):
+        operator_calls.append((operator_id, kwargs))
+        polygon.enabled = kwargs["enabled"]
+
+    monkeypatch.setattr(lf_stub, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(lf_stub, "get_scene", lambda: scene, raising=False)
+    monkeypatch.setattr(lf_stub, "get_selected_node_names", lambda: ["Model"], raising=False)
+    monkeypatch.setattr(lf_stub.ui, "get_content_type", lambda: "dataset", raising=False)
+    monkeypatch.setattr(lf_stub.ui, "ops", SimpleNamespace(invoke=invoke), raising=False)
+
+    controller = module._GizmoToolbarController()
+    # The selected training model's polygon is its region of interest, like a crop box.
+    assert controller.cropbox_toolbar_signature() == ("Model_crop_polygon", True, True, 0.2, 0.3, 0.5, False)
+    assert controller._build_crop_settings_records(False)[0]["button_id"] == "crop-roi-settings"
+    enable = controller._build_crop_enable_records()[0]
+    assert (enable["tooltip_key"], enable["tooltip_text"], enable["selected"]) == (
+        "toolbar.enable_crop_polygon",
+        "Enable Crop Polygon",
+        True,
+    )
+
+    controller.dispatch("crop_toggle_enabled", "")
+
+    assert operator_calls == [("crop_polygon.set", {"node": "Model_crop_polygon", "enabled": False})]
+    assert controller._build_crop_enable_records()[0]["selected"] is False
+
+
+@pytest.mark.parametrize("signature", [None, ("crop", True, False, 0.1, 0.1, 0.8, False)])
 def test_crop_roi_unavailable_state_preserves_last_display_values(toolbar_module, signature):
     module, *_ = toolbar_module
     controller = module._ViewportToolbarController()
-    controller._sync_crop_roi_params(("crop", True, True, 0.0, 0.37))
+    controller._sync_crop_roi_params(("crop", True, True, 0.0, 0.37, 0.6, True))
 
     controller._sync_crop_roi_params(signature)
 
     assert not controller._crop_roi_params_available
     assert controller._cropbox_lr_scale == 0.0
     assert controller._cropbox_loss_weight == 0.37
+    assert controller._cropbox_growth_inside == 0.6
+    assert controller._crop_to_cropbox is True
 
 
-@pytest.mark.parametrize("signature", [None, ("crop", True, False, 0.1, 0.1)])
+@pytest.mark.parametrize("signature", [None, ("crop", True, False, 0.1, 0.1, 0.8, False)])
 def test_crop_roi_stale_slider_events_do_not_write_live_params(
     toolbar_module, monkeypatch, signature
 ):
@@ -1081,6 +1384,7 @@ def test_crop_roi_stale_slider_events_do_not_write_live_params(
 
     controller._set_crop_roi_param("cropbox_lr_scale", "0.1")
     controller._set_crop_roi_param("cropbox_loss_weight", "0.1")
+    controller._set_crop_to_cropbox(True)
 
     assert writes == []
 
@@ -1300,7 +1604,7 @@ def test_selection_volume_modes_show_inline_gizmo_controls(toolbar_module, monke
 
     monkeypatch.setattr(lf_stub.ui, "get_active_tool", lambda: state.active_tool, raising=False)
     monkeypatch.setattr(lf_stub.ui, "get_active_submode", lambda: state.active_submode, raising=False)
-    monkeypatch.setattr(lf_stub.ui, "set_selection_mode", lambda mode: setattr(state, "active_submode", mode), raising=False)
+    monkeypatch.setattr(lf_stub.ui, "set_selection_mode", lambda mode, mark_session_dirty=True: setattr(state, "active_submode", mode), raising=False)
     monkeypatch.setattr(lf_stub.ui, "get_crop_tool_operation", lambda: state.crop_operation, raising=False)
     monkeypatch.setattr(
         lf_stub.ui,
@@ -1427,17 +1731,18 @@ def test_viewport_overlay_template_moves_tools_left_and_transform_numbers_center
     assert rml.count('data-for="button : pivot_buttons"') == 1
     assert rml.count('data-for="button : mirror_group_buttons"') == 1
     assert rml.count('data-for="button : crop_group_buttons"') == 1
-    assert rml.count('data-for="button : crop_enable_buttons"') == 1
-    assert rml.count('data-for="button : crop_settings_buttons"') == 1
-    assert rml.count('data-for="button : crop_object_buttons"') == 1
-    assert rml.count('data-for="button : crop_transform_buttons"') == 1
-    assert rml.count('data-for="button : crop_action_buttons"') == 1
+    assert rml.count('data-for="button : crop_enable_buttons"') == 2
+    assert rml.count('data-for="button : crop_settings_buttons"') == 2
+    assert rml.count('data-for="button : crop_object_buttons"') == 2
+    assert rml.count('data-for="button : crop_transform_buttons"') == 2
+    assert rml.count('data-for="button : crop_action_buttons"') == 2
     assert rml.count('data-for="button : align_action_buttons"') == 1
     assert rml.count('data-for="button : selection_volume_gizmo_buttons"') == 1
     assert 'class="toolbar-flyout-divider hidden"' not in rml
     assert "toolbar-flyout" not in rml
     assert rml.count('data-for="button : selection_group_buttons"') == 1
-    assert rml.count('class="toolbar-separator"') == 3
+    # Dev's one toolbar root plus the scale distance toolbar's two separators.
+    assert rml.count('class="toolbar-separator"') == 5
     assert 'class="toolbar-separator hidden"' in rml
     assert 'class="viewport-gizmo-controls"' not in rml
     assert 'class="viewport-gizmo-control-row"' not in rml
@@ -1617,10 +1922,10 @@ def test_viewport_overlay_template_moves_tools_left_and_transform_numbers_center
     assert "width: 64dp;" in rcss
     assert "width: 24dp;" in rcss
     assert ".toolbar-vertical .icon-btn {\n    position: relative;\n    display: flex;" in rcss
-    assert ".viewport-gizmo-controls {\n    position: absolute;\n    top: 108dp;\n    right: 10dp;" in rcss
-    assert "flex-direction: column;\n    align-items: center;\n    width: 95dp;" in rcss
+    assert ".viewport-gizmo-controls {\n    position: absolute;\n    top: 117dp;\n    right: 10dp;" in rcss
+    assert "flex-direction: column;\n    align-items: center;\n    width: 104dp;" in rcss
     assert ".viewport-gizmo-control-row {\n    display: flex;\n    flex-direction: row;" in rcss
-    assert "justify-content: center;\n    width: 95dp;\n    gap: 3dp;" in rcss
+    assert "justify-content: center;\n    width: 104dp;\n    gap: 3dp;" in rcss
     assert ".viewport-gizmo-controls .icon-btn {\n    position: relative;\n    display: flex;" in rcss
     gizmo_button_start = rcss.index(".viewport-gizmo-controls .icon-btn {")
     gizmo_button_end = rcss.index(".viewport-gizmo-controls .icon-btn:hover")
@@ -1709,7 +2014,6 @@ def test_viewport_toolbar_uses_theme_glass_without_backdrop_filter():
 
     for token in (
         "viewport.toolbar_glass_decor",
-        "viewport.toolbar_border",
         "viewport.toolbar_shadow",
         "viewport.toolbar_text",
         "viewport.toolbar_selected_decor",
@@ -1722,24 +2026,18 @@ def test_viewport_toolbar_uses_theme_glass_without_backdrop_filter():
         assert f"@{{{token}}}" in theme_rcss
         assert f'{{"{token}"' in resolver
 
-    centered_toolbar_start = theme_rcss.index(".toolbar-hcenter .toolbar-container {")
-    centered_toolbar_end = theme_rcss.index("\n}", centered_toolbar_start)
-    centered_toolbar_rule = theme_rcss[centered_toolbar_start:centered_toolbar_end]
+    centered_toolbar_rule = rule_body(theme_rcss, ".toolbar-hcenter .toolbar-container")
     assert "@{viewport.toolbar_glass_decor};" in centered_toolbar_rule
-    assert "border-color: @{viewport.toolbar_border};" in centered_toolbar_rule
+    assert "border-color: @{border};" in centered_toolbar_rule
     assert "box-shadow: @{viewport.toolbar_shadow};" in centered_toolbar_rule
 
-    tool_panel_start = theme_rcss.index(".viewport-transform-panel {")
-    tool_panel_end = theme_rcss.index("\n}", tool_panel_start)
-    tool_panel_rule = theme_rcss[tool_panel_start:tool_panel_end]
+    tool_panel_rule = rule_body(theme_rcss, ".viewport-transform-panel")
     assert "@{viewport.toolbar_glass_decor};" in tool_panel_rule
     assert "color: @{viewport.toolbar_text};" in tool_panel_rule
-    assert "border-color: @{viewport.toolbar_border};" in tool_panel_rule
+    assert "border-color: @{border};" in tool_panel_rule
     assert "box-shadow: @{viewport.toolbar_shadow};" in tool_panel_rule
 
-    centered_selected_start = theme_rcss.index(".toolbar-hcenter .icon-btn.selected {")
-    centered_selected_end = theme_rcss.index("\n}", centered_selected_start)
-    centered_selected_rule = theme_rcss[centered_selected_start:centered_selected_end]
+    centered_selected_rule = rule_body(theme_rcss, ".toolbar-hcenter .icon-btn.selected")
     assert "@{viewport.toolbar_selected_decor};" in centered_selected_rule
     assert ".toolbar-hcenter .icon-btn.selected img" in theme_rcss
     assert ".viewport-transform-panel .icon-btn.selected img" in theme_rcss
@@ -1917,7 +2215,6 @@ def test_viewport_toolbar_update_syncs_utility_records(toolbar_module, monkeypat
     lf_stub = sys.modules["lichtfeld"]
     panel_enabled = {
         "lfs.asset_manager": True,
-        "lfs.preferences": True,
         "lfs.plugin_marketplace": True,
     }
 
@@ -1932,7 +2229,7 @@ def test_viewport_toolbar_update_syncs_utility_records(toolbar_module, monkeypat
     lf_stub.get_render_mode = lambda: lf_stub.RenderMode.SPLATS
     lf_stub.is_fullscreen = lambda: False
     lf_stub.is_orthographic = lambda: False
-    lf_stub.get_depth_view = lambda: False
+    lf_stub.get_render_mode_controls_open = lambda: False
     lf_stub.get_selected_node_names = lambda: []
     monkeypatch.setattr(lf_stub.ui, "context", lambda: SimpleNamespace(), raising=False)
     monkeypatch.setattr(lf_stub.ui, "get_active_tool", lambda: "", raising=False)
@@ -1946,9 +2243,8 @@ def test_viewport_toolbar_update_syncs_utility_records(toolbar_module, monkeypat
         "tr",
         lambda key: {
             "toolbar.focus_selection": "Focus Selection",
-            "toolbar.asset_manager": "Assets",
+            "toolbar.asset_manager": "Projects",
             "menu.tools.plugin_marketplace": "Plugins",
-            "window.preferences": "Preferences",
             "toolbar.viewport_export": "Export",
         }.get(key, key),
         raising=False,
@@ -1976,29 +2272,24 @@ def test_viewport_toolbar_update_syncs_utility_records(toolbar_module, monkeypat
 
     camera_buttons = model.handle.record_updates["camera_mode_buttons"]
     extra_buttons = model.handle.record_updates["utility_extra_buttons"]
-    assert len(camera_buttons) == 4
+    assert len(camera_buttons) == 5
     assert [button["value"] for button in camera_buttons] == [
         "orbit",
         "trackball",
         "fpv",
-        "drone",
+        "drone", "walk",
     ]
     assert camera_buttons[3]["icon_src"] == "../icon/drone.png"
+    assert not camera_buttons[4]["enabled"]
+    lf_stub.get_collision_state = lambda: {"has_collision": True}
+    assert module._UtilityToolbarController().snapshot()["camera_mode_buttons"][4]["enabled"]
     assert [button["button_id"] for button in extra_buttons] == [
-        "util-preferences",
-        "util-viewport-export",
         "util-asset-manager",
-        "util-plugin-marketplace",
+        "util-viewport-export",
         "util-sequencer",
+        "util-plugin-marketplace",
     ]
     extra_by_id = {button["button_id"]: button for button in extra_buttons}
-    preferences = extra_by_id["util-preferences"]
-    assert preferences["action"] == "toggle_panel"
-    assert preferences["value"] == "lfs.preferences"
-    assert preferences["icon_src"] == "../icon/settings.png"
-    assert preferences["tooltip_text"] == "Preferences"
-    assert preferences["action_id"] == "OPEN_PREFERENCES"
-    assert preferences["selected"] is True
     assert extra_by_id["util-viewport-export"]["action"] == "toggle_viewport_export"
     assert extra_by_id["util-viewport-export"]["icon_src"] == "../icon/viewport-export.png"
     assert extra_by_id["util-viewport-export"]["tooltip_text"] == "Export"
@@ -2006,7 +2297,7 @@ def test_viewport_toolbar_update_syncs_utility_records(toolbar_module, monkeypat
     assert extra_by_id["util-asset-manager"]["action"] == "toggle_panel"
     assert extra_by_id["util-asset-manager"]["value"] == "lfs.asset_manager"
     assert extra_by_id["util-asset-manager"]["icon_src"] == "../icon/archive.png"
-    assert extra_by_id["util-asset-manager"]["tooltip_text"] == "Assets"
+    assert extra_by_id["util-asset-manager"]["tooltip_text"] == "Projects"
     assert extra_by_id["util-asset-manager"]["selected"] is True
     assert extra_by_id["util-plugin-marketplace"]["action"] == "toggle_panel"
     assert extra_by_id["util-plugin-marketplace"]["value"] == "lfs.plugin_marketplace"
@@ -2037,6 +2328,15 @@ def test_viewport_toolbar_update_syncs_utility_records(toolbar_module, monkeypat
     extra_by_id = {button["button_id"]: button for button in extra_buttons}
     assert extra_by_id["util-viewport-export"]["selected"] is True
 
+    # Overlay availability changes must invalidate cached crop toolbar records.
+    controller = module._toolbar_controller
+    normal_signature = controller._toolbar_signature(None)
+    monkeypatch.setattr(lf_stub, "get_render_mode_controls_open", lambda: True)
+    assert controller._toolbar_signature(None) != normal_signature
+    monkeypatch.setattr(lf_stub, "get_render_mode_controls_open", lambda: False)
+    monkeypatch.setattr(lf_stub.ui, "get_split_view_mode", lambda: "gt_comparison")
+    assert controller._toolbar_signature(None) != normal_signature
+
 
 def test_viewport_export_toolbar_action_shows_overlay_immediately(toolbar_module, monkeypatch):
     module, _hook_calls, _remove_calls = toolbar_module
@@ -2056,7 +2356,7 @@ def test_viewport_export_toolbar_action_shows_overlay_immediately(toolbar_module
     lf_stub.get_render_mode = lambda: lf_stub.RenderMode.SPLATS
     lf_stub.is_fullscreen = lambda: False
     lf_stub.is_orthographic = lambda: False
-    lf_stub.get_depth_view = lambda: False
+    lf_stub.get_render_mode_controls_open = lambda: False
     lf_stub.get_selected_node_names = lambda: []
     monkeypatch.setattr(lf_stub.ui, "context", lambda: SimpleNamespace(has_scene=True), raising=False)
     monkeypatch.setattr(lf_stub.ui, "get_active_tool", lambda: "", raising=False)
@@ -2102,7 +2402,7 @@ def test_viewport_export_close_action_hides_overlay_immediately(toolbar_module, 
     lf_stub.get_render_mode = lambda: lf_stub.RenderMode.SPLATS
     lf_stub.is_fullscreen = lambda: False
     lf_stub.is_orthographic = lambda: False
-    lf_stub.get_depth_view = lambda: False
+    lf_stub.get_render_mode_controls_open = lambda: False
     lf_stub.get_selected_node_names = lambda: []
     monkeypatch.setattr(lf_stub.ui, "context", lambda: SimpleNamespace(has_scene=True), raising=False)
     monkeypatch.setattr(lf_stub.ui, "get_active_tool", lambda: "", raising=False)
@@ -2231,7 +2531,7 @@ def test_toolbar_tool_action_refreshes_button_records_immediately(toolbar_module
     lf_stub.get_render_mode = lambda: lf_stub.RenderMode.SPLATS
     lf_stub.is_fullscreen = lambda: False
     lf_stub.is_orthographic = lambda: False
-    lf_stub.get_depth_view = lambda: False
+    lf_stub.get_render_mode_controls_open = lambda: False
     monkeypatch.setattr(lf_stub.ui, "context", lambda: SimpleNamespace(), raising=False)
     monkeypatch.setattr(lf_stub.ui, "get_active_tool", lambda: state.active_tool, raising=False)
     monkeypatch.setattr(lf_stub.ui, "get_active_submode", lambda: "", raising=False)
@@ -2315,6 +2615,61 @@ def test_camera_actions_use_the_active_view(action_name):
     getattr(_real_lichtfeld(), action_name)()
 
 
+@pytest.mark.parametrize("tool_id", [
+    "builtin.select", "builtin.cropbox",
+])
+@pytest.mark.parametrize("already_active", [False, True])
+def test_tool_click_replaces_render_selector_with_tool_controls(toolbar_module, monkeypatch, tool_id, already_active):
+    module, _hook_calls, _remove_calls = toolbar_module
+    lf_stub = sys.modules["lichtfeld"]
+    state = SimpleNamespace(active_tool=tool_id if already_active else "", selector_open=True)
+    controller = module._ViewportToolbarController()
+    doc = _DocumentStub()
+    controller._current_doc = doc
+    doc.elements["depth-view-block"].set_class("hidden", False)
+
+    lf_stub.get_render_mode_controls_open = lambda: state.selector_open
+    lf_stub.set_render_mode_controls_open = lambda value: setattr(state, "selector_open", value)
+    lf_stub.get_viewport_display_mode = lambda: "normal"
+    lf_stub.get_num_gaussians = lambda: 1
+    lf_stub.set_viewport_display_mode = lambda _mode: pytest.fail("Tool selection must preserve the render mode")
+    lf_stub.ui.get_active_tool = lambda: state.active_tool
+    monkeypatch.setattr(module.ToolRegistry, "get", lambda _id: SimpleNamespace(can_activate=lambda _ctx: True))
+    monkeypatch.setattr(module.ToolRegistry, "set_active", lambda value: setattr(state, "active_tool", value))
+    monkeypatch.setattr(module.ToolRegistry, "clear_active", lambda: setattr(state, "active_tool", ""))
+    monkeypatch.setattr(controller._gizmo, "_activate_crop_tool", lambda _operation: setattr(state, "active_tool", tool_id))
+    monkeypatch.setattr(controller, "_sync_toolbar_state", lambda: None)
+    monkeypatch.setattr(controller._gt_compare_controls, "update", lambda _doc: None)
+    monkeypatch.setattr(controller._viewport_export_controls, "update", lambda _doc: None)
+    selection_update = MagicMock()
+    transform_update = MagicMock()
+    monkeypatch.setattr(controller._selection_controls, "update", selection_update)
+    monkeypatch.setattr(controller._transform_controls, "update", transform_update)
+
+    controller._on_toolbar_action(None, None, ["tool", tool_id])
+
+    assert state.selector_open is False
+    assert state.active_tool == tool_id
+    assert "hidden" in doc.elements["depth-view-block"].classes
+    selection_update.assert_called_once_with(doc)
+    transform_update.assert_called_once_with(doc)
+
+
+def test_selection_mode_click_closes_render_selector(toolbar_module, monkeypatch):
+    module, _hook_calls, _remove_calls = toolbar_module
+    lf_stub = sys.modules["lichtfeld"]
+    state = SimpleNamespace(selector_open=True, submode="centers")
+    lf_stub.ui.get_active_tool = lambda: "builtin.select"
+    lf_stub.ui.set_selection_mode = lambda value: setattr(state, "submode", value)
+    lf_stub.set_render_mode_controls_open = lambda value: setattr(state, "selector_open", value)
+    monkeypatch.setattr(module.ToolRegistry, "get", lambda _id: SimpleNamespace(can_activate=lambda _ctx: True))
+
+    module._GizmoToolbarController().dispatch("selection_mode", "lasso")
+
+    assert state.selector_open is False
+    assert state.submode == "lasso"
+
+
 def test_align_toolbar_signature_tracks_can_apply(toolbar_module):
     module, _hook_calls, _remove_calls = toolbar_module
     lf_stub = sys.modules["lichtfeld"]
@@ -2396,3 +2751,90 @@ def test_align_toolbar_buttons_follow_native_state(toolbar_module):
     assert buttons[1]["enabled"] is True
     assert buttons[3]["selected"] is False
     assert buttons[4]["selected"] is True
+
+
+@pytest.mark.parametrize("mode,error,handled", [("walk", "No Walk support below the camera", True),
+                                               ("orbit", "No Walk support below the camera", False),
+                                               ("walk", "", False)])
+def test_walk_entry_rejection_is_already_surfaced_and_other_errors_propagate(toolbar_module, monkeypatch, mode, error, handled):
+    module, *_ = toolbar_module
+    lf = sys.modules["lichtfeld"]
+    monkeypatch.setattr(lf, "set_camera_navigation_mode", MagicMock(side_effect=RuntimeError("rejected")), raising=False)
+    monkeypatch.setattr(lf, "get_collision_state", lambda: {"walk_error": error})
+    controller = module._UtilityToolbarController()
+    if handled:
+        controller.dispatch("set_camera_navigation_mode", mode)
+    else:
+        with pytest.raises(RuntimeError):
+            controller.dispatch("set_camera_navigation_mode", mode)
+    lf.set_camera_navigation_mode.assert_called_once_with(mode)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_scale_distance_toolbar_actions_and_snapshot(toolbar_module, monkeypatch, accepted):
+    module, _hook_calls, _remove_calls = toolbar_module
+    lf_stub = sys.modules["lichtfeld"]
+    applied_targets = []
+    cleared = {"count": 0}
+    points = [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]
+
+    def apply(target):
+        applied_targets.append(target)
+        if accepted:
+            points.clear()
+        return accepted
+
+    def clear():
+        cleared["count"] += 1
+        points.clear()
+
+    lf_stub.ui.can_apply_scale_distance = lambda: len(points) == 2
+    lf_stub.ui.get_scale_distance_measured = lambda: 2.5 if len(points) == 2 else 0.0
+    lf_stub.ui.get_scale_distance_points = lambda: points
+    lf_stub.ui.apply_scale_distance = apply
+    lf_stub.ui.clear_scale_distance = clear
+
+    controller = module._ViewportToolbarController()
+    model = _DataModelStub()
+    controller.bind_model(model)
+    snapshot = controller._gizmo.snapshot()
+    assert snapshot["show_scale_distance_toolbar"] is False
+
+    tool_def = SimpleNamespace(
+        id="builtin.scale_distance",
+        icon="bounds",
+        label="Scale Distance",
+        submodes=(),
+        pivot_modes=(),
+        can_activate=lambda _context: True,
+    )
+    monkeypatch.setattr(module.ToolRegistry, "get", lambda tool_id: tool_def if tool_id == "builtin.scale_distance" else None)
+    monkeypatch.setattr(lf_stub.ui, "get_active_tool", lambda: "builtin.scale_distance")
+
+    snapshot = controller._gizmo.snapshot()
+    assert snapshot["show_scale_distance_toolbar"] is True
+
+    controller._sync_scale_distance()
+    get_target, set_target = model.bound_binds["scale_distance_target_str"]
+    assert get_target() == "2.5000"
+    assert model.bound_funcs["scale_distance_measured_str"]() == "2.5000"
+    assert model.bound_funcs["scale_distance_can_apply"]() is True
+
+    set_target("3.0")
+    model.bound_events["toolbar_action"](None, None, ["scale_distance_apply", ""])
+    assert applied_targets == [3.0]
+    assert get_target() == ("" if accepted else "3.0")
+    controller._sync_scale_distance()
+    assert get_target() == ("" if accepted else "3.0")
+    assert model.bound_funcs["scale_distance_can_apply"]() is (not accepted)
+
+    points[:] = [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]
+    controller._sync_scale_distance()
+    set_target("4.0")
+
+    model.bound_events["toolbar_action"](None, None, ["scale_distance_reset", ""])
+    assert cleared["count"] == 1
+    assert get_target() == ""
+    controller._sync_scale_distance()
+    assert model.bound_funcs["scale_distance_can_apply"]() is False
+    assert model.bound_funcs["scale_distance_can_reset"]() is False

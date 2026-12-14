@@ -6,6 +6,7 @@
 #include "../../internal/rad_ops.hpp"
 #include "../export_pipeline.hpp"
 #include "../facade_trace.hpp"
+#include "../native_index_scratch.hpp"
 #include "../readback_buffer.hpp"
 #include "../scalar_operand.hpp"
 #include "../tensor_vulkan_interop.hpp"
@@ -17,6 +18,7 @@
 #include "core/detail/fused_pointwise.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
+#include "core/pieces.hpp"
 #include "core/tensor_environment.hpp"
 #include "core/tensor_image.hpp"
 #include "core/tensor_labels.hpp"
@@ -53,9 +55,15 @@ namespace lfs::core::internal {
             return ((m + 63) / 64) * ((n + 63) / 64) * batch >= kWideTiles ? 64 : 32;
         }
 
+        // A kernel's grid position is a 32-bit uint: refuse a 1D grid it cannot address.
         MTLSize threads(const size_t count) {
+            LFS_ASSERT_MSG(count <= std::numeric_limits<uint32_t>::max(),
+                           std::format("Metal dispatch of {} threads exceeds the 32-bit grid position", count));
             return MTLSizeMake(count, 1, 1);
         }
+
+        // Elements of one generic fill or copy dispatch; longer calls go in pieces.
+        constexpr size_t kCopyPieceElements = size_t{1} << 31;
 
         uint32_t checked_u32(const size_t value, const char* const description) {
             LFS_ASSERT_MSG(value <= std::numeric_limits<uint32_t>::max(), std::format("{} (value={})", description, value));
@@ -204,12 +212,17 @@ namespace lfs::core::internal {
             if (element_size == 4 && bytes % 16 == 0 && output_at.offset % 16 == 0)
                 element_size = 16;
             const auto pipeline = context.pipeline("fill", {{0, 0}, {5, static_cast<uint32_t>(element_size)}});
-            const FillParams params{.output_offset = output_at.offset, .pattern = pattern, .count = bytes / element_size};
             const std::array uses{output};
-            context.dispatch(uses, {.pipeline = pipeline,
-                                    .buffers = {output_at.address},
-                                    .params = param_bytes(params),
-                                    .grid = threads(params.count)});
+            for_each_piece(bytes / element_size, kCopyPieceElements, [&](const size_t first, const size_t count) {
+                const FillParams params{
+                    .output_offset = output_at.offset + first * element_size,
+                    .pattern = pattern,
+                    .count = count};
+                context.dispatch(uses, {.pipeline = pipeline,
+                                        .buffers = {output_at.address},
+                                        .params = param_bytes(params),
+                                        .grid = threads(count)});
+            });
         }
 
         API_AVAILABLE(macos(26.0))
@@ -226,16 +239,18 @@ namespace lfs::core::internal {
             const uint32_t element_size = aligned(16) ? 16 : aligned(4) ? 4
                                                                         : 1;
             const auto pipeline = context.pipeline("copy_bytes", {{5, element_size}});
-            const CopyParams params{
-                .source_offset = source_at.offset,
-                .destination_offset = destination_at.offset,
-                .count = bytes / element_size,
-            };
             const std::array uses{source, destination};
-            context.dispatch(uses, {.pipeline = pipeline,
-                                    .buffers = {source_at.address, destination_at.address},
-                                    .params = param_bytes(params),
-                                    .grid = threads(params.count)});
+            for_each_piece(bytes / element_size, kCopyPieceElements, [&](const size_t first, const size_t count) {
+                const CopyParams params{
+                    .source_offset = source_at.offset + first * element_size,
+                    .destination_offset = destination_at.offset + first * element_size,
+                    .count = count,
+                };
+                context.dispatch(uses, {.pipeline = pipeline,
+                                        .buffers = {source_at.address, destination_at.address},
+                                        .params = param_bytes(params),
+                                        .grid = threads(count)});
+            });
         }
 
         struct StridedParams {
@@ -982,6 +997,14 @@ namespace lfs::core::internal {
                 .padding = 0,
             };
             const size_t tile = gemm_tile(program.m, program.n, program.batch);
+            // Tiles start from 64-bit offsets; the int32 views inside one must fit.
+            const size_t band = std::min(program.m, tile);
+            LFS_ASSERT_MSG(band * program.k <= size_t(std::numeric_limits<int32_t>::max()) &&
+                               band * program.n <= size_t(std::numeric_limits<int32_t>::max()) &&
+                               (transpose_rhs ? std::min(program.n, tile) * program.k : program.k * program.n) <=
+                                   size_t(std::numeric_limits<int32_t>::max()),
+                           std::format("Metal GEMM tile spans exceed int32 (m={}, n={}, k={})", program.m, program.n,
+                                       program.k));
             const auto pipeline = context->pipeline(
                 "gemm", {{14, transpose_rhs ? 1u : 0u}, {15, bias != nullptr ? 1u : 0u}, {27, tile == 64 ? 1u : 0u}});
             const std::array uses{lhs, rhs, output, bias != nullptr ? *bias : output};
@@ -1394,7 +1417,11 @@ namespace lfs::core::internal {
         }
 
         MTLSize thread_groups(const size_t count) {
-            return MTLSizeMake((count + kThreadgroupWidth - 1) / kThreadgroupWidth, 1, 1);
+            const size_t groups = (count + kThreadgroupWidth - 1) / kThreadgroupWidth;
+            LFS_ASSERT_MSG(groups * kThreadgroupWidth <= std::numeric_limits<uint32_t>::max(),
+                           std::format("Metal dispatch of {} threads in groups of {} exceeds the 32-bit grid position",
+                                       count, kThreadgroupWidth));
+            return MTLSizeMake(groups, 1, 1);
         }
 
         // Elementwise draws: every element is one Philox block keyed by the seed.
@@ -1510,7 +1537,14 @@ namespace lfs::core::internal {
                     context_->release(staging_);
             }
 
-            void enqueue(const StorageRef source, const size_t bytes, ExecContext) override {
+            void enqueue_tensor(const Tensor& source, size_t offset, size_t bytes, BackendQueueTarget) override
+            {
+                auto storage = storage_ref(source);
+                storage.byte_offset += offset;
+                enqueue(storage, bytes, {});
+            }
+            void enqueue(const StorageRef source, const size_t bytes, ExecContext) override
+            {
                 LFS_FACADE_TRACE(service_enqueue_readback);
                 LFS_ASSERT_MSG(!pending_, "Readback staging is already in use");
                 if (bytes > capacity_) {
@@ -1522,6 +1556,10 @@ namespace lfs::core::internal {
                 }
                 bytes_ = bytes;
                 pending_ = true;
+                if (!bytes) {
+                    serial_ = context_->flush();
+                    return;
+                }
                 if (bytes <= kHostCopyBytes && context_->idle()) {
                     host_copy(context_->host(staging_), context_->host(source), bytes);
                     serial_ = 0;
@@ -1532,7 +1570,8 @@ namespace lfs::core::internal {
                 context_->flush();
             }
 
-            void wait() override {
+            void wait() override
+            {
                 context_->wait(serial_);
             }
 
@@ -1540,7 +1579,7 @@ namespace lfs::core::internal {
                 LFS_FACADE_TRACE(service_readback_poll);
                 if (context_->completed() < serial_)
                     return false;
-                if (destination)
+                if (destination && bytes_)
                     host_copy(static_cast<std::byte*>(destination), context_->host(staging_), bytes_);
                 pending_ = false;
                 return true;
@@ -1548,7 +1587,7 @@ namespace lfs::core::internal {
 
         private:
             std::shared_ptr<Context> context_;
-            StorageRef staging_{};
+            StorageRef staging_ {};
             size_t capacity_ = 0, bytes_ = 0;
             uint64_t serial_ = 0;
             bool pending_ = false;
@@ -1974,10 +2013,15 @@ namespace lfs::core::internal {
                      {.mode = kIndexCastMode, .dtype = DataType::Int32, .total = count, .input = input, .values = output, .params = {.dim_size = checked_u32(extent, "Metal index extent exceeds uint32")}});
     }
 
-    void MetalBackendOps::gather(const StorageRef input, const StorageRef indices, const StorageRef output,
-                                 const StridedLayout& input_layout, const StridedLayout& index_layout,
-                                 const IndexProgram& program, ExecContext) {
+    void MetalBackendOps::gather(const StorageRef input, const StorageRef raw_indices, const StorageRef output,
+        const StridedLayout& input_layout, const StridedLayout& index_layout,
+        const IndexProgram& program, ExecContext)
+    {
         LFS_FACADE_TRACE(gather);
+        const NativeIndexScratch scratch(raw_indices, program.total_elements, {}, [&](StorageRef input, StorageRef output) {
+            encode_index(*acquire_context(), { .mode = kIndexCastMode, .dtype = DataType::Int32, .total = program.total_elements, .input = input, .values = output, .boundary = static_cast<uint32_t>(program.boundary_mode), .params = { .dim_size = checked_u32(input_layout.dims[static_cast<size_t>(program.dim)], "Metal index extent exceeds uint32") } });
+        });
+        const auto indices = scratch.storage();
         LFS_ASSERT_MSG(input_layout.rank > 0 && input_layout.rank <= MAX_TENSOR_RANK &&
                            index_layout.rank <= MAX_TENSOR_RANK,
                        "gather rank exceeds MAX_TENSOR_RANK");
@@ -1985,9 +2029,14 @@ namespace lfs::core::internal {
                      {.mode = kGatherMode, .dtype = input.dtype, .total = program.total_elements, .input = input, .indices = indices, .values = output, .boundary = static_cast<uint32_t>(program.boundary_mode), .params = {.rank = static_cast<uint32_t>(input_layout.rank), .index_rank = static_cast<uint32_t>(index_layout.rank), .dim = static_cast<uint32_t>(program.dim), .input_dims = shader_dims(input_layout), .index_dims = shader_dims(index_layout)}});
     }
 
-    void MetalBackendOps::gather_fused_unary(const StorageRef input, const StorageRef indices, const StorageRef output,
-                                             const PointwiseOp unary, const IndexProgram& program, ExecContext) {
+    void MetalBackendOps::gather_fused_unary(const StorageRef input, const StorageRef raw_indices, const StorageRef output,
+        const PointwiseOp unary, const IndexProgram& program, ExecContext)
+    {
         LFS_FACADE_TRACE(gather_fused_unary);
+        const NativeIndexScratch scratch(raw_indices, program.index_size, {}, [&](StorageRef input, StorageRef output) {
+            encode_index(*acquire_context(), { .mode = kIndexCastMode, .dtype = DataType::Int32, .total = program.index_size, .input = input, .values = output, .boundary = static_cast<uint32_t>(0), .params = { .dim_size = checked_u32(program.input_size, "Metal index extent exceeds uint32") } });
+        });
+        const auto indices = scratch.storage();
         LFS_ASSERT_MSG(input.dtype == DataType::Float32 && output.dtype == DataType::Float32,
                        "Metal fused gather supports only Float32");
         const uint32_t unary_code = unary == PointwiseOp::Abs ? 1u : unary == PointwiseOp::Sqrt ? 2u
@@ -1998,9 +2047,14 @@ namespace lfs::core::internal {
                      {.mode = kTakeMode, .dtype = DataType::Float32, .total = program.index_size, .input = input, .indices = indices, .values = output, .unary = unary_code, .params = {.input_size = checked_u32(program.input_size, "Metal gather input size exceeds uint32")}});
     }
 
-    void MetalBackendOps::index_select(const StorageRef input, const StorageRef indices, const StorageRef output,
-                                       const StridedLayout& input_layout, const IndexProgram& program, ExecContext) {
+    void MetalBackendOps::index_select(const StorageRef input, const StorageRef raw_indices, const StorageRef output,
+        const StridedLayout& input_layout, const IndexProgram& program, ExecContext)
+    {
         LFS_FACADE_TRACE(index_select);
+        const NativeIndexScratch scratch(raw_indices, program.index_size, {}, [&](StorageRef input, StorageRef output) {
+            encode_index(*acquire_context(), { .mode = kIndexCastMode, .dtype = DataType::Int32, .total = program.index_size, .input = input, .values = output, .boundary = static_cast<uint32_t>(program.boundary_mode), .params = { .dim_size = checked_u32(input_layout.dims[static_cast<size_t>(program.dim)], "Metal index extent exceeds uint32") } });
+        });
+        const auto indices = scratch.storage();
         Geometry shape = geometry(input_layout, program.dim);
         // Rows whose bytes pair up into aligned 8-byte words move as Int64
         // elements: the same bytes in fewer loads and stores.
@@ -2030,16 +2084,26 @@ namespace lfs::core::internal {
             scatter_assign(*context, launch);
     }
 
-    void MetalBackendOps::index_copy(const StorageRef output, const StorageRef indices, const StorageRef source,
-                                     const StridedLayout& output_layout, const IndexProgram& program, ExecContext) {
+    void MetalBackendOps::index_copy(const StorageRef output, const StorageRef raw_indices, const StorageRef source,
+        const StridedLayout& output_layout, const IndexProgram& program, ExecContext)
+    {
         LFS_FACADE_TRACE(index_copy);
+        const NativeIndexScratch scratch(raw_indices, program.index_size, {}, [&](StorageRef input, StorageRef output) {
+            encode_index(*acquire_context(), { .mode = kIndexCastMode, .dtype = DataType::Int32, .total = program.index_size, .input = input, .values = output, .boundary = static_cast<uint32_t>(0), .params = { .dim_size = checked_u32(output_layout.dims[static_cast<size_t>(program.dim)], "Metal index extent exceeds uint32") } });
+        });
+        const auto indices = scratch.storage();
         scatter_assign(*acquire_context(), scatter_launch(kScatterAssignMode, output, indices, source, output_layout,
                                                           program.dim, program.index_size));
     }
 
-    void MetalBackendOps::index_add(const StorageRef output, const StorageRef indices, const StorageRef source,
-                                    const StridedLayout& output_layout, const IndexProgram& program, ExecContext) {
+    void MetalBackendOps::index_add(const StorageRef output, const StorageRef raw_indices, const StorageRef source,
+        const StridedLayout& output_layout, const IndexProgram& program, ExecContext)
+    {
         LFS_FACADE_TRACE(index_add);
+        const NativeIndexScratch scratch(raw_indices, program.index_size, {}, [&](StorageRef input, StorageRef output) {
+            encode_index(*acquire_context(), { .mode = kIndexCastMode, .dtype = DataType::Int32, .total = program.index_size, .input = input, .values = output, .boundary = static_cast<uint32_t>(0), .params = { .dim_size = checked_u32(output_layout.dims[static_cast<size_t>(program.dim)], "Metal index extent exceeds uint32") } });
+        });
+        const auto indices = scratch.storage();
         LFS_ASSERT_MSG(output.dtype == DataType::Float32 || output.dtype == DataType::Int32,
                        "Metal index_add supports only Float32 and Int32");
         scatter_add(*acquire_context(), scatter_launch(kScatterAddMode, output, indices, source, output_layout,
@@ -2153,7 +2217,8 @@ namespace lfs::core::internal {
     }
 
     // Every element draws its own Philox block, so odd counts need no scratch.
-    void MetalBackendOps::normal(const StorageRef output, StorageRef, const RandomProgram& program, ExecContext) {
+    void MetalBackendOps::normal(const StorageRef output, const RandomProgram& program, ExecContext)
+    {
         LFS_FACADE_TRACE(normal);
         draw_elements(kNormal, output, program);
     }
@@ -2343,10 +2408,9 @@ namespace lfs::core::internal {
     void MetalBackendOps::rasterize_points(const PointRasterProgram& program, ExecContext) {
         LFS_FACADE_TRACE(rasterize_points);
         struct Params {
-            uint64_t positions, colors, parameters, scratch, image, depth, transforms, indices, visibility, deleted;
-            uint32_t count, width, height, channels, transform_count, visibility_count, flags;
+            uint64_t positions, colors, parameters, scratch, image, depth, transforms, indices, visibility, deleted, overlay;
+            uint32_t count, width, height, transform_count, visibility_count, flags;
             float ortho_scale, focal_y, voxel_size, far_plane;
-            uint32_t padding;
         };
         static_assert(sizeof(Params) == 128);
         const auto context = acquire_context();
@@ -2364,10 +2428,10 @@ namespace lfs::core::internal {
             .indices = address(program.indices),
             .visibility = address(program.visibility),
             .deleted = address(program.deleted),
+            .overlay = address(program.overlay),
             .count = checked_u32(program.count, "Metal point raster count exceeds uint32"),
             .width = program.width,
             .height = program.height,
-            .channels = program.channels,
             .transform_count = program.transform_count,
             .visibility_count = program.visibility_count,
             .flags = program.flags,
@@ -2375,12 +2439,11 @@ namespace lfs::core::internal {
             .focal_y = program.focal_y,
             .voxel_size = program.voxel_size,
             .far_plane = program.far_plane,
-            .padding = 0,
         };
-        std::array<StorageRef, 10> uses{program.positions, program.colors, program.parameters,
+        std::array<StorageRef, 11> uses{program.positions, program.colors, program.parameters,
                                         program.scratch, program.image, program.depth};
         size_t used = 6;
-        for (const auto& operand : {program.transforms, program.indices, program.visibility, program.deleted}) {
+        for (const auto& operand : {program.transforms, program.indices, program.visibility, program.deleted, program.overlay}) {
             if (operand)
                 uses[used++] = *operand;
         }
@@ -2561,7 +2624,7 @@ namespace lfs::core::internal {
         // Every thread of a threadgroup owns one of the 256 shared bins.
         context->dispatch(uses, {.pipeline = context->pipeline("histogram_u8"),
                                  .params = param_bytes(params),
-                                 .grid = MTLSizeMake(std::min<NSUInteger>(thread_groups(size).width, 4096), 1, 1),
+                                 .grid = MTLSizeMake(std::min<NSUInteger>((size + kThreadgroupWidth - 1) / kThreadgroupWidth, 4096), 1, 1),
                                  .group_size = MTLSizeMake(kThreadgroupWidth, 1, 1)});
     }
 
@@ -2772,7 +2835,10 @@ namespace lfs::core::internal {
     }
 
     Tensor MetalBackendOps::image_undistort(const Tensor& input, const UndistortParams& p, const bool mask,
-                                            ExecContext) {
+                                            ExecContext execution) {
+        // image_resample knows no view rotation and no panorama taps; views take the warp, as on Vulkan.
+        if (p.view)
+            return image_warp(input, p, mask ? 1 : 0, false, nullptr, execution);
         LFS_FACADE_TRACE(image_undistort);
         ResampleParams params{.src_fx = p.src_fx,
                               .src_fy = p.src_fy,
@@ -3677,17 +3743,17 @@ namespace lfs::core::internal {
     void MetalBackendOps::record_tensor_allocation(StorageRef, const StridedLayout&, size_t) {}
 
     // Storage is shared with the CPU, so host copies are plain memcpy once the
-    // last batch that may use the memory completed. An asynchronous upload into
-    // storage that the GPU still uses stages the bytes instead and copies them
-    // on the GPU after that use, so the host does not wait.
+    // last batch that may use the memory completed. An upload into storage that
+    // the GPU still uses stages the bytes instead and copies them on the GPU
+    // after that use, so the host does not wait. That holds for a synchronous
+    // upload too: it owes the caller only its source back on return, and later
+    // GPU work and host reads of the destination come after the staged copy.
     void MetalBackendOps::copy_host_to_device(const CopyRequest& request) {
         LFS_FACADE_TRACE(service_copy_host_to_device);
         if (request.bytes == 0)
             return;
         const auto context = acquire_context();
-        const uint64_t last_use = context->last_use(request.dst);
-        if (request.synchronous || last_use <= context->completed()) {
-            context->wait(last_use);
+        if (context->last_use(request.dst) <= context->completed()) {
             host_copy(context->host(request.dst), host_bytes(request.src), request.bytes);
             return;
         }

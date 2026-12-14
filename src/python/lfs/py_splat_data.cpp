@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "py_splat_data.hpp"
+#include "core/scene.hpp"
 #include <nanobind/stl/optional.h>
 #include <stdexcept>
 #include <string_view>
@@ -109,23 +110,34 @@ namespace lfs::python {
         auto sh0 = data_->sh0_raw();
         const int n = static_cast<int>(rgb.shape()[0]);
         sh0.copy_(sh0_values.reshape({n, 1, 3}));
+        notify_changed();
+    }
+
+    void PySplatData::notify_changed() const {
+        if (scene_)
+            scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
     }
 
     // Soft deletion
     PyTensor PySplatData::deleted() const {
         if (!data_->has_deleted_mask()) {
-            return PyTensor(core::Tensor(), false);
+            // Nothing deleted yet: hand out an all-false mask instead of an unusable invalid tensor.
+            const auto& means = data_->means();
+            const auto device = means.is_valid() ? means.device() : core::Device::CPU;
+            return PyTensor(core::Tensor::zeros({data_->size()}, device, core::DataType::Bool), true);
         }
         return PyTensor(data_->deleted(), false);
     }
 
     PyTensor PySplatData::soft_delete(const PyTensor& mask) {
         core::Tensor newly_deleted = data_->soft_delete(mask.tensor());
+        notify_changed();
         return PyTensor(std::move(newly_deleted), true);
     }
 
     void PySplatData::undelete(const PyTensor& mask) {
         data_->undelete(mask.tensor());
+        notify_changed();
     }
 
     void PySplatData::reserve_capacity(const size_t capacity) {
@@ -210,7 +222,9 @@ namespace lfs::python {
             // Capacity
             .def("reserve_capacity", &PySplatData::reserve_capacity, nb::arg("capacity"),
                  "Reserve capacity for Gaussians (for densification). "
-                 "Raises if the model is renderer-backed.");
+                 "Raises if the model is renderer-backed.")
+            .def("shN_rows", [](const PySplatData& self, const PyTensor& rows, int degree) { return PyTensor(self.data()->shN_canonical_cpu_rows(rows.tensor(), degree), true); }, nb::arg("rows"), nb::arg("degree"), nb::call_guard<nb::gil_scoped_release>(), "Copy selected SH-rest rows and bands to owned canonical Float32 CPU storage. "
+                                                                                                                                                                                                                                                                 "Rows must be a rank-1 CPU Int32 or Int64 tensor; call at a model read boundary.");
     }
 
 } // namespace lfs::python

@@ -7,6 +7,10 @@ struct UndistortParams {
     int src_width, src_height, dst_width, dst_height, model_type;
     float distortion[12];
     int num_distortion;
+    // undistort_radial_branch() on the host: rays from branch_maximum on fold back.
+    float branch_bound, branch_maximum;
+    int view;
+    float view_rotation[9];
 };
 struct WarpPush {
 #ifdef LFS_WARP_GPU_PROGRAM
@@ -25,9 +29,7 @@ struct WarpPush {
 float hypot(float x, float y) { return sqrt(x * x + y * y); }
 static const float PIXEL_CENTER_OFFSET = 0.5f;
 static const float NEWTON_EPSILON = 1e-6f;
-static const float MAX_FISHEYE_THETA = 1.56079632679f;
 static const int MAX_NEWTON_ITERATIONS = 20;
-static const int THIN_PRISM_SEED_ITERATIONS = 5;
 static const float INVERSE_RESIDUAL_PIXELS = 5.0e-4f;
 // Float32 Newton stalls near 6e-4 px at 8k image scales; accepting up to 1e-2 px keeps
 // those pixels valid while the geometric error stays far below sampling resolution.
@@ -44,88 +46,47 @@ static const float EVALUATION_MIN_COVERAGE = 0.999f;
 
 #include "distortion_model.slangh"
 
-bool solve_fisheye_theta(
-    const float theta_d, float dist[12], out float theta) {
-    theta = min(theta_d, MAX_FISHEYE_THETA);
-    for (int iter = 0; iter < MAX_NEWTON_ITERATIONS; ++iter) {
-        const float theta2 = theta * theta;
-        const float theta4 = theta2 * theta2;
-        const float theta6 = theta4 * theta2;
-        const float theta8 = theta4 * theta4;
-        const float residual = theta * (1.0f + dist[0] * theta2 + dist[1] * theta4 +
-                                        dist[2] * theta6 + dist[3] * theta8) -
-                               theta_d;
-        const float slope = 1.0f + 3.0f * dist[0] * theta2 + 5.0f * dist[1] * theta4 +
-                            7.0f * dist[2] * theta6 + 9.0f * dist[3] * theta8;
-        if (!isfinite(residual) || !isfinite(slope) || abs(slope) < NEWTON_EPSILON)
-            return false;
-        const float step = residual / slope;
-        theta -= step;
-        if (abs(step) < 1e-7f)
-            break;
+float2 source_position(float pixel_x, float pixel_y, UndistortParams p) {
+    const float nx = (pixel_x - p.dst_cx) / p.dst_fx;
+    const float ny = (pixel_y - p.dst_cy) / p.dst_fy;
+    float dx, dy;
+    if (p.view != 0) {
+        const float3 ray = float3(
+            p.view_rotation[0] * nx + p.view_rotation[1] * ny + p.view_rotation[2],
+            p.view_rotation[3] * nx + p.view_rotation[4] * ny + p.view_rotation[5],
+            p.view_rotation[6] * nx + p.view_rotation[7] * ny + p.view_rotation[8]);
+        if (p.model_type == 3) {
+            dx = atan2(ray.x, ray.z);
+            dy = atan2(ray.y, length(ray.xz));
+        } else {
+            const float radius = length(ray.xy);
+            const float scale = radius > 0 ? atan2(radius, ray.z) / radius : 0;
+            thin_prism_fisheye_from_theta_point(ray.x * scale, ray.y * scale, p.distortion,
+                p.model_type == 2 ? min(p.num_distortion, 4) : p.num_distortion, dx, dy);
+        }
+    } else {
+        apply_distortion(nx, ny, p.model_type, p.distortion, p.num_distortion, dx, dy);
     }
-    return theta > 0.0f && theta < MAX_FISHEYE_THETA;
+    return float2(dx * p.src_fx + p.src_cx - 0.5f, dy * p.src_fy + p.src_cy - 0.5f);
 }
 
-bool inverse_fisheye_radial(
-    const float xd, const float yd, float dist[12],
-    out float ux, out float uy) {
-    const float theta_d = sqrt(xd * xd + yd * yd);
-    if (theta_d < 1e-8f) {
-        ux = xd;
-        uy = yd;
+    bool remap_tap(inout int x, inout int y, int width, int height, bool panorama) {
+        if (x >= 0 && x < width && y >= 0 && y < height)
+            return true;
+        if (!panorama)
+            return false;
+        while (y < 0 || y >= height) {
+            y = y < 0 ? -1 - y : height - 1 - (y - height);
+            x += width / 2;
+        }
+        // Wrap the Lanczos halo using nonnegative operands on both sides of the seam.
+        if (x < 0)
+            x = width - 1 - int(uint(-(x + 1)) % uint(width));
+        else if (x >= width)
+            x = int(uint(x) % uint(width));
         return true;
     }
-    float theta;
-    if (!solve_fisheye_theta(theta_d, dist, theta))
-        return false;
-    const float scale = tan(theta) / theta_d;
-    ux = xd * scale;
-    uy = yd * scale;
-    return true;
-}
 
-bool inverse_thin_prism_seed(
-    const float xd, const float yd, float dist[12], const int num_dist,
-    out float ux, out float uy) {
-    float wx = xd;
-    float wy = yd;
-    float theta = 0.0f;
-    for (int iter = 0; iter < THIN_PRISM_SEED_ITERATIONS; ++iter) {
-        float tx, ty;
-        thin_prism_increment(wx, wy, dist, num_dist, tx, ty);
-        const float zx = xd - tx;
-        const float zy = yd - ty;
-        const float theta_d = hypot(zx, zy);
-        if (theta_d < 1e-8f) {
-            wx = zx;
-            wy = zy;
-            theta = theta_d;
-            continue;
-        }
-        if (!solve_fisheye_theta(theta_d, dist, theta))
-            return false;
-        wx = zx * theta / theta_d;
-        wy = zy * theta / theta_d;
-    }
-    const float scale = theta > 1e-8f ? tan(theta) / theta : 1.0f;
-    ux = wx * scale;
-    uy = wy * scale;
-    return true;
-}
-
-bool seed_inverse_distortion(
-    const float xd, const float yd, const int model,
-    float dist[12], const int num_dist,
-    out float ux, out float uy) {
-    if (model == 4 && num_dist > 4)
-        return inverse_thin_prism_seed(xd, yd, dist, num_dist, ux, uy);
-    if (model == 2 || model == 4)
-        return inverse_fisheye_radial(xd, yd, dist, ux, uy);
-    ux = xd;
-    uy = yd;
-    return true;
-}
 
 // Mode bits 0..7 select the operation; bit 8 identifies RGB8 storage.
 // Keep WarpPush at 56 bytes on Vulkan and Metal. Vulkan byte storage uses
@@ -136,8 +97,24 @@ typedef Ptr<uint8_t, Access.Read> ImageSource;
 #include "byte_read.slangh"
 typedef uint64_t ImageSource;
 #endif
+#ifndef LFS_WARP_GPU_PROGRAM
+[SpecializationConstant] const uint warpMode = 0;
+[SpecializationConstant] const uint warpInverse = 0;
+[SpecializationConstant] const uint warpChannels = 3;
+[SpecializationConstant] const uint warpQuadrature = 8;
+[SpecializationConstant] const uint warpModel = 0;
+#define WARP_MODE int(warpMode)
+#define WARP_INVERSE int(warpInverse)
+#define WARP_CHANNELS int(warpChannels)
+#define WARP_QUADRATURE int(warpQuadrature)
+#else
+#define WARP_MODE pc.mode
+#define WARP_INVERSE pc.inverse
+#define WARP_CHANNELS pc.channels
+#define WARP_QUADRATURE pc.quadrature
+#endif
 float read_image_sample(ImageSource source, int index) {
-    if ((pc.mode & 256) != 0) {
+    if ((WARP_MODE & 256) != 0) {
 #ifdef LFS_WARP_GPU_PROGRAM
         return float(uint(source[index])) / 255.0f;
 #else
@@ -147,14 +124,14 @@ float read_image_sample(ImageSource source, int index) {
     return ((Ptr<float, Access.Read>)source)[index];
 }
 ImageSource offset_image_source(ImageSource source, int elements) {
-    return source + elements * ((pc.mode & 256) != 0 ? 1u : 4u);
+    return source + elements * ((WARP_MODE & 256) != 0 ? 1u : 4u);
 }
 
 float bilinear_sample_renormalized(
     ImageSource src,
     const int width, const int height, const int stride,
     const float sx, const float sy,
-    const bool positive_only = false) {
+    const bool positive_only = false, const bool panorama = false) {
     const int x0 = int(floor(sx));
     const int y0 = int(floor(sy));
     const float fx = sx - float(x0);
@@ -162,11 +139,11 @@ float bilinear_sample_renormalized(
     float value = 0.0f;
     float weight_sum = 0.0f;
     for (int dy = 0; dy < 2; ++dy) {
-        const int y = y0 + dy;
         const float wy = dy == 0 ? 1.0f - fy : fy;
         for (int dx = 0; dx < 2; ++dx) {
-            const int x = x0 + dx;
-            if (x < 0 || x >= width || y < 0 || y >= height)
+            int y = y0 + dy;
+            int x = x0 + dx;
+            if (!remap_tap(x, y, width, height, panorama))
                 continue;
             const float sample = read_image_sample(src, y * stride + x);
             if (!isfinite(sample) || (positive_only && sample <= 0.0f))
@@ -181,8 +158,12 @@ float bilinear_sample_renormalized(
         return value / weight_sum;
     if (positive_only)
         return 0.0f;
-    const int nearest_x = min(max(int(floor(sx + 0.5f)), 0), width - 1);
-    const int nearest_y = min(max(int(floor(sy + 0.5f)), 0), height - 1);
+    int nearest_x = int(floor(sx + 0.5f));
+    int nearest_y = int(floor(sy + 0.5f));
+    if (!remap_tap(nearest_x, nearest_y, width, height, panorama)) {
+        nearest_x = min(max(nearest_x, 0), width - 1);
+        nearest_y = min(max(nearest_y, 0), height - 1);
+    }
     return read_image_sample(src, nearest_y * stride + nearest_x);
 }
 
@@ -203,7 +184,7 @@ bool lanczos3_sample(
     ImageSource src,
     const int width, const int height, const int channels,
     const float sx, const float sy,
-    inout float values[4], out float absolute_inside, out float absolute_full) {
+    inout float values[4], out float absolute_inside, out float absolute_full, const bool panorama = false) {
     const int base_x = int(floor(sx));
     const int base_y = int(floor(sy));
     float weights_x[6];
@@ -219,12 +200,12 @@ bool lanczos3_sample(
     absolute_full = 0.0f;
     const int plane = width * height;
     for (int j = 0; j < 6; ++j) {
-        const int y = base_y + j - 2;
         for (int i = 0; i < 6; ++i) {
-            const int x = base_x + i - 2;
+            int y = base_y + j - 2;
+            int x = base_x + i - 2;
             const float weight = weights_x[i] * weights_y[j];
             absolute_full += abs(weight);
-            if (x < 0 || x >= width || y < 0 || y >= height)
+            if (!remap_tap(x, y, width, height, panorama))
                 continue;
             signed_inside += weight;
             absolute_inside += abs(weight);
@@ -242,7 +223,7 @@ bool lanczos3_sample(
 
     for (int channel = 0; channel < channels; ++channel) {
         values[channel] = bilinear_sample_renormalized(
-            offset_image_source(src, channel * plane), width, height, width, sx, sy);
+            offset_image_source(src, channel * plane), width, height, width, sx, sy, false, panorama);
     }
     return false;
 }
@@ -264,19 +245,14 @@ void undistort_image_kernel(
                                   (float(qx) + 0.5f) / quadrature;
             const float pixel_y = float(oy) +
                                   (float(qy) + 0.5f) / quadrature;
-            const float nx = (pixel_x - params.dst_cx) / params.dst_fx;
-            const float ny = (pixel_y - params.dst_cy) / params.dst_fy;
-            float dnx, dny;
-            apply_distortion(nx, ny, params.model_type, params.distortion,
-                             params.num_distortion, dnx, dny);
-            const float sx = dnx * params.src_fx + params.src_cx - PIXEL_CENTER_OFFSET;
-            const float sy = dny * params.src_fy + params.src_cy - PIXEL_CENTER_OFFSET;
+            const float2 source = source_position(pixel_x, pixel_y, params);
+            const float sx = source.x, sy = source.y;
             float sample[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float absolute_inside = 0.0f;
             float absolute_full = 0.0f;
             lanczos3_sample(
                 src, params.src_width, params.src_height, channels,
-                sx, sy, sample, absolute_inside, absolute_full);
+                sx, sy, sample, absolute_inside, absolute_full, params.view != 0 && params.model_type == 3);
             for (int channel = 0; channel < channels; ++channel)
                 result[channel] += sample[channel];
         }
@@ -289,47 +265,127 @@ void undistort_image_kernel(
         dst[channel * output_plane + output_index] = result[channel] * inverse_samples;
 }
 
-// The fisheye radial model is one-dimensional in the incidence angle: solving it in theta
-// stays well conditioned up to the angle limit, where Newton in the image plane cannot reach
-// the root because r = tan(theta) grows without bound.
+void radial_mapping(const float r, const UndistortParams params,
+                    out float value, out float derivative, out float denominator) {
+    const bool fisheye = params.model_type != 0;
+    const float s = r * r;
+    const float k1 = params.num_distortion > 0 ? params.distortion[0] : 0.0f;
+    const float k2 = params.num_distortion > 1 ? params.distortion[1] : 0.0f;
+    const float k3 = params.num_distortion > 2 ? params.distortion[2] : 0.0f;
+    const float k4 = fisheye && params.num_distortion > 3 ? params.distortion[3] : 0.0f;
+    const float numerator = 1.0f + s * (k1 + s * (k2 + s * (k3 + s * k4)));
+    const float dn = k1 + s * (2.0f * k2 + s * (3.0f * k3 + s * 4.0f * k4));
+    const bool rational = !fisheye && params.num_distortion >= 6;
+    denominator = rational ? 1.0f + s * (params.distortion[3] + s * (params.distortion[4] + s * params.distortion[5])) : 1.0f;
+    const float dd = rational ? params.distortion[3] + s * (2.0f * params.distortion[4] + s * 3.0f * params.distortion[5]) : 0.0f;
+    const float radial = numerator / denominator;
+    value = r * radial;
+    derivative = radial + 2.0f * s * (dn - radial * dd) / denominator;
+}
 
+void inverse_forward(const float x, const float y, const UndistortParams params, const bool prism,
+                     out float dx, out float dy) {
+    if (prism)
+        thin_prism_fisheye_from_theta_point(x, y, params.distortion, params.num_distortion, dx, dy);
+    else
+        apply_distortion(x, y, params.model_type, params.distortion, params.num_distortion, dx, dy);
+}
+
+// The branch-aware inverse of undistort.cu. Rays past the first turning point of the radial map,
+// or past the horizon, have no inverse; the host computes that branch once per warp.
 bool inverse_distortion(
     const float xd, const float yd, const UndistortParams params,
     out float ux, out float uy) {
-    if (!seed_inverse_distortion(xd, yd, params.model_type, params.distortion,
-                                 params.num_distortion, ux, uy))
+    ux = xd;
+    uy = yd;
+    const float infinity = asfloat(0x7f800000u);
+    const bool fisheye = params.model_type != 0;
+    const bool prism = params.model_type == 4;
+    const int offset = params.num_distortion >= 6 ? 6 : 3;
+    bool coupled = !fisheye &&
+                   ((params.num_distortion > offset && params.distortion[offset] != 0.0f) ||
+                    (params.num_distortion > offset + 1 && params.distortion[offset + 1] != 0.0f));
+    if (prism) {
+        for (int i = 4; i < params.num_distortion; ++i)
+            coupled = coupled || params.distortion[i] != 0.0f;
+    }
+    const float bound = params.branch_bound;
+    const float maximum = params.branch_maximum;
+    const float rd = sqrt(xd * xd + yd * yd);
+    if (!isfinite(rd) || (!coupled && rd >= maximum))
         return false;
+    if (rd < 1e-8f)
+        return true;
+    const float px = params.src_fx * xd;
+    const float py = params.src_fy * yd;
+    const float pixel_scale = sqrt(px * px + py * py) / rd;
+    float lo = 0.0f;
+    float hi = bound;
+    if (!isfinite(hi)) {
+        hi = max(1.0f, 2.0f * rd);
+        for (int i = 0; i < 32; ++i) {
+            float value, derivative, denominator;
+            radial_mapping(hi, params, value, derivative, denominator);
+            if (value >= rd)
+                break;
+            hi *= 2.0f;
+        }
+    }
+    float r = isfinite(maximum) ? rd * (bound / maximum) : rd;
+    r = min(r, hi);
+    if (rd >= maximum) {
+        // nextafter(bound, 0): a finite fold bound is positive.
+        r = asfloat(asuint(bound) - 1u);
+    } else {
+        float previous_error_px = infinity;
+        for (int i = 0; i < 40; ++i) {
+            float value, derivative, denominator;
+            radial_mapping(r, params, value, derivative, denominator);
+            const float residual = value - rd;
+            const float error_px = abs(residual) * pixel_scale;
+            if (error_px <= INVERSE_RESIDUAL_PIXELS ||
+                (error_px <= INVERSE_ACCEPT_PIXELS && error_px >= previous_error_px))
+                break;
+            previous_error_px = error_px;
+            if (residual < 0.0f)
+                lo = r;
+            else
+                hi = r;
+            const float next = r - residual / derivative;
+            r = next > lo && next < hi ? next : 0.5f * (lo + hi);
+        }
+    }
+    if (!coupled) {
+        float value, derivative, denominator;
+        radial_mapping(r, params, value, derivative, denominator);
+        if (!(r < bound) || !isfinite(value) ||
+            abs(value - rd) * pixel_scale > INVERSE_ACCEPT_PIXELS)
+            return false;
+        const float scale = (fisheye ? tan(r) : r) / rd;
+        ux = xd * scale;
+        uy = yd * scale;
+        return isfinite(ux) && isfinite(uy);
+    }
+    ux = xd * r / rd;
+    uy = yd * r / rd;
 
-    float previous_error_px = asfloat(0x7f800000u);
-    for (int iter = 0; iter < MAX_NEWTON_ITERATIONS; ++iter) {
+    // Coupled roots must converge in pixels inside the first radial branch with det J > 0.
+    // Prism refinement stays in theta coordinates so a horizon seed does not overflow tan(theta).
+    float previous_error_px = infinity;
+    for (int iter = 0; iter <= MAX_NEWTON_ITERATIONS; ++iter) {
         float eval_x, eval_y;
-        apply_distortion(ux, uy, params.model_type, params.distortion,
-                         params.num_distortion, eval_x, eval_y);
+        inverse_forward(ux, uy, params, prism, eval_x, eval_y);
         const float rx = eval_x - xd;
         const float ry = eval_y - yd;
         const float error_px = hypot(rx * params.src_fx, ry * params.src_fy);
         if (!isfinite(error_px))
             return false;
-        const bool stalled = error_px <= INVERSE_ACCEPT_PIXELS && error_px >= previous_error_px;
-        if (error_px <= INVERSE_RESIDUAL_PIXELS || stalled)
-            break;
-        previous_error_px = error_px;
-
         float xp_x, xp_y, xm_x, xm_y;
         float yp_x, yp_y, ym_x, ym_y;
-        apply_distortion(ux + INVERSE_JACOBIAN_STEP, uy,
-                         params.model_type, params.distortion,
-                         params.num_distortion, xp_x, xp_y);
-        apply_distortion(ux - INVERSE_JACOBIAN_STEP, uy,
-                         params.model_type, params.distortion,
-                         params.num_distortion, xm_x, xm_y);
-        apply_distortion(ux, uy + INVERSE_JACOBIAN_STEP,
-                         params.model_type, params.distortion,
-                         params.num_distortion, yp_x, yp_y);
-        apply_distortion(ux, uy - INVERSE_JACOBIAN_STEP,
-                         params.model_type, params.distortion,
-                         params.num_distortion, ym_x, ym_y);
-
+        inverse_forward(ux + INVERSE_JACOBIAN_STEP, uy, params, prism, xp_x, xp_y);
+        inverse_forward(ux - INVERSE_JACOBIAN_STEP, uy, params, prism, xm_x, xm_y);
+        inverse_forward(ux, uy + INVERSE_JACOBIAN_STEP, params, prism, yp_x, yp_y);
+        inverse_forward(ux, uy - INVERSE_JACOBIAN_STEP, params, prism, ym_x, ym_y);
         const float inverse_step = 0.5f / INVERSE_JACOBIAN_STEP;
         const float j00 = (xp_x - xm_x) * inverse_step;
         const float j10 = (xp_y - xm_y) * inverse_step;
@@ -338,7 +394,19 @@ bool inverse_distortion(
         const float det = j00 * j11 - j01 * j10;
         if (!isfinite(det) || abs(det) < NEWTON_EPSILON)
             return false;
-
+        const bool stalled = error_px <= INVERSE_ACCEPT_PIXELS && error_px >= previous_error_px;
+        if (error_px <= INVERSE_RESIDUAL_PIXELS || stalled || iter == MAX_NEWTON_ITERATIONS) {
+            const float radius = hypot(ux, uy);
+            if (error_px > INVERSE_ACCEPT_PIXELS || det <= 0.0f || !(radius < bound))
+                return false;
+            if (prism && radius > 1e-8f) {
+                const float scale = tan(radius) / radius;
+                ux *= scale;
+                uy *= scale;
+            }
+            return isfinite(ux) && isfinite(uy);
+        }
+        previous_error_px = error_px;
         float step_x = (j11 * rx - j01 * ry) / det;
         float step_y = (-j10 * rx + j00 * ry) / det;
         if (!isfinite(step_x) || !isfinite(step_y))
@@ -350,23 +418,8 @@ bool inverse_distortion(
         }
         ux -= step_x;
         uy -= step_y;
-        if (!isfinite(ux) || !isfinite(uy))
-            return false;
     }
-
-    float final_x, final_y;
-    apply_distortion(ux, uy, params.model_type, params.distortion,
-                     params.num_distortion, final_x, final_y);
-    const float final_error_px = hypot(
-        (final_x - xd) * params.src_fx,
-        (final_y - yd) * params.src_fy);
-    if (!isfinite(final_error_px) || final_error_px > INVERSE_ACCEPT_PIXELS)
-        return false;
-    if ((params.model_type == 2 ||
-         params.model_type == 4) &&
-        atan(hypot(ux, uy)) >= MAX_FISHEYE_THETA)
-        return false;
-    return true;
+    return false;
 }
 
 void distort_image_to_source_kernel(
@@ -447,26 +500,37 @@ void undistort_area_kernel(
     if (ox >= params.dst_width || oy >= params.dst_height)
         return;
 
+    const bool panorama = params.view != 0 && params.model_type == 3;
+    int samples = quadrature;
+    if (panorama) {
+        // A face pixel spans 1 / cos(latitude) as many panorama columns as rows, so it takes that many more
+        // samples per axis to keep one per column it covers.
+        const float nx = (float(ox) + 0.5f - params.dst_cx) / params.dst_fx;
+        const float ny = (float(oy) + 0.5f - params.dst_cy) / params.dst_fy;
+
+        const float x = params.view_rotation[0] * nx + params.view_rotation[1] * ny + params.view_rotation[2];
+        const float y = params.view_rotation[3] * nx + params.view_rotation[4] * ny + params.view_rotation[5];
+        const float z = params.view_rotation[6] * nx + params.view_rotation[7] * ny + params.view_rotation[8];
+        const float cos_latitude = length(float2(x, z)) / sqrt(x * x + y * y + z * z);
+        const float columns = max(params.src_fx / params.dst_fx, params.src_fy / params.dst_fy) /
+                              max(cos_latitude, 1.0f / 64);
+        samples = max(quadrature, min(64, int(ceil(columns))));
+    }
     float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float valid_samples = 0.0f;
     const int input_plane = params.src_width * params.src_height;
-    for (int qy = 0; qy < quadrature; ++qy) {
-        for (int qx = 0; qx < quadrature; ++qx) {
+    for (int qy = 0; qy < samples; ++qy) {
+        for (int qx = 0; qx < samples; ++qx) {
             const float pixel_x = float(ox) +
-                                  (float(qx) + 0.5f) / quadrature;
+                                  (float(qx) + 0.5f) / samples;
             const float pixel_y = float(oy) +
-                                  (float(qy) + 0.5f) / quadrature;
-            const float nx = (pixel_x - params.dst_cx) / params.dst_fx;
-            const float ny = (pixel_y - params.dst_cy) / params.dst_fy;
-            float dnx, dny;
-            apply_distortion(nx, ny, params.model_type, params.distortion,
-                             params.num_distortion, dnx, dny);
-            const float sx = dnx * params.src_fx + params.src_cx - PIXEL_CENTER_OFFSET;
-            const float sy = dny * params.src_fy + params.src_cy - PIXEL_CENTER_OFFSET;
+                                  (float(qy) + 0.5f) / samples;
+            const float2 source = source_position(pixel_x, pixel_y, params);
+            const float sx = source.x, sy = source.y;
             if (mode == 1) {
                 const float sample = bilinear_sample_renormalized(
                     src, params.src_width, params.src_height, params.src_width,
-                    sx, sy, true);
+                    sx, sy, true, params.view != 0 && params.model_type == 3);
                 if (sample > 0.0f && isfinite(sample)) {
                     result[0] += sample;
                     valid_samples += 1.0f;
@@ -476,7 +540,7 @@ void undistort_area_kernel(
                     result[channel] += bilinear_sample_renormalized(
                         offset_image_source(src, channel * input_plane),
                         params.src_width, params.src_height, params.src_width,
-                        sx, sy);
+                        sx, sy, false, params.view != 0 && params.model_type == 3);
                 }
                 valid_samples += 1.0f;
             }
@@ -585,28 +649,31 @@ void distort_area_to_source_kernel(
 #endif
 [numthreads(256, 1, 1)] void main(uint3 tid : SV_DispatchThreadID, uint3 groups : SV_GroupID) {
     UndistortParams params = ((Ptr<UndistortParams, Access.Read>)pc.camera)[0];
+#ifndef LFS_WARP_GPU_PROGRAM
+    params.model_type = int(warpModel);
+#endif
     ImageSource src = (ImageSource)pc.input;
     Ptr<float, Access.ReadWrite> dst = (Ptr<float, Access.ReadWrite>)pc.output;
     const uint count = uint(pc.width * pc.height);
     const uint stride = min(65535u, (count + 255u) / 256u) * 256u;
     for (uint index = tid.x; index < count; index += stride) {
         int x = int(index) % pc.width, y = int(index) / pc.width;
-        if ((pc.mode & 255) == 4) {
+        if ((WARP_MODE & 255) == 4) {
             float ux, uy;
             const bool valid = inverse_distortion((float(x) + 0.5 - params.src_cx) / params.src_fx,
                                                   (float(y) + 0.5 - params.src_cy) / params.src_fy, params, ux, uy);
             dst[2 * index] = valid ? ux : asfloat(0x7fc00000u);
             dst[2 * index + 1] = valid ? uy : asfloat(0x7fc00000u);
-        } else if ((pc.mode & 255) == 0) {
-            if (pc.inverse != 0)
-                distort_image_to_source_kernel(src, dst, (Ptr<int, Access.ReadWrite>)pc.validity, pc.channels, x, y, params);
+        } else if ((WARP_MODE & 255) == 0) {
+            if (WARP_INVERSE != 0)
+                distort_image_to_source_kernel(src, dst, (Ptr<int, Access.ReadWrite>)pc.validity, WARP_CHANNELS, x, y, params);
             else
-                undistort_image_kernel(src, dst, pc.channels, x, y, pc.quadrature, params);
+                undistort_image_kernel(src, dst, WARP_CHANNELS, x, y, WARP_QUADRATURE, params);
         } else {
-            if (pc.inverse != 0)
-                distort_area_to_source_kernel(src, dst, pc.channels, (pc.mode & 255) - 1, x, y, params);
+            if (WARP_INVERSE != 0)
+                distort_area_to_source_kernel(src, dst, WARP_CHANNELS, (WARP_MODE & 255) - 1, x, y, params);
             else
-                undistort_area_kernel(src, dst, pc.channels, (pc.mode & 255) - 1, x, y, pc.quadrature, params);
+                undistort_area_kernel(src, dst, WARP_CHANNELS, (WARP_MODE & 255) - 1, x, y, WARP_QUADRATURE, params);
         }
     }
 }

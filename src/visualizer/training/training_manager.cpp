@@ -7,12 +7,15 @@
 #include "core/error_envelope.hpp"
 #include "core/error_reporter.hpp"
 #include "core/event_bridge/command_api.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/gpu_device_runtime.hpp"
 #include "core/guarded_task.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
+#include "core/raster_arena.hpp"
 #include "core/reactive/store.hpp"
 #include "core/scene.hpp"
 #include "core/services.hpp"
@@ -24,11 +27,14 @@
 #include "core/tensor/backend/cuda/runtime/size_bucketed_pool.hpp"
 #endif
 #include "core/tensor_backend.hpp"
+#include "gui/gui_manager.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "python/gil.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/graphics_external_tensor.hpp"
+#include "training/camera_training_notice.hpp"
 #include "training/trainer.hpp"
+#include "training/training_cropbox_mask.hpp"
 #include "training/training_setup.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/post_work_utils.hpp"
@@ -38,6 +44,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #if LFS_HAS_CUDA
@@ -51,17 +58,135 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 
 #include "project/training_session_internal.hpp"
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 namespace lfs::vis {
     using namespace training_session_detail;
+
+    namespace {
+        // The CUDA reuse cache keeps a smaller budget while a session holds training memory.
+        bool holdsTrainingCache(const TrainingState state) {
+            return state == TrainingState::Starting || state == TrainingState::Running ||
+                   state == TrainingState::Paused || state == TrainingState::Stopping;
+        }
+
+        void setTrainingCacheActive(const bool active) {
+#if LFS_HAS_CUDA
+            if (lfs::core::configured_gpu_backend() == lfs::core::GpuBackend::CUDA)
+                lfs::core::SizeBucketedPool::instance().set_training_active(active);
+#else
+            (void)active;
+#endif
+        }
+
+#ifdef __GLIBC__
+        std::atomic<training_memory_detail::ClearTrainerTrimHook> clear_trainer_trim_hook{nullptr};
+
+        class HeapTrimWorker {
+        public:
+            HeapTrimWorker()
+                : worker_([this] { run(); }) {}
+
+            ~HeapTrimWorker() {
+                shutdown();
+            }
+
+            void shutdown() {
+                {
+                    std::lock_guard lock(mutex_);
+                    stopping_ = true;
+                }
+                condition_.notify_one();
+                if (worker_.joinable())
+                    worker_.join();
+            }
+
+            void request() {
+                {
+                    std::lock_guard lock(mutex_);
+                    if (stopping_) {
+                        if (worker_.joinable())
+                            return;
+                        stopping_ = false;
+                        worker_ = std::thread([this] { run(); });
+                    }
+                    pending_ = true;
+                }
+                condition_.notify_one();
+            }
+
+        private:
+            void run() {
+                std::unique_lock lock(mutex_);
+                while (true) {
+                    condition_.wait(lock, [this] { return stopping_ || pending_; });
+                    if (stopping_ && !pending_)
+                        return;
+                    pending_ = false;
+                    lock.unlock();
+                    if (const auto hook = clear_trainer_trim_hook.load(std::memory_order_acquire))
+                        hook();
+                    else
+                        (void)malloc_trim(0);
+                    lock.lock();
+                }
+            }
+
+            std::mutex mutex_;
+            std::condition_variable condition_;
+            std::thread worker_;
+            bool pending_ = false;
+            bool stopping_ = false;
+        };
+
+        HeapTrimWorker& heap_trim_worker() {
+            static HeapTrimWorker worker;
+            return worker;
+        }
+
+        void shutdown_heap_trim_worker() {
+            heap_trim_worker().shutdown();
+        }
+#else
+        void shutdown_heap_trim_worker() {}
+#endif
+    } // namespace
+
+    void training_memory_detail::setClearTrainerTrimHookForTesting(ClearTrainerTrimHook hook) noexcept {
+#ifdef __GLIBC__
+        clear_trainer_trim_hook.store(hook, std::memory_order_release);
+#else
+        (void)hook;
+#endif
+    }
+
+    void training_memory_detail::shutdownHeapTrimWorker() noexcept {
+        shutdown_heap_trim_worker();
+    }
 
     using namespace lfs::core::events;
 
     namespace {
+        const core::param::OptimizationParameters* ready_presentation_params(const TrainerManager& manager) {
+            const auto* trainer = manager.getTrainer();
+            if (!trainer || trainer->isInitialized() || manager.getState() != TrainingState::Ready)
+                return nullptr;
+
+            // Before Start, the editable configuration is authoritative; the
+            // placeholder trainer receives these parameters in applyPendingParams.
+            if (const auto* params = services().paramsOrNull(); params && params->isLoaded())
+                return &params->getActiveParams();
+            return &manager.getEditableOptParams();
+        }
+
         template <typename Fn>
         class ScopeExit final {
         public:
@@ -183,7 +308,11 @@ namespace lfs::vis {
                   run_on_owner(std::move(run_on_owner)) {
                 const auto* const model_node =
                     scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
-                if (model_node && model_node->model) {
+                // Training starts from the dataset over a transient preview
+                // (see prepareTrainingModel); a rollback binds the preview again.
+                if (model_node && model_node->transient) {
+                    transient_model_uuid = model_node->uuid;
+                } else if (model_node && model_node->model) {
                     had_model = true;
                     model_name = model_node->name;
                     original_model = std::make_unique<lfs::core::SplatData>(
@@ -197,18 +326,17 @@ namespace lfs::vis {
                 }
 
                 if (!had_model) {
-                    for (const auto* node : scene.getNodes()) {
-                        if (!node || node->type != lfs::core::NodeType::POINTCLOUD ||
-                            !node->point_cloud) {
-                            continue;
-                        }
+                    if (const auto* node = scene.getDatasetPointCloudNode()) {
                         point_cloud = makeRestoreNodeDesc(*node);
                         const auto cropbox_id = scene.getCropBoxForSplat(node->id);
                         if (const auto* cropbox_node = scene.getNodeById(cropbox_id);
                             cropbox_node && cropbox_node->cropbox) {
                             cropbox = makeRestoreNodeDesc(*cropbox_node);
                         }
-                        break;
+                        if (const auto* polygon_node = scene.getNodeById(scene.getCropPolygonForSplat(node->id));
+                            polygon_node && polygon_node->crop_polygon) {
+                            crop_polygon = makeRestoreNodeDesc(*polygon_node);
+                        }
                     }
                 }
             }
@@ -253,11 +381,15 @@ namespace lfs::vis {
                 result.locked = node.locked.get();
                 result.training_enabled = node.training_enabled;
                 result.payload_diverged = node.payload_diverged;
+                result.point_cloud_source = node.point_cloud_source;
                 result.payload_hydration = node.payload_hydration;
                 result.georef_pose = node.georef_pose;
                 result.point_cloud = node.point_cloud;
                 if (node.cropbox) {
                     result.cropbox = std::make_unique<lfs::core::CropBoxData>(*node.cropbox);
+                }
+                if (node.crop_polygon) {
+                    result.crop_polygon = std::make_unique<lfs::core::CropPolygonData>(*node.crop_polygon);
                 }
                 return result;
             }
@@ -274,7 +406,8 @@ namespace lfs::vis {
                         scene->replaceNodeModel(model_name, std::move(original_model));
                     } else if (graph_mutated) {
                         const auto model_id = scene->getTrainingModelNodeId();
-                        if (model_id != lfs::core::NULL_NODE) {
+                        if (model_id != lfs::core::NULL_NODE &&
+                            scene->getTrainingModelNodeUuid() != transient_model_uuid) {
                             scene->removeNodeById(model_id, false);
                         }
                         if (point_cloud) {
@@ -286,8 +419,15 @@ namespace lfs::vis {
                                 restored_cropbox.parent = point_cloud_id;
                                 static_cast<void>(scene->restoreNodeWithUuid(std::move(restored_cropbox)));
                             }
+                            if (point_cloud_id != lfs::core::NULL_NODE && crop_polygon) {
+                                auto restored_polygon = std::move(*crop_polygon);
+                                restored_polygon.parent = point_cloud_id;
+                                static_cast<void>(scene->restoreNodeWithUuid(std::move(restored_polygon)));
+                            }
                         }
-                        scene->setTrainingModelNode(lfs::core::Uuid{});
+                        scene->setTrainingModelNode(scene->getNodeByUuid(transient_model_uuid)
+                                                        ? transient_model_uuid
+                                                        : lfs::core::Uuid{});
                     }
                     scene->setInitialPointCloud(initial_point_cloud);
                     scene->setPointCloudModified(point_cloud_modified);
@@ -301,10 +441,12 @@ namespace lfs::vis {
 
             lfs::core::Scene* scene = nullptr;
             bool had_model = false;
+            lfs::core::Uuid transient_model_uuid;
             std::string model_name;
             std::unique_ptr<lfs::core::SplatData> original_model;
             std::optional<lfs::core::Scene::RestoreNodeDesc> point_cloud;
             std::optional<lfs::core::Scene::RestoreNodeDesc> cropbox;
+            std::optional<lfs::core::Scene::RestoreNodeDesc> crop_polygon;
             std::shared_ptr<lfs::core::PointCloud> initial_point_cloud;
             bool point_cloud_modified = false;
             std::vector<std::pair<std::shared_ptr<lfs::core::Camera>, lfs::core::CameraSplit>> camera_splits;
@@ -344,8 +486,10 @@ namespace lfs::vis {
         splat_storage_.reset();
         lfs::core::SplatTensorAllocator tensor_allocator;
 
+        // Noise infill rows come on top of max_cap and are known only once the mesh is voxelized, so the reserve then
+        // follows device memory, as without a cap.
         const std::size_t configured_capacity =
-            params.optimization.max_cap > 0
+            params.optimization.max_cap > 0 && params.optimization.noise_infill_mesh.empty()
                 ? static_cast<std::size_t>(params.optimization.max_cap)
                 : 0;
         const int sh_degree = params.optimization.sh_degree;
@@ -385,7 +529,7 @@ namespace lfs::vis {
             (vulkan_interop_available ||
              lfs::core::default_gpu_backend() != lfs::core::GpuBackend::CUDA)) {
             auto storage_result = lfs::core::SplatExportableStorage::create(
-                exportable_capacity, sh_degree, /*device=*/0, reserve_capacity);
+                exportable_capacity, sh_degree, /*device=*/-1, reserve_capacity);
             if (storage_result) {
                 splat_storage_ = std::move(*storage_result);
                 if (!(vulkan_interop_available &&
@@ -522,12 +666,24 @@ namespace lfs::vis {
         if (splat_storage_->capacity() >= needed_rows) {
             return true;
         }
-        const std::size_t want = lfs::core::SplatExportableStorage::growthCapacity(
-            needed_rows, splat_storage_->reservedCapacity());
-
         auto* model_ptr = scene_ ? scene_->getTrainingModel() : nullptr;
         if (!model_ptr) {
             return false;
+        }
+
+        std::size_t want = lfs::core::SplatExportableStorage::growthCapacity(
+            needed_rows, splat_storage_->reservedCapacity());
+        // Densification grows the model up to the VRAM limit; headroom past
+        // needed_rows must not take the free VRAM the rasterizer arena needs.
+        if (want > needed_rows) {
+            const auto memory = lfs::core::gpu_backend_memory_info(lfs::core::default_gpu_backend());
+            const std::size_t headroom_bytes =
+                (want - splat_storage_->capacity()) *
+                lfs::core::SplatExportableStorage::layoutBytesPerSplat(model_ptr->get_max_sh_degree());
+            if (memory.total_bytes > 0 &&
+                memory.free_bytes < headroom_bytes + 2 * lfs::core::raster_arena_growth_headroom_bytes(memory.total_bytes)) {
+                want = needed_rows;
+            }
         }
 
         const std::size_t old_capacity = splat_storage_->capacity();
@@ -596,16 +752,7 @@ namespace lfs::vis {
 
     void TrainerManager::setupStateMachineCallbacks() {
         state_machine_.setStateChangeCallback([this](TrainingState, TrainingState new_state) {
-            const bool training_cache_active =
-                new_state == TrainingState::Starting ||
-                new_state == TrainingState::Running ||
-                new_state == TrainingState::Paused ||
-                new_state == TrainingState::Stopping;
-#if LFS_HAS_CUDA
-            lfs::core::SizeBucketedPool::instance().set_training_active(training_cache_active);
-#else
-            (void)training_cache_active;
-#endif
+            setTrainingCacheActive(holdsTrainingCache(new_state));
 
             if (new_state == TrainingState::Starting) {
                 auto& store = app_store();
@@ -660,6 +807,9 @@ namespace lfs::vis {
         if (trainer_) {
             lfs::training::CommandCenter::instance().reset_snapshot();
         }
+        // A manager destroyed mid-session must not leave the process-wide pool in training mode.
+        if (holdsTrainingCache(state_machine_.getState()))
+            setTrainingCacheActive(false);
     }
 
     void TrainerManager::setTrainer(std::unique_ptr<lfs::training::Trainer> trainer) {
@@ -754,6 +904,25 @@ namespace lfs::vis {
         }
     }
 
+    std::string_view TrainerManager::getResourceBlockedReason() const {
+        if (viewer_ && viewer_->jobs().anyRunning(JobType::AssistedMask))
+            return LOC("image_preview.sam_training_blocked");
+        return {};
+    }
+
+    std::string_view TrainerManager::getActionBlockedReason(const TrainingAction action) const {
+        if (action == TrainingAction::Start || action == TrainingAction::Resume)
+            if (const auto blocked = getResourceBlockedReason(); !blocked.empty())
+                return blocked;
+        if (action == TrainingAction::Resume && !trainer_ && viewer_ && getState() == TrainingState::Paused) {
+            const auto session = viewer_->projectTrainingSessionState();
+            if (session.available && !session.hydrated && !session.restoring && session.error.empty())
+                return {};
+            return LOC("runtime.training_session_not_ready");
+        }
+        return state_machine_.getActionBlockedReason(action);
+    }
+
     bool TrainerManager::canPerform(const TrainingAction action) const {
         if (viewer_ && viewer_->isTrainingStartPending()) {
             return action == TrainingAction::Stop;
@@ -763,7 +932,7 @@ namespace lfs::vis {
             const auto session = viewer_->projectTrainingSessionState();
             return session.available && !session.hydrated && !session.restoring;
         }
-        return state_machine_.canPerform(action);
+        return getActionBlockedReason(action).empty();
     }
 
     bool TrainerManager::clearTrainer() {
@@ -794,11 +963,13 @@ namespace lfs::vis {
         // Pause events and no-thread stops do not run TrainingEnd's clear_snapshot.
         lfs::training::CommandCenter::instance().reset_snapshot();
 
+        [[maybe_unused]] bool released_trainer = false;
         {
             std::lock_guard<std::mutex> lock(trainer_lifetime_mutex_);
             if (scene_) {
                 scene_->setLiveModelMutex(nullptr);
             }
+            released_trainer = trainer_ != nullptr;
             trainer_.reset();
             trainer_generation_.fetch_add(1, std::memory_order_release);
             // Model tensors retain their own shared ownership while edit/view mode
@@ -816,6 +987,15 @@ namespace lfs::vis {
         // Trainer::shutdown() trims before Tensor-valued members are destroyed.
         // Trim again after destruction so those returned blocks do not survive clear.
         lfs::core::Tensor::trim_memory_pool();
+#ifdef __GLIBC__
+        if (released_trainer) {
+            try {
+                heap_trim_worker().request();
+            } catch (const std::system_error& error) {
+                LOG_WARN("Could not schedule background heap trim: {}", error.what());
+            }
+        }
+#endif
 
         if (state_machine_.getState() != TrainingState::Idle && !state_machine_.transitionTo(TrainingState::Idle)) {
             LOG_WARN("Failed to transition to Idle");
@@ -848,6 +1028,37 @@ namespace lfs::vis {
             return false;
         }
         return getCurrentIteration() == *checkpoint_baseline_iteration_;
+    }
+
+    void TrainerManager::syncCropBox() {
+        if (!trainer_ || !scene_)
+            return;
+        trainer_->setCropBoxSnapshot(lfs::training::resolve_training_cropbox_geom(*scene_));
+    }
+
+    std::optional<lfs::training::TrainingCropBoxGeometry> TrainerManager::exportCropBox() const {
+        // The editable setting is what the toolbar shows; it reaches the trainer only while training runs.
+        const auto* const params = services().paramsOrNull();
+        const bool crop = params && params->isLoaded()
+                              ? params->getActiveParams().crop_to_cropbox
+                              : trainer_ && trainer_->getParams().optimization.crop_to_cropbox;
+        if (!crop || !scene_)
+            return std::nullopt;
+        return lfs::training::resolve_training_cropbox_geom(*scene_);
+    }
+
+    void TrainerManager::notifyUnusedCameraMasks() {
+        auto* const gui = viewer_ ? viewer_->getGuiManager() : nullptr;
+        if (!gui || !scene_ || !trainer_)
+            return;
+        detail::dispatch_unused_camera_mask_notice(*scene_, trainer_->getParams().optimization.mask_mode, [gui] {
+            gui->enqueueToast({
+                .title = LOC("window.training"),
+                .message = LOC("toast.camera_masks_disabled"),
+                .level = gui::ErrorNoticeLevel::Warning,
+                .fingerprint = 0x4c46534d41530001ULL,
+            });
+        });
     }
 
     bool TrainerManager::startTraining() {
@@ -1029,7 +1240,7 @@ namespace lfs::vis {
         }
 
         if (evaluation_weights_preparer_ && trainer_->getParams().optimization.enable_eval)
-            trainer_->set_lpips_weights_path(evaluation_weights_preparer_(!trainer_->getParams().no_download));
+            trainer_->set_lpips_weights_preparer([preparer = evaluation_weights_preparer_, allow_download = !trainer_->getParams().no_download] { return preparer(allow_download); });
 
         std::optional<TrainingSceneInitializationRollback> scene_rollback;
         std::optional<lfs::training::TrainingModelGraphCapture> graph_capture;
@@ -1067,7 +1278,7 @@ namespace lfs::vis {
         if (!trainer_->isInitialized() && params.init_path && !params.init_path->empty()) {
             std::error_code path_error;
             const auto init_path = lfs::core::utf8_to_path(*params.init_path);
-            if (!std::filesystem::exists(init_path, path_error)) {
+            if (!lfs::core::native_fs::exists(init_path, path_error)) {
                 const auto reason = path_error
                                         ? std::format("Cannot access training initialization file '{}': {}",
                                                       *params.init_path,
@@ -1230,6 +1441,11 @@ namespace lfs::vis {
                     }
                 }
 
+                // Initialization has applied the editable parameters and the
+                // worker is still behind this handoff's gate.
+                if (!stop_token.stop_requested() && !trainer_->has_stopped()) {
+                    notifyUnusedCameraMasks();
+                }
                 if (state_machine_.getState() == TrainingState::Starting &&
                     !stop_token.stop_requested() &&
                     !trainer_->has_stopped()) {
@@ -1346,6 +1562,7 @@ namespace lfs::vis {
                 "Cannot transition to running", lfs::ErrorCode::FailedPrecondition));
         }
         if (!need_thread) {
+            notifyUnusedCameraMasks();
             trainer_->request_resume();
         }
         if (need_thread) {
@@ -1535,6 +1752,7 @@ namespace lfs::vis {
 
         last_error_.clear();
         last_training_error_.clear();
+        syncCropBox();
         auto worker = std::make_unique<std::jthread>(
             [this](const std::stop_token stop_token) {
                 trainingInitializationThreadFunc(stop_token);
@@ -1615,6 +1833,15 @@ namespace lfs::vis {
             LOG_INFO("Training finished: iter={}, loss={:.6f}, time={:.1f}s",
                      completion.iteration, completion.final_loss, completion.elapsed_seconds);
             completion_pending_.store(false, std::memory_order_release);
+            std::string error_message_key;
+            if (completion.typed_error && !completion.typed_error->frames().empty()) {
+                for (const auto& field : completion.typed_error->frames().front().fields.entries()) {
+                    if (field.key == "message_key") {
+                        if (const auto* key = std::get_if<std::string>(&field.value))
+                            error_message_key = *key;
+                    }
+                }
+            }
             state::TrainingCompleted{
                 .iteration = completion.iteration,
                 .final_loss = completion.final_loss,
@@ -1626,7 +1853,8 @@ namespace lfs::vis {
                 .error_info = completion.typed_error
                                   ? std::optional(core::to_wire_error(*completion.typed_error))
                                   : std::nullopt,
-                .suppress_notification = suppress_completion_notification_.exchange(false, std::memory_order_relaxed)}
+                .suppress_notification = suppress_completion_notification_.exchange(false, std::memory_order_relaxed),
+                .error_message_key = std::move(error_message_key)}
                 .emit();
         };
 
@@ -1664,7 +1892,7 @@ namespace lfs::vis {
 
     int TrainerManager::getCurrentIteration() const {
         if (trainer_) {
-            return trainer_->get_current_iteration();
+            return trainer_->get_progress_iteration();
         }
         if (stored_session_presentation_active_) {
             return stored_session_presentation_iteration_;
@@ -1703,22 +1931,37 @@ namespace lfs::vis {
 
         // Prefer scene metadata so UI polling does not dereference the live
         // training model while topology-changing refinement is in progress.
+        const auto without_noise = [this](const std::size_t rows) {
+            const std::size_t noise_rows = trainer_->noise_infill_row_count();
+            return static_cast<int>(rows > noise_rows ? rows - noise_rows : 0);
+        };
         if (scene_) {
-            return static_cast<int>(scene_->getTrainingModelGaussianCount());
+            return without_noise(scene_->getTrainingModelGaussianCount());
         }
 
         // Legacy fallback for non-scene-backed trainers.
         if (trainer_->isInitialized()) {
             const std::shared_lock lock(trainer_->getRenderMutex());
-            return static_cast<int>(trainer_->get_strategy().get_model().size());
+            return without_noise(trainer_->get_strategy().get_model().size());
         }
         return 0;
     }
 
     int TrainerManager::getMaxGaussians() const {
-        if (!trainer_)
+        if (const auto* params = ready_presentation_params(*this))
+            return params->max_cap;
+        if (!trainer_) {
+            if (stored_session_presentation_active_)
+                return stored_session_presentation_max_cap_;
             return 0;
+        }
         return trainer_->getParams().optimization.max_cap;
+    }
+
+    std::optional<lfs::training::DensificationVramRoom> TrainerManager::getDensificationVramRoom() const {
+        if (!trainer_)
+            return std::nullopt;
+        return lfs::training::densification_vram_room();
     }
 
     std::vector<size_t> TrainerManager::getSaveSteps() const {
@@ -1757,6 +2000,12 @@ namespace lfs::vis {
     }
 
     const char* TrainerManager::getStrategyType() const {
+        if (const auto* params = ready_presentation_params(*this)) {
+            // Return a static name: other threads (TCP, MCP, Python) read this
+            // while the panel may replace the editable strategy string.
+            const auto name = core::param::canonical_strategy_name(params->strategy);
+            return name.empty() ? "unknown" : name.data();
+        }
         if (trainer_ && trainer_->isInitialized()) {
             return trainer_->get_strategy().strategy_type();
         }
@@ -1768,8 +2017,13 @@ namespace lfs::vis {
     }
 
     bool TrainerManager::isGutEnabled() const {
-        if (!trainer_)
+        if (const auto* params = ready_presentation_params(*this))
+            return params->gut;
+        if (!trainer_) {
+            if (stored_session_presentation_active_)
+                return stored_session_presentation_gut_;
             return false;
+        }
         return trainer_->getParams().optimization.gut;
     }
 
@@ -2150,6 +2404,23 @@ namespace lfs::vis {
                  stopTraining();
              }));
 
+        keep(typeid(state::SceneChanged), state::SceneChanged::when([this](const auto& event) {
+                 if (!viewer_)
+                     return;
+                 auto* const gui_manager = viewer_->getGuiManager();
+                 if (!gui_manager)
+                     return;
+                 const bool training_active = hasLiveTrainingThread() && (isRunning() || isPaused());
+                 detail::dispatch_camera_training_notice(event.mutation_flags, training_active, [gui_manager] {
+                     gui_manager->enqueueToast({
+                         .title = LOC("window.training"),
+                         .message = LOC("toast.camera_training_next_run"),
+                         .level = gui::ErrorNoticeLevel::Info,
+                         .fingerprint = 0x4c465343414d0001ULL,
+                     });
+                 });
+             }));
+
         // Listen for training progress events - update loss buffer
         keep(typeid(state::TrainingProgress), state::TrainingProgress::when([this](const auto& event) {
                  updateLoss(event.loss);
@@ -2184,6 +2455,11 @@ namespace lfs::vis {
         return trainer_->computeCameraMetrics(*cam, include_ssim, appearance);
     }
 
+    bool TrainerManager::hasInitializedTrainer() const {
+        std::lock_guard<std::mutex> lock(trainer_lifetime_mutex_);
+        return trainer_ && trainer_->isInitialized();
+    }
+
     lfs::core::param::DatasetConfig& TrainerManager::getEditableDatasetParams() {
         if (auto* const param_mgr = services().paramsOrNull())
             return param_mgr->getDatasetConfig();
@@ -2198,6 +2474,35 @@ namespace lfs::vis {
 
     bool TrainerManager::isDatasetEditable() const {
         return !hasTrainer() || (getState() == TrainingState::Ready && getCurrentIteration() == 0);
+    }
+
+    bool TrainerManager::canChangeStrategy(const std::string_view strategy) const {
+        if (!trainer_)
+            return true;
+        // A finished run cannot continue: Start resets to a fresh trainer that takes the edited preset.
+        if (isFinished())
+            return true;
+        const auto canonical = core::param::canonical_strategy_name(strategy);
+        if (trainer_->isInitialized())
+            return canonical == trainer_->get_strategy().strategy_type();
+        if (isDatasetEditable())
+            return true;
+        return canonical == core::param::canonical_strategy_name(trainer_->getParams().optimization.strategy);
+    }
+
+    bool TrainerManager::rejectsIterationLimit(const std::size_t iterations) const {
+        return isPaused() &&
+               iterations <= static_cast<std::size_t>(std::max(0, getCurrentIteration()));
+    }
+
+    bool TrainerManager::canChangeProperty(const core::prop::PropertyMeta& meta,
+                                           const std::any& current_value,
+                                           const std::any& new_value) const {
+        if (!meta.needs_restart())
+            return true;
+        if (!trainer_ || isDatasetEditable() || isFinished())
+            return true;
+        return meta.values_equal(current_value, new_value);
     }
 
     lfs::core::param::TrainingParameters TrainerManager::getEditableTrainingParams(
@@ -2218,7 +2523,9 @@ namespace lfs::vis {
         auto params = trainer_->getParams();
         if (trainer_->isInitialized() && params.resume_checkpoint.has_value()) {
             if (auto* const param_mgr = services().paramsOrNull()) {
-                params.optimization.save_steps = param_mgr->copyActiveParams().save_steps;
+                const auto active = param_mgr->copyActiveParams();
+                params.optimization.save_steps = active.save_steps;
+                params.optimization.keep_all_checkpoints = active.keep_all_checkpoints;
             }
             return params;
         }
@@ -2274,6 +2581,12 @@ namespace lfs::vis {
 
         LOG_DEBUG("Applied params: strategy={}, iter={}, max_cap={}",
                   params.optimization.strategy, params.optimization.iterations, params.optimization.max_cap);
+
+        // A different preset belongs to the next run. The current strategy owns
+        // optimizer/refinement state that cannot consume another strategy's settings.
+        const bool first_start = !trainer_->isInitialized() && getState() == TrainingState::Starting;
+        if (!first_start && !canChangeStrategy(params.optimization.strategy))
+            return {};
 
         const bool evaluation_split_changed =
             previous_params.optimization.holds_out_eval_images() != params.optimization.holds_out_eval_images() ||

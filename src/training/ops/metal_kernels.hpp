@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
+#include "core/assert.hpp"
 #include "core/gpu_kernel_module.hpp"
 #include "core/tensor.hpp"
 
@@ -45,11 +46,18 @@ namespace lfs::training::metal {
     // Device address of a tensor, or 0 when it is absent.
     inline uint64_t address(const core::Tensor& tensor) { return kernels().address(tensor); }
 
+    // Metal runs a dispatch's thread count modulo 2^32, so a larger launch would silently skip work.
+    inline void check_grid(const std::string_view function, const uint64_t threads) {
+        LFS_ASSERT_MSG(threads <= std::numeric_limits<uint32_t>::max(),
+                       std::format("Metal kernel '{}' needs {} threads, past its 32-bit thread index", function, threads));
+    }
+
     template <class Params>
     void launch(const std::string_view function, const Params& params,
                 const std::initializer_list<const core::Tensor*> uses, const uint32_t groups,
                 const uint32_t width = kGroupWidth,
                 const std::initializer_list<std::pair<uint32_t, uint32_t>> constants = {}) {
+        check_grid(function, uint64_t{groups} * width);
         kernels().launch({.function = function,
                           .params = std::as_bytes(std::span(&params, 1)),
                           .uses = std::span(uses.begin(), uses.size()),
@@ -64,6 +72,7 @@ namespace lfs::training::metal {
                    const std::initializer_list<const core::Tensor*> uses, const uint32_t groups_x,
                    const uint32_t groups_y, const uint32_t width, const uint32_t height,
                    const std::initializer_list<std::pair<uint32_t, uint32_t>> constants = {}) {
+        check_grid(function, uint64_t{groups_x} * width * (uint64_t{groups_y} * height));
         kernels().launch({.function = function,
                           .params = std::as_bytes(std::span(&params, 1)),
                           .uses = std::span(uses.begin(), uses.size()),

@@ -4,6 +4,7 @@
 
 #include "rad_loader.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "formats/rad.hpp"
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <optional>
 #include <string>
 
 namespace lfs::io {
@@ -40,7 +42,7 @@ namespace lfs::io {
             options.progress(0.0f, "Loading RAD file...");
         }
 
-        if (!std::filesystem::exists(path)) {
+        if (!lfs::core::native_fs::exists(path)) {
             return make_error(ErrorCode::PATH_NOT_FOUND,
                               "RAD file does not exist", path);
         }
@@ -90,14 +92,17 @@ namespace lfs::io {
         }
 
         LOG_INFO("Loading RAD file: {}", lfs::core::path_to_utf8(path));
-        auto splat_result = load_rad(path);
+        auto splat_result = load_rad(path, {
+                                               .out_of_core = options.full_detail ? std::optional<bool>{false} : std::nullopt,
+                                               .preview_splats = std::nullopt,
+                                           });
         if (!splat_result) {
             return make_error(ErrorCode::CORRUPTED_DATA,
                               std::format("Failed to load RAD: {}", splat_result.error()), path);
         }
 
         SplatData& data = *splat_result;
-        if (radPagedGpuUploadRequested(data)) {
+        if (!options.full_detail && radPagedGpuUploadRequested(data)) {
             // Paged residency streams chunk payloads from disk, and that path
             // is sidecar-backed end to end (upload engine, page sink, and
             // selector metadata all gate on the meta view). Out-of-core loads
@@ -162,15 +167,15 @@ namespace lfs::io {
     }
 
     bool RadLoader::canLoad(const std::filesystem::path& path) const {
-        if (!std::filesystem::exists(path)) {
+        if (!lfs::core::native_fs::exists(path)) {
             return false;
         }
 
-        if (std::filesystem::is_directory(path)) {
+        if (lfs::core::native_fs::is_directory(path)) {
             return false;
         }
 
-        auto ext = path.extension().string();
+        auto ext = lfs::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
         return ext == ".rad";
     }

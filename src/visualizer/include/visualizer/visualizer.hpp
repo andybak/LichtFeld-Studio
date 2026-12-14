@@ -6,6 +6,7 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
+#include "core/nn/weight_file.hpp"
 #include "io/project_chapters.hpp"
 
 #include <cstddef>
@@ -17,6 +18,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lfs::core {
@@ -39,6 +41,8 @@ namespace lfs::vis {
     enum class ProjectOpenOutcome {
         Opened,
         RecoveryPromptPending,
+        // The destination is validated; collision completion will resume the switch.
+        Deferred,
     };
 
     enum class RuntimeServicePhase : std::uint8_t {
@@ -111,6 +115,16 @@ namespace lfs::vis {
         std::optional<std::filesystem::path> path;
         std::string error;
         std::optional<lfs::ErrorCode> error_code;
+    };
+
+    // The Training panel's pending parameters and the loaded dataset's
+    // folder: This is what lfs::io::project::write_training_project needs to write
+    // an untrained copy of the session as .licht
+    struct LFS_VIS_API ProjectTrainingSource {
+        lfs::io::project::ParameterManagerSnapshot parameters;
+        std::filesystem::path dataset_root;
+        // Set when the trainer starts from an init file, as a save records it.
+        std::optional<lfs::io::project::TrainingProjectInitialization> initialization;
     };
 
     // Lightweight snapshot for persistent application chrome. Unlike
@@ -213,7 +227,7 @@ namespace lfs::vis {
         [[nodiscard]] virtual bool acceptsPostedWork() const { return true; }
         virtual void setShutdownRequestedCallback(std::function<void()> callback) = 0;
         virtual void set_evaluation_weights_preparer(
-            std::function<std::optional<std::filesystem::path>(bool allow_download)> preparer) {
+            std::function<std::optional<core::nn::WeightFile>(bool allow_download)> preparer) {
             static_cast<void>(preparer);
         }
         virtual std::expected<void, std::string> startTraining() = 0;
@@ -249,6 +263,12 @@ namespace lfs::vis {
         projectHasPath() = 0;
         virtual lfs::Result<ProjectInfo>
         projectGetInfo() = 0;
+        virtual void projectMarkSessionChapterCommitted(std::string_view chapter) {
+            static_cast<void>(chapter);
+        }
+        [[nodiscard]] virtual bool projectSessionRestoreInProgress() const {
+            return false;
+        }
         virtual ProjectDisplayInfo projectGetDisplayInfo() { return {}; }
         virtual lfs::Result<std::optional<lfs::io::project::ProjectLicense>>
         projectGetLicense() = 0;
@@ -270,6 +290,22 @@ namespace lfs::vis {
         projectPollWrite() {
             return ProjectWritePoll{};
         }
+        virtual lfs::Result<void> applyCameraMask(const lfs::core::Uuid&, const std::filesystem::path&, std::shared_ptr<const std::vector<std::byte>>, int, int) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Unsupported,
+                .domain = lfs::ErrorDomain::App,
+                .user_message = "This viewer cannot apply image masks.",
+                .detection = LFS_SOURCE_SITE_CURRENT()}));
+        }
+        virtual lfs::Result<ProjectTrainingSource>
+        projectTrainingSource() {
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Unsupported,
+                .domain = lfs::ErrorDomain::App,
+                .user_message = "This viewer cannot write training projects.",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
         // True when the last ProjectSave or ProjectSaveAs command
         // started a write. A cancelled save dialog returns false.
         [[nodiscard]] virtual bool consumeProjectSaveStarted() {
@@ -282,6 +318,9 @@ namespace lfs::vis {
         }
         // True while a stop-then-create is queued and has not bound yet.
         [[nodiscard]] virtual bool projectCreatePending() const {
+            return false;
+        }
+        [[nodiscard]] virtual bool projectOpenPending() const {
             return false;
         }
         virtual void projectWaitWrite() {}

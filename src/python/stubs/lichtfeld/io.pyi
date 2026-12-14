@@ -1,6 +1,6 @@
 """File I/O operations"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import enum
 import os
 import pathlib
@@ -9,6 +9,61 @@ import lichtfeld
 import lichtfeld.media
 import lichtfeld.scene
 
+
+class VoxelSettings:
+    def __init__(self) -> None: ...
+
+    @property
+    def voxel_size(self) -> float: ...
+
+    @voxel_size.setter
+    def voxel_size(self, arg: float, /) -> None: ...
+
+    @property
+    def opacity(self) -> float: ...
+
+    @opacity.setter
+    def opacity(self, arg: float, /) -> None: ...
+
+    @property
+    def max_gaussian_area(self) -> float: ...
+
+    @max_gaussian_area.setter
+    def max_gaussian_area(self, arg: float, /) -> None: ...
+
+    @property
+    def auto_resolution(self) -> bool: ...
+
+    @auto_resolution.setter
+    def auto_resolution(self, arg: bool, /) -> None: ...
+
+    @property
+    def cleanup(self) -> bool: ...
+
+    @cleanup.setter
+    def cleanup(self, arg: bool, /) -> None: ...
+
+class VoxelVolume:
+    @property
+    def occupied_count(self) -> int: ...
+
+    @property
+    def voxel_size(self) -> float: ...
+
+def generate_voxels(path: str | os.PathLike, settings: VoxelSettings = ..., progress: object | None = None) -> VoxelVolume:
+    """
+    Generate owned full-detail occupancy within voxel-pair export limits; callback False cancels.
+    """
+
+def save_voxels(volume: VoxelVolume, path: str | os.PathLike, overwrite: bool = False, transform: Sequence[float] = [], progress: object | None = None) -> None:
+    """
+    Save a SuperSplat v1.1 voxel pair, baking a captured data-world transform.
+    """
+
+def native_path(path: str | os.PathLike, force_extended: bool = False) -> str:
+    """
+    Return a filename for filesystem I/O, including extended Windows paths. Use force_extended for recursive operations. Keep the original path for UI, JSON and external commands.
+    """
 
 class Hash128:
     def __init__(self) -> None: ...
@@ -907,12 +962,12 @@ def save_point_cloud_ply(point_cloud: lichtfeld.scene.PointCloud, path: str | os
 
 def save_sog(data: lichtfeld.scene.SplatData, path: str | os.PathLike, kmeans_iterations: int = 10, use_gpu: bool = True, progress: object | None = None, include_provenance: bool = True) -> None:
     """
-    Save splat data as SOG compressed file. include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.
+    Save splat data as SOG compressed file. kmeans_iterations sets the 1D codebook quantization passes; the SH palette uses 10 e-means epochs. include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.
     """
 
 def save_ssog(splat: lichtfeld.scene.SplatData, path: str | os.PathLike, lod_levels: int = 4, lod_ratio: float = 0.5, chunk_count_k: int = 512, chunk_extent: float = 16.0, chunk_min_k: int = 8, kmeans_iterations: int = 10, use_gpu: bool = True, progress: object | None = None, include_provenance: bool = True) -> None:
     """
-    Save splat data as a PlayCanvas multi-LOD SSOG (.ssog, lod-meta.json). include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.
+    Save splat data as a PlayCanvas multi-LOD SSOG (.ssog, lod-meta.json). kmeans_iterations sets the 1D codebook quantization passes; the SH palette uses 10 e-means epochs. include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.
     """
 
 def save_spz(data: lichtfeld.scene.SplatData, path: str | os.PathLike, version: int = 4, include_provenance: bool = True) -> None:
@@ -933,9 +988,9 @@ def save_nurec_usdz(data: lichtfeld.scene.SplatData, path: str | os.PathLike, in
     Save splat data as NuRec USDZ compatible with PLY_to_USD / Omniverse. include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.
     """
 
-def export_html(data: lichtfeld.scene.SplatData, path: str | os.PathLike, kmeans_iterations: int = 10, progress: object | None = None, include_provenance: bool = True) -> None:
+def export_html(data: lichtfeld.scene.SplatData, path: str | os.PathLike, kmeans_iterations: int = 10, progress: object | None = None, include_provenance: bool = True, background_color: object | None = None) -> None:
     """
-    Export splat data as self-contained HTML viewer. include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.
+    Export splat data as self-contained HTML viewer. kmeans_iterations sets the 1D codebook quantization passes; the SH palette uses 10 e-means epochs. include_provenance (default true) writes a full provenance stamp; when false, a minimal build stamp is still embedded.
     """
 
 def is_ssog_path(path: str | os.PathLike) -> bool:
@@ -952,6 +1007,9 @@ def is_gaussian_splat_ply(path: str | os.PathLike) -> bool:
     Check if PLY file is a 3D Gaussian splat (has opacity, scale_0, rot_0 properties)
     """
 
+def is_mesh_file(path: str | os.PathLike) -> bool:
+    """Check if the loader reads a file as a triangle mesh"""
+
 def get_supported_formats() -> list[str]:
     """Get list of supported file format names"""
 
@@ -960,7 +1018,7 @@ def get_supported_extensions() -> list[str]:
 
 def save_image(path: str | os.PathLike, image: lichtfeld.Tensor, include_provenance: bool = True) -> None:
     """
-    Save display image tensor to PNG, JPG or TIFF. Accepts [H,W,C] or [C,H,W] float [0,1]. include_provenance (default true) writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
+    Save display image tensor to PNG, JPG, TIFF, JPEG XL or AVIF. Accepts [H,W,C] or [C,H,W] float [0,1]. include_provenance (default true) writes a full Comment stamp on supported formats; false writes a minimal stamp. JPEG XL and AVIF store pixels without a provenance stamp.
     """
 
 def save_exr_image(path: str | os.PathLike, image: lichtfeld.Tensor, color: lichtfeld.media.FrameColor, options: lichtfeld.media.ExrOutputOptions, include_provenance: bool = True) -> None:

@@ -11,7 +11,7 @@ New-backend checklist:
 * Run the tensor contract, parity and application suites with that backend selected.
 
 Private tensor includes and symbols are forbidden throughout consumers. Native
-CUDA API and backend branches are checked in the viewer and trainer. Trainer
+GPU APIs and backend branches are checked in the viewer and trainer. Trainer
 exceptions are path rules for native ops implementations, kernels and rasterizers.
 The header-only tensor implementation lives in src/core/include/core/detail and
 may be included only from core/tensor.hpp. Headers under src/core/tensor are
@@ -42,12 +42,14 @@ TRAINER_CUDA_FILE = re.compile(
     r'include/lfs/training/ops/[^/]+_cuda\.hpp|'
     r'ops/[^/]+_vulkan\.cpp|'
     r'include/lfs/training/ops/[^/]+_vulkan\.hpp|'
+    r'ops/[^/]+_hip\.cpp|'
+    r'include/lfs/training/ops/[^/]+_hip\.hpp|'
     r'vulkan/.*|'
     r'rasterization/[^/]+_cuda\.(?:cpp|hpp)|perf_bench_cuda\.cpp)$')
 # Neutral trainer sources dispatch through the ops table. Kernel and CUDA
 # headers stay on the implementation side of that boundary.
 TRAINER_KERNEL_INCLUDE = re.compile(
-    r'(?:^|/)kernels/|_cuda\.hpp$|^(?:cuda(?:_runtime(?:_api)?)?\.h)$')
+    r'(?:^|/)kernels/|_(?:cuda|hip)\.hpp$|^(?:cuda(?:_runtime(?:_api)?)?\.h)$')
 CUDA_RASTERIZERS = ("src/rendering/rasterizer/cuda/",)
 # File-specific native interoperability and backend selection seams.
 SEAMS = {
@@ -57,14 +59,22 @@ SEAMS = {
     "src/visualizer/rendering/vksplat_viewport_renderer.cpp": "Viewport interop connects Vulkan rendering to the CUDA trainer.",
     "src/visualizer/rendering/vksplat_viewport_renderer.hpp": "Viewport interop owns the CUDA trainer handshake handles.",
     "src/visualizer/gui/gpu_memory_query.cpp": "Device telemetry queries native GPU identity and memory.",
+    "src/visualizer/gui/assisted_masking.cpp": "SAM2.1 runs on CUDA streams; builds without CUDA compile assisted_masking_unsupported.cpp.",
     "src/rendering/raster_rendering_engine.cpp": "Raster engine dispatches the native CUDA point-cloud renderer.",
     "src/visualizer/project/project_lifecycle.cpp": "Project loading binds the CUDA trainer thread to its device.",
     "src/visualizer/gui/gui_manager.cpp": "The GUI reports failure of the selected CUDA runtime.",
     "src/visualizer/preferences.cpp": "Preferences select a backend before tensor initialization.",
+    "src/visualizer/gpu_preferences_state.hpp": "Preference policy compares requested and active backend/device identities without dispatching tensor operations.",
+    "src/visualizer/window/vulkan_context.cpp": "Native Vulkan device selection negotiates physical GPU compatibility with the selected CUDA device.",
+    "src/visualizer/window/vulkan_graphics_context.cpp": "The Vulkan presenter adopts a compatible tensor device or retains an independent device for staged transfers.",
     "src/visualizer/window/metal_graphics_context.mm": "The platform presenter owns the final Metal image tensor and selects Metal allocation explicitly.",
 }
 # Exact private-interface exceptions pending ownership changes in other lanes.
 PRIVATE_SEAMS = {
+    "src/core/cuda/memory_arena.cu": {
+        ("private-header", "core/tensor/backend/cuda/runtime/memory_pool.hpp"):
+            "The CUDA rasterizer arena trims the live CUDA pool before releasing its cache.",
+    },
     "src/core/memory_pressure.cpp": {
         ("private-header", "core/tensor/backend/cuda/runtime/memory_pool.hpp"):
             "Core-owned CUDA pressure client and allocator use the CUDA pool.",
@@ -75,6 +85,9 @@ PRIVATE_SEAMS = {
     "src/core/cuda/diagnostics_compile_check.cu": {
         ("*", "*"): "Compile-only probe checks the private tensor/CUDA contract.",
     },
+    "tests/cuda_template_stub_fixture.cu": {
+        ("*", "*"): "Fixture instantiates a private CUDA broadcast kernel to check per-TU template stubs.",
+    },
     "src/core/cuda/lanczos_resize/lanczos_resize.cu": {
         ("private-header", "core/tensor/backend/cuda/runtime/cuda_memory_guard.hpp"):
             "converted by lane F2b",
@@ -84,6 +97,8 @@ PRIVATE_SEAMS = {
 }
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"\n]+)[>"]', re.M)
 CUDA_HEADER = re.compile(r'^(?:cuda(?:_runtime(?:_api)?|_fp16|_bf16)?\.h|driver_types\.h|vector_types\.h|cublas.*\.h|curand.*\.h|cub/.*)$')
+HIP_HEADER = re.compile(r'^(?:hip/.*|hip(?:_runtime(?:_api)?|rtc)\.h)$')
+HIP_NATIVE = re.compile(r'\bhip(?:rtc)?[A-Z]\w*\b')
 NATIVE_CALL = re.compile(r'\b(cuda[A-Z]\w*|cu[A-Z]\w*)\s*\(')
 CUDA_STREAM = re.compile(r'\bcudaStream_t\b')
 TRAINER_NATIVE = re.compile(
@@ -133,8 +148,49 @@ def private_header(path: Path, header: str) -> bool:
             (tensor_root / "internal" / header).is_file())
 
 
+# This PR owns these shared dispatch seams; unrelated Core cleanup stays outside
+# this gate until those files have adopted the same native-service contract.
+SHARED_TENSOR_DISPATCH = {
+    "src/core/tensor/tensor.cpp", "src/core/tensor/tensor_backend.cpp",
+    "src/core/tensor/tensor_factory.cpp", "src/core/tensor/tensor_unified_ops.cpp",
+    "src/core/tensor/tensor_masking_ops.cpp", "src/core/tensor/tensor_random_ops.cpp",
+    "src/core/tensor/tensor_readback.cpp", "src/core/tensor/expression_program.cpp",
+    "src/core/tensor/backend/deferred_target.hpp",
+    "src/core/tensor/backend/tensor_upload.cpp", "src/core/tensor/tensor_fused.cpp",
+}
+
+
+def scan_shared_tensor_dispatch(source: str) -> list[tuple[int, str, str]]:
+    comments_removed = mask_tokens(source, strings=False)
+    code = mask_tokens(source)
+    findings = []
+
+    def add(position: int, kind: str, text: str) -> None:
+        findings.append((source.count('\n', 0, position) + 1, kind, text))
+
+    for match in re.finditer(r'^\s*#\s*(?:if|ifdef|ifndef|elif)\b[^\n]*(?:LFS_HAS_CUDA|LFS_TENSOR_(?:METAL|VULKAN|HIP)|LFS_GRAPHICS_(?:METAL|VULKAN))', code, re.M):
+        add(match.start(), "shared-backend-guard", match.group().strip())
+    for match in BACKEND_BRANCH.finditer(code):
+        add(match.start(), "shared-backend-branch", match.group())
+    for match in re.finditer(r'\bgpu_backend_compiled\s*\(\s*(?:\w+::)*GpuBackend::(?:CUDA|Vulkan|Metal|HIP)\s*\)', code):
+        add(match.start(), "shared-backend-branch", match.group())
+    for match in INCLUDE.finditer(comments_removed):
+        header = match[1].replace("\\", "/")
+        if (CUDA_HEADER.fullmatch(header) or HIP_HEADER.fullmatch(header) or
+                re.search(r'(?:^|/)(?:backend/)?(?:cuda|vulkan|metal|hip)/', header, re.I) or
+                re.fullmatch(r'(?:curand|cublas|cusolver|cufft)(?:_[a-z0-9]+)?\.h', header)):
+            add(match.start(), "shared-native-include", header)
+    for match in NATIVE_CALL.finditer(code):
+        add(match.start(), "shared-native-api", match[1])
+    for match in HIP_NATIVE.finditer(code):
+        add(match.start(), "shared-native-api", match.group())
+    return findings
+
+
 def scan(path: Path) -> list[tuple[int, str, str]]:
     relative = path.relative_to(PROJECT_ROOT).as_posix() if path.is_relative_to(PROJECT_ROOT) else str(path)
+    if relative in SHARED_TENSOR_DISPATCH:
+        return scan_shared_tensor_dispatch(path.read_text(encoding="utf-8"))
     if (relative.startswith(("src/core/tensor/", "src/core/include/core/detail/",
                              "src/visualizer/training/", *TRAINER_CUDA_ROOTS)) or
             TRAINER_CUDA_FILE.fullmatch(relative)):
@@ -167,6 +223,8 @@ def scan(path: Path) -> list[tuple[int, str, str]]:
         if native_checked and (CUDA_HEADER.fullmatch(header) or
                                (relative.startswith(TRAINER_ROOTS) and TRAINER_CUDA_HEADER.fullmatch(header))):
             add(match.start(), "cuda-header", header)
+        if native_checked and HIP_HEADER.fullmatch(normalized):
+            add(match.start(), "hip-header", header)
         if neutral_trainer_file(relative) and TRAINER_KERNEL_INCLUDE.search(normalized):
             add(match.start(), "trainer-cuda-include", header)
     if native_checked:
@@ -175,6 +233,8 @@ def scan(path: Path) -> list[tuple[int, str, str]]:
                 add(match.start(), "trainer-native-api", match.group())
         for match in NATIVE_CALL.finditer(code):
             add(match.start(), "native-api", match[1])
+        for match in HIP_NATIVE.finditer(code):
+            add(match.start(), "native-api", match.group())
         for match in CUDA_STREAM.finditer(code):
             add(match.start(), "cuda-stream", match.group())
         for match in BACKEND_BRANCH.finditer(code):

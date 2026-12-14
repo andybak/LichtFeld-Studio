@@ -1,13 +1,15 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "combined_model_worker_fixture.hpp"
 #include "core/camera.hpp"
 #include "core/editor_context.hpp"
 #include "core/event_bridge/event_bridge.hpp"
-#include "core/event_bus.hpp"
 #include "core/events.hpp"
+#include "core/scene.hpp"
 #include "core/services.hpp"
 #include "core/splat_data.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "core/training_manager.hpp"
 #include "cuda_backend_test.hpp"
@@ -32,6 +34,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <stdexcept>
@@ -302,7 +305,6 @@ class UndoHistoryTest : public lfs::test::CudaBackendTest {
 protected:
     void SetUp() override {
         lfs::event::EventBridge::instance().clear_all();
-        lfs::core::event::bus().clear_all();
         lfs::vis::services().clear();
         lfs::vis::op::undoHistory().clear();
         lfs::vis::op::undoHistory().setMaxBytes(lfs::vis::op::UndoHistory::MAX_BYTES);
@@ -312,7 +314,6 @@ protected:
         lfs::vis::op::undoHistory().clear();
         lfs::vis::op::undoHistory().setMaxBytes(lfs::vis::op::UndoHistory::MAX_BYTES);
         lfs::vis::services().clear();
-        lfs::core::event::bus().clear_all();
         lfs::event::EventBridge::instance().clear_all();
     }
 };
@@ -1121,6 +1122,78 @@ TEST_F(UndoHistoryTest, SceneSnapshotRejectsTopologyChangedReplayWithoutMutating
     EXPECT_EQ(selection_mask_values(scene_manager->getScene()), selection_before_replay);
 }
 
+TEST_F(UndoHistoryTest, SelectionUndoSurvivesExternalPreviewGrowthShrinkAndRemoval) {
+    auto manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_views;
+    auto rendering = std::make_unique<lfs::vis::RenderingManager>(rendering_views);
+    lfs::vis::services().set(manager.get());
+    lfs::vis::services().set(rendering.get());
+    auto& scene = manager->getScene();
+    const auto preview = scene.addExternalPreview("Trainer", "Preview");
+    const auto uuid = scene.getNodeUuid(preview);
+    (void)scene.updateExternalPreview(uuid, make_linear_test_splat(3), glm::mat4(1), {});
+    scene.addSplat("Local", make_linear_test_splat(2));
+    scene.setSelectionMask(std::make_shared<Tensor>(make_uint8_mask({0, 0, 0, 1, 0})));
+    auto snapshot = std::make_unique<lfs::vis::op::SceneSnapshot>(*manager, "selection.preview");
+    snapshot->captureSelection();
+    scene.setSelectionMask(std::make_shared<Tensor>(make_uint8_mask({0, 0, 0, 0, 1})));
+    snapshot->captureAfter();
+    snapshot->offloadToCPU();
+    lfs::vis::op::undoHistory().push(std::move(snapshot));
+    for (const size_t count : {5u, 1u, 0u}) {
+        if (count) {
+            (void)scene.updateExternalPreview(uuid, make_linear_test_splat(count), glm::mat4(1), {});
+            scene.setNodeVisibility(preview, count != 1);
+        } else {
+            (void)scene.removeExternalPreview(uuid);
+        }
+        std::vector<uint8_t> expected(count + 2, 0);
+        expected[count] = 1;
+        ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+        EXPECT_EQ(selection_mask_values(scene), expected);
+        expected[count] = 0;
+        expected[count + 1] = 1;
+        ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+        EXPECT_EQ(selection_mask_values(scene), expected);
+    }
+}
+
+TEST_F(UndoHistoryTest, ExternalPreviewDoesNotInvalidateLocalCollisionSource) {
+    lfs::vis::SceneManager manager;
+    auto& scene = manager.getScene();
+    const auto local = scene.addSplat("Local", make_linear_test_splat(2));
+    const auto identity = scene.collisionSourceIdentity(local);
+    ASSERT_TRUE(identity);
+    const auto root = scene.addExternalPreview("Trainer", "Preview");
+    const auto uuid = scene.getNodeUuid(root);
+    (void)scene.updateExternalPreview(uuid, make_linear_test_splat(3), glm::mat4(1), {});
+    EXPECT_EQ(scene.collisionSourceIdentity(local), identity);
+    (void)scene.updateExternalPreview(uuid, make_linear_test_splat(5), glm::mat4(1), {});
+    EXPECT_EQ(scene.collisionSourceIdentity(local), identity);
+    (void)scene.removeExternalPreview(uuid);
+    EXPECT_EQ(scene.collisionSourceIdentity(local), identity);
+    ASSERT_TRUE(lfs::vis::cap::writeGaussianField(manager, nullptr, "Local", "opacity_raw", {0}, {0.75f}));
+    EXPECT_NE(scene.collisionSourceIdentity(local), identity);
+}
+
+TEST_F(UndoHistoryTest, GaussianWritesRespectExternalOwnershipAndInheritedLocks) {
+    lfs::vis::SceneManager manager;
+    auto& scene = manager.getScene();
+    const auto root = scene.addExternalPreview("Trainer", "Preview");
+    (void)scene.updateExternalPreview(scene.getNodeUuid(root), make_linear_test_splat(2), glm::mat4(1), {});
+    const auto group = scene.addGroup("Locked");
+    scene.addSplat("Local", make_linear_test_splat(2), group);
+    scene.setNodeLocked("Locked", true);
+    for (const auto* name : {"Preview", "Local"}) {
+        const auto before = scene.getNode(name)->model->opacity_raw().clone();
+        EXPECT_FALSE(lfs::vis::cap::writeGaussianField(manager, nullptr, name, "opacity_raw", {0}, {0.75f}));
+        EXPECT_TRUE((scene.getNode(name)->model->opacity_raw() == before).all().item<bool>());
+    }
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+    scene.setNodeLocked("Locked", false);
+    EXPECT_TRUE(lfs::vis::cap::writeGaussianField(manager, nullptr, "Local", "opacity_raw", {0}, {0.75f}));
+}
+
 TEST_F(UndoHistoryTest, CropBoxUndoEntryRoundTripsAndRejectsDeletedNodeReplay) {
     auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
     lfs::vis::screen::ScreenService rendering_manager_views;
@@ -1315,6 +1388,41 @@ TEST_F(UndoHistoryTest, GaussianFieldWritePushesUndoableTensorEntries) {
     undo_result = lfs::vis::op::undoHistory().undo();
     EXPECT_TRUE(undo_result.success);
     EXPECT_TRUE((node->model->means_raw() == original_means).all().item<bool>());
+}
+
+TEST_F(UndoHistoryTest, GaussianFieldUndoWritesIntoTheModelStorage) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+
+    scene_manager->getScene().addSplat("model", make_linear_test_splat(64));
+    auto* node = scene_manager->getScene().getMutableNode("model");
+    ASSERT_NE(node, nullptr);
+    ASSERT_NE(node->model, nullptr);
+    const auto original = node->model->opacity_raw().clone();
+    const float* const storage = node->model->opacity_raw().ptr<float>();
+
+    // One row is replayed as a sparse swap, every row as a dense one.
+    std::vector<int> every_row(64);
+    std::iota(every_row.begin(), every_row.end(), 0);
+    for (const auto& rows : {std::vector<int>{7}, every_row}) {
+        auto write_result = lfs::vis::cap::writeGaussianField(
+            *scene_manager, rendering_manager.get(), "model", "opacity_raw", rows,
+            std::vector<float>(rows.size(), 0.75f));
+        ASSERT_TRUE(write_result) << write_result.error();
+
+        ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+        EXPECT_EQ(node->model->opacity_raw().ptr<float>(), storage);
+        EXPECT_TRUE((node->model->opacity_raw() == original).all().item<bool>());
+
+        ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+        EXPECT_EQ(node->model->opacity_raw().ptr<float>(), storage);
+        EXPECT_FLOAT_EQ(node->model->opacity_raw().cpu().to_vector()[rows.back()], 0.75f);
+
+        ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    }
 }
 
 TEST_F(UndoHistoryTest, GaussianFieldWriteRejectsInvalidRawStateWithoutMutation) {
@@ -1811,6 +1919,72 @@ TEST_F(UndoHistoryTest, PasteGaussiansCreatesUndoableSceneGraphEntry) {
     EXPECT_EQ(scene_manager->getScene().getNode(pasted.front()), nullptr);
 }
 
+TEST_F(UndoHistoryTest, FullSelectionClipboardCopyOwnsItsPayload) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+
+    scene_manager->getScene().addSplat("model", make_patterned_sh_rest_splat(3));
+    const auto* original = scene_manager->getScene().getNode("model");
+    ASSERT_NE(original, nullptr);
+    ASSERT_NE(original->model, nullptr);
+    scene_manager->getScene().setSelectionMask(
+        std::make_shared<Tensor>(make_uint8_mask({1, 1, 1})));
+
+    const auto selection = scene_manager->getScene().getSelectionMask()->to(DataType::Bool);
+    auto reference_extracted = std::make_unique<lfs::core::SplatData>(
+        lfs::core::extract_by_mask(*original->model, selection));
+    auto reference_merged = lfs::core::Scene::mergeSplatsWithTransforms(
+        {{reference_extracted.get(), glm::mat4{1.0f}}});
+    ASSERT_NE(reference_merged, nullptr);
+    const auto expected_means = mean_x_values(*reference_merged);
+    const auto expected_sh = sh_rest_row_values(*reference_merged, 1);
+
+    ASSERT_TRUE(scene_manager->copySelectedGaussians());
+
+    auto* source = scene_manager->getScene().getMutableNode("model");
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(source->model, nullptr);
+    source->model->means_raw() = Tensor::from_vector(
+        std::vector<float>{10.0f, 0.0f, 0.0f, 11.0f, 0.0f, 0.0f, 12.0f, 0.0f, 0.0f},
+        {3, size_t{3}}, Device::CUDA);
+
+    const auto pasted = scene_manager->pasteGaussians();
+    ASSERT_EQ(pasted.size(), 1u);
+    const auto* pasted_node = scene_manager->getScene().getNode(pasted.front());
+    ASSERT_NE(pasted_node, nullptr);
+    ASSERT_NE(pasted_node->model, nullptr);
+    EXPECT_EQ(mean_x_values(*pasted_node->model), expected_means);
+    EXPECT_EQ(sh_rest_row_values(*pasted_node->model, 1), expected_sh);
+}
+
+TEST_F(UndoHistoryTest, TransformedSelectionClipboardCopyPreservesWorldPosition) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+
+    scene_manager->getScene().addSplat("model", make_linear_test_splat(3));
+    scene_manager->setNodeTransform(
+        "model", glm::translate(glm::mat4(1.0f), glm::vec3(7.0f, 0.0f, 0.0f)));
+    scene_manager->getScene().setSelectionMask(
+        std::make_shared<Tensor>(make_uint8_mask({1, 1, 1})));
+
+    ASSERT_TRUE(scene_manager->copySelectedGaussians());
+    scene_manager->setNodeTransform(
+        "model", glm::translate(glm::mat4(1.0f), glm::vec3(20.0f, 0.0f, 0.0f)));
+
+    const auto pasted = scene_manager->pasteGaussians();
+    ASSERT_EQ(pasted.size(), 1u);
+    const auto* pasted_node = scene_manager->getScene().getNode(pasted.front());
+    ASSERT_NE(pasted_node, nullptr);
+    ASSERT_NE(pasted_node->model, nullptr);
+    EXPECT_EQ(mean_x_values(*pasted_node->model), (std::vector<float>{7.0f, 8.0f, 9.0f}));
+}
+
 TEST_F(UndoHistoryTest, NodeCopyWithAllRowsDeletedProducesNoClipboard) {
     auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
     lfs::vis::screen::ScreenService rendering_manager_views;
@@ -2203,6 +2377,48 @@ TEST_F(UndoHistoryTest, SceneSnapshotEstimatedBytesIncludeTransformMaps) {
 
     const size_t minimum_expected = 2 * (sizeof(glm::mat4) + std::string("model").size());
     EXPECT_GE(snapshot->estimatedBytes(), minimum_expected);
+}
+
+TEST_F(UndoHistoryTest, TransformSnapshotInvalidatesRenderWithoutPayloadUpload) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    scene_manager->getScene().addSplat("model", make_linear_test_splat(2));
+
+    lfs::vis::op::SceneSnapshot snapshot(*scene_manager, "transform.render");
+    snapshot.captureTransforms({"model"});
+    EXPECT_EQ(snapshot.dirtyFlags() & lfs::vis::DirtyFlag::SPLATS, 0u);
+    EXPECT_EQ(snapshot.dirtyFlags() &
+                  (lfs::vis::DirtyFlag::MESH | lfs::vis::DirtyFlag::OVERLAY),
+              lfs::vis::DirtyFlag::MESH | lfs::vis::DirtyFlag::OVERLAY);
+
+    snapshot.captureSelection();
+    EXPECT_NE(snapshot.dirtyFlags() & lfs::vis::DirtyFlag::SELECTION, 0u);
+    EXPECT_EQ(snapshot.dirtyFlags() & lfs::vis::DirtyFlag::SPLATS, 0u);
+
+    snapshot.captureTopology();
+    EXPECT_NE(snapshot.dirtyFlags() & lfs::vis::DirtyFlag::SPLATS, 0u);
+}
+
+TEST_F(UndoHistoryTest, SceneSnapshotDirtyFlagsAreIsolatedByMutationType) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    scene_manager->getScene().addSplat("model", make_linear_test_splat(2));
+
+    lfs::vis::op::SceneSnapshot selection_only(*scene_manager, "selection.only");
+    selection_only.captureSelection();
+    EXPECT_EQ(selection_only.dirtyFlags() & lfs::vis::DirtyFlag::SELECTION,
+              lfs::vis::DirtyFlag::SELECTION);
+    EXPECT_EQ(selection_only.dirtyFlags() & lfs::vis::DirtyFlag::SPLATS, 0u);
+
+    lfs::vis::op::SceneSnapshot transform_only(*scene_manager, "transform.only");
+    transform_only.captureTransforms({"model"});
+    EXPECT_EQ(transform_only.dirtyFlags() & lfs::vis::DirtyFlag::SPLATS, 0u);
+    EXPECT_EQ(transform_only.dirtyFlags() &
+                  (lfs::vis::DirtyFlag::MESH | lfs::vis::DirtyFlag::OVERLAY),
+              lfs::vis::DirtyFlag::MESH | lfs::vis::DirtyFlag::OVERLAY);
+
+    lfs::vis::op::SceneSnapshot transform_and_topology(*scene_manager, "transform.topology");
+    transform_and_topology.captureTransforms({"model"});
+    transform_and_topology.captureTopology();
+    EXPECT_NE(transform_and_topology.dirtyFlags() & lfs::vis::DirtyFlag::SPLATS, 0u);
 }
 
 TEST_F(UndoHistoryTest, SceneSnapshotFallsBackToDenseSelectionStorageForWideChanges) {
@@ -2627,6 +2843,36 @@ TEST_F(UndoHistoryTest, DeleteUndoRedoUndoPreservesNodeUuid) {
     ASSERT_NE(second_restored_id, lfs::core::NULL_NODE);
     EXPECT_NE(first_restored_id, second_restored_id);
     EXPECT_EQ(scene.getNodeByUuid(uuid)->uuid, uuid);
+}
+
+TEST_F(UndoHistoryTest, UndoDeleteRestoresUnloadedPayloadForHydration) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::services().set(scene_manager.get());
+    auto& scene = scene_manager->getScene();
+    for (const auto type : {lfs::core::NodeType::SPLAT,
+                            lfs::core::NodeType::POINTCLOUD,
+                            lfs::core::NodeType::MESH}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        const auto uuid = lfs::core::generate_uuid_v4();
+        const auto id = scene.restoreNodeWithUuid(lfs::core::Scene::RestoreNodeDesc{
+            .uuid = uuid,
+            .type = type,
+            .name = "Pending " + std::to_string(static_cast<int>(type)),
+            .payload_hydration = lfs::core::PayloadHydrationState::Unloaded,
+        });
+        ASSERT_NE(id, lfs::core::NULL_NODE);
+        ASSERT_TRUE(scene_manager->removeNodesByIdsWithResult({id}, false));
+
+        const auto undone = lfs::vis::op::undoHistory().undo();
+        ASSERT_TRUE(undone.success) << undone.error;
+        const auto* restored = scene.getNodeByUuid(uuid);
+        ASSERT_NE(restored, nullptr);
+        EXPECT_EQ(restored->payload_hydration,
+                  lfs::core::PayloadHydrationState::Unloaded);
+        const auto redone = lfs::vis::op::undoHistory().redo();
+        ASSERT_TRUE(redone.success) << redone.error;
+        EXPECT_EQ(scene.getNodeByUuid(uuid), nullptr);
+    }
 }
 
 TEST_F(UndoHistoryTest, UndoDeleteFailsClosedWhenDeletedNameWasReused) {
@@ -3232,6 +3478,118 @@ TEST_F(UndoHistoryTest, DeleteResultHonorsTrainingRemovalPolicy) {
     EXPECT_EQ(scene.getNodeById(unrelated_id), nullptr);
 }
 
+TEST_F(UndoHistoryTest, TransientTrainingModelRemovalLeavesTrainerAndHistoryAlone) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    auto trainer_manager = std::make_unique<lfs::vis::TrainerManager>();
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+    lfs::vis::services().set(trainer_manager.get());
+
+    auto& scene = scene_manager->getScene();
+    const auto model_id = scene.addSplat("Model", make_test_splat({0.0f, 0.0f, 0.0f}));
+    const auto preview_id = scene.addSplat("Preview", make_test_splat({1.0f, 0.0f, 0.0f}));
+    scene.getMutableNode("Preview")->transient = true;
+    const auto cameras_id = scene.addGroup("Cameras");
+    const auto train_group_id = scene.addCameraGroup("Training", cameras_id, 1);
+    scene.addCamera("train.png", train_group_id, make_test_camera("train.png", 1));
+    scene.setTrainingModelNode("Preview");
+    scene_manager->changeContentType(lfs::vis::SceneManager::ContentType::Dataset);
+
+    trainer_manager->setScene(&scene);
+    trainer_manager->setTrainerFromCheckpoint(std::make_unique<lfs::training::Trainer>(scene), 0);
+    ASSERT_FALSE(trainer_manager->canPerform(lfs::vis::TrainingAction::DeleteTrainingNode));
+
+    // A transient preview bound as the training model is not the trainer's
+    // model: removing it keeps the trainer, clears the binding, and leaves
+    // nothing to undo.
+    ASSERT_TRUE(scene_manager->removePLYWithResult("Preview"));
+    EXPECT_EQ(scene.getNodeById(preview_id), nullptr);
+    EXPECT_TRUE(scene.getTrainingModelNodeUuid().is_nil());
+    EXPECT_TRUE(trainer_manager->hasTrainer());
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+
+    // Nor does removing a node above it.
+    const auto group_id = scene.addGroup("Previews");
+    scene.addSplat("Nested preview", make_test_splat({2.0f, 0.0f, 0.0f}), group_id);
+    scene.getMutableNode("Nested preview")->transient = true;
+    scene.setTrainingModelNode("Nested preview");
+    ASSERT_TRUE(scene_manager->removePLYWithResult("Previews"));
+    EXPECT_EQ(scene.getNodeById(group_id), nullptr);
+    EXPECT_TRUE(trainer_manager->hasTrainer());
+
+    scene.setTrainingModelNode("Model");
+    EXPECT_FALSE(scene_manager->removePLYWithResult("Model"));
+    EXPECT_NE(scene.getNodeById(model_id), nullptr);
+}
+
+TEST_F(UndoHistoryTest, TransientNodeKeepsItsFlagThroughUndoOfItsParentsRemoval) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+
+    auto& scene = scene_manager->getScene();
+    const auto group_id = scene.addGroup("previews");
+    scene.addSplat("preview", make_test_splat({0.0f, 0.0f, 0.0f}), group_id);
+    scene.getMutableNode("preview")->transient = true;
+    scene_manager->changeContentType(lfs::vis::SceneManager::ContentType::SplatFiles);
+
+    // The group is part of the document, so removing it is recorded together
+    // with its transient child, which comes back still transient.
+    scene_manager->removePLY("previews");
+    EXPECT_EQ(scene.getNode("preview"), nullptr);
+    ASSERT_EQ(lfs::vis::op::undoHistory().undoCount(), 1u);
+    lfs::vis::op::undoHistory().undo();
+    const auto* restored = scene.getNode("preview");
+    ASSERT_NE(restored, nullptr);
+    EXPECT_TRUE(restored->transient);
+
+    // Removing the transient leaf on its own records nothing.
+    scene_manager->removePLY("preview");
+    EXPECT_EQ(scene.getNode("preview"), nullptr);
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+}
+
+TEST_F(UndoHistoryTest, TransientNodesStayOutOfOtherHistory) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+
+    auto& scene = scene_manager->getScene();
+    scene.addSplat("kept", make_test_splat({0.0f, 0.0f, 0.0f}));
+    scene.addSplat("removed", make_test_splat({1.0f, 0.0f, 0.0f}));
+    scene.addSplat("deleted", make_test_splat({2.0f, 0.0f, 0.0f}));
+    scene_manager->changeContentType(lfs::vis::SceneManager::ContentType::SplatFiles);
+
+    // A single removal checks the whole scene before it is undone, and a
+    // batch removal restores the whole root list.
+    scene_manager->removePLY("removed");
+    ASSERT_TRUE(scene_manager->removeNodesWithResult({"deleted"}, false));
+    ASSERT_EQ(lfs::vis::op::undoHistory().undoCount(), 2u);
+
+    // Previews come, get renamed and go (here through the scene panel's batch
+    // removal) without history, and the earlier entries still replay.
+    scene.addSplat("preview", make_test_splat({3.0f, 0.0f, 0.0f}));
+    scene.getMutableNode("preview")->transient = true;
+    ASSERT_TRUE(scene_manager->renamePLY("preview", "renamed preview"));
+    scene.addSplat("old preview", make_test_splat({4.0f, 0.0f, 0.0f}));
+    scene.getMutableNode("old preview")->transient = true;
+    ASSERT_TRUE(scene_manager->removeNodesWithResult({"old preview"}, false));
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 2u);
+
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    EXPECT_NE(scene.getNode("deleted"), nullptr);
+    EXPECT_NE(scene.getNode("renamed preview"), nullptr);
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    EXPECT_NE(scene.getNode("removed"), nullptr);
+    EXPECT_NE(scene.getNode("renamed preview"), nullptr);
+}
+
 TEST_F(UndoHistoryTest, RemoveNodesWithResultValidatesAllBeforeDeletingAny) {
     LFS_CUDA_BACKEND_OR_RETURN();
     auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
@@ -3383,6 +3741,81 @@ TEST_F(UndoHistoryTest, CameraDeleteUndoRepublishesCameraCount) {
     EXPECT_EQ(lfs::vis::app_store().import_overlay_state.get().num_images, 1u);
 }
 
+TEST_F(UndoHistoryTest, RemoveDisabledCamerasRemovesOnlyDirectDisabledCameras) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+
+    auto& scene = scene_manager->getScene();
+    const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 4);
+    const auto enabled = scene.addCamera("enabled.png", group, make_test_camera("enabled.png", 1));
+    const auto first_disabled = scene.addCamera("first-disabled.png", group, make_test_camera("first-disabled.png", 2));
+    const auto second_disabled = scene.addCamera("second-disabled.png", group, make_test_camera("second-disabled.png", 3));
+    const auto nested_group = scene.addCameraGroup("Nested", group, 1);
+    const auto nested_disabled = scene.addCamera("nested.png", nested_group, make_test_camera("nested.png", 4));
+    ASSERT_NE(group, lfs::core::NULL_NODE);
+    ASSERT_NE(enabled, lfs::core::NULL_NODE);
+    ASSERT_NE(first_disabled, lfs::core::NULL_NODE);
+    ASSERT_NE(second_disabled, lfs::core::NULL_NODE);
+    ASSERT_NE(nested_group, lfs::core::NULL_NODE);
+    ASSERT_NE(nested_disabled, lfs::core::NULL_NODE);
+    scene.setCameraTrainingEnabled(first_disabled, false);
+    scene.setCameraTrainingEnabled(second_disabled, false);
+    scene.setCameraTrainingEnabled(nested_disabled, false);
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+
+    const auto invalid_group = scene_manager->removeDisabledCamerasWithResult(enabled);
+    ASSERT_FALSE(invalid_group);
+    EXPECT_EQ(invalid_group.error().code(), lfs::ErrorCode::InvalidArgument);
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 0u);
+    EXPECT_NE(scene.getNodeById(enabled), nullptr);
+    EXPECT_NE(scene.getNodeById(first_disabled), nullptr);
+    EXPECT_NE(scene.getNodeById(second_disabled), nullptr);
+    EXPECT_NE(scene.getNodeById(nested_disabled), nullptr);
+
+    const auto removal = scene_manager->removeDisabledCamerasWithResult(group);
+    ASSERT_TRUE(removal) << (removal ? "" : lfs::format_for_developer(removal.error()));
+    EXPECT_EQ(*removal, 2u);
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 1u);
+    EXPECT_NE(scene.getNodeById(enabled), nullptr);
+    EXPECT_EQ(scene.getNodeById(first_disabled), nullptr);
+    EXPECT_EQ(scene.getNodeById(second_disabled), nullptr);
+    EXPECT_NE(scene.getNodeById(nested_disabled), nullptr);
+
+    const auto undo = lfs::vis::op::undoHistory().undo();
+    ASSERT_TRUE(undo.success) << undo.error;
+    const auto* restored_first = scene.getNode("first-disabled.png");
+    const auto* restored_second = scene.getNode("second-disabled.png");
+    ASSERT_NE(restored_first, nullptr);
+    ASSERT_NE(restored_second, nullptr);
+    EXPECT_FALSE(restored_first->training_enabled);
+    EXPECT_FALSE(restored_second->training_enabled);
+
+    const auto redo = lfs::vis::op::undoHistory().redo();
+    ASSERT_TRUE(redo.success) << redo.error;
+    EXPECT_EQ(scene.getNode("first-disabled.png"), nullptr);
+    EXPECT_EQ(scene.getNode("second-disabled.png"), nullptr);
+
+    const auto second_undo = lfs::vis::op::undoHistory().undo();
+    ASSERT_TRUE(second_undo.success) << second_undo.error;
+    restored_first = scene.getNode("first-disabled.png");
+    restored_second = scene.getNode("second-disabled.png");
+    ASSERT_NE(restored_first, nullptr);
+    ASSERT_NE(restored_second, nullptr);
+
+    scene.setCameraTrainingEnabled(restored_first->id, true);
+    scene.setCameraTrainingEnabled(restored_second->id, true);
+    const auto no_op = scene_manager->removeDisabledCamerasWithResult(group);
+    ASSERT_TRUE(no_op) << (no_op ? "" : lfs::format_for_developer(no_op.error()));
+    EXPECT_EQ(*no_op, 0u);
+    EXPECT_NE(scene.getNodeById(enabled), nullptr);
+    EXPECT_NE(scene.getNode("first-disabled.png"), nullptr);
+    EXPECT_NE(scene.getNode("second-disabled.png"), nullptr);
+    EXPECT_NE(scene.getNodeById(nested_disabled), nullptr);
+}
+
 TEST_F(UndoHistoryTest, CameraBatchDeleteUndoRestoresOrderAndId) {
     auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
     lfs::vis::screen::ScreenService rendering_manager_views;
@@ -3483,6 +3916,40 @@ TEST_F(UndoHistoryTest, SceneGraphMetadataUndoRedoRestoresPayloadDivergence) {
     const auto redo = lfs::vis::op::undoHistory().redo();
     ASSERT_TRUE(redo.success) << redo.error;
     EXPECT_TRUE(scene_manager->getScene().getNode("model")->payload_diverged);
+}
+
+TEST_F(UndoHistoryTest, CameraTrainingUndoRedoPublishesTrainingChange) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::services().set(scene_manager.get());
+    auto& scene = scene_manager->getScene();
+    const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 1);
+    const auto camera = scene.addCamera("frame.png", group, make_test_camera("frame.png", 1));
+    ASSERT_NE(camera, lfs::core::NULL_NODE);
+
+    auto before = lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {"frame.png"});
+    ASSERT_EQ(before.size(), 1u);
+    scene.setCameraTrainingEnabled(camera, false);
+    auto after = lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {"frame.png"});
+    ASSERT_EQ(after.size(), 1u);
+    lfs::vis::op::SceneGraphMetadataEntry entry(
+        *scene_manager, "camera.training",
+        {{.before = before.front(), .after = after.front()}});
+
+    std::vector<std::uint32_t> changes;
+    auto handler = lfs::core::events::state::SceneChanged::when(
+        [&](const auto& event) { changes.push_back(event.mutation_flags); });
+    (void)handler;
+    constexpr std::uint32_t camera_training_changed = 1u << 9;
+
+    entry.undo();
+    ASSERT_EQ(changes.size(), 1u);
+    EXPECT_NE(changes.back() & camera_training_changed, 0u);
+    EXPECT_EQ(scene.getActiveCameraCount(), 1u);
+
+    entry.redo();
+    ASSERT_EQ(changes.size(), 2u);
+    EXPECT_NE(changes.back() & camera_training_changed, 0u);
+    EXPECT_EQ(scene.getActiveCameraCount(), 0u);
 }
 
 TEST_F(UndoHistoryTest, ReparentNodeCreatesUndoableSceneGraphEntry) {
@@ -3968,7 +4435,6 @@ TEST_F(UndoHistoryTest, SiblingReorderRestoresExactOrderBothWays) {
         lfs::vis::op::undoHistory().clear();
         lfs::vis::services().clear();
         lfs::event::EventBridge::instance().clear_all();
-        lfs::core::event::bus().clear_all();
     }
 }
 
@@ -4121,8 +4587,177 @@ TEST_F(UndoHistoryTest, CropCommandsRespectTargetLocks) {
                 lfs::vis::op::undoHistory().clear();
                 lfs::vis::services().clear();
                 lfs::event::EventBridge::instance().clear_all();
-                lfs::core::event::bus().clear_all();
             }
         }
     }
+}
+
+namespace {
+    namespace combined = lfs::test::combined_model;
+
+    // Two visible nodes of this size exceed the combined-model worker threshold.
+    constexpr size_t kWorkerRows = 600'000;
+
+    // Applies a mutation while a combined-model build is held in flight, checks that the
+    // viewport's model query returns at once, then lets the builds land.
+    template <typename Mutation>
+    const lfs::core::SplatData* settleAfterMutationDuringBuild(lfs::core::Scene& scene,
+                                                               combined::HeldWorker& worker,
+                                                               Mutation&& mutate) {
+        worker.hold();
+        scene.requestCombinedModelBuild();
+        EXPECT_TRUE(worker.waitEntered());
+        mutate();
+        const auto step = combined::combinedModelWithin(scene, worker);
+        EXPECT_TRUE(step.prompt) << "getCombinedModel waited " << step.elapsed.count() << " ms for the worker";
+        worker.release();
+        return combined::settledCombinedModel(scene);
+    }
+} // namespace
+
+TEST_F(UndoHistoryTest, VisibilityUndoRedoNeverWaitsForCombinedBuild) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::services().set(scene_manager.get());
+    auto& scene = scene_manager->getScene();
+    const auto first = scene.addSplat("first", make_linear_test_splat(kWorkerRows));
+    const auto second = scene.addSplat("second", make_linear_test_splat(kWorkerRows));
+    combined::HeldWorker worker;
+    scene.setCombinedModelAllocator(worker.allocator());
+    const auto* first_model = scene.getNodeById(first)->model.get();
+
+    // Hide, undo and redo while the two-node build is still held.
+    scene.requestCombinedModelBuild();
+    ASSERT_TRUE(worker.waitEntered());
+    scene_manager->setNodeVisibility(second, false);
+    auto step = combined::combinedModelWithin(scene, worker);
+    EXPECT_TRUE(step.prompt) << "hide waited " << step.elapsed.count() << " ms";
+    EXPECT_EQ(step.model, first_model);
+
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    EXPECT_TRUE(scene.getNodeById(second)->visible);
+    step = combined::combinedModelWithin(scene, worker);
+    EXPECT_TRUE(step.prompt) << "undo waited " << step.elapsed.count() << " ms";
+    EXPECT_EQ(step.model, first_model) << "the visible alias stays until the two-node build lands";
+    EXPECT_EQ(scene.getVisibleNodeTransforms().size(), 1u);
+
+    ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+    EXPECT_FALSE(scene.getNodeById(second)->visible);
+    step = combined::combinedModelWithin(scene, worker);
+    EXPECT_TRUE(step.prompt) << "redo waited " << step.elapsed.count() << " ms";
+    EXPECT_EQ(step.model, first_model);
+
+    worker.release();
+    EXPECT_EQ(combined::settledCombinedModel(scene), first_model);
+    EXPECT_FALSE(scene.combinedModelBuildPending());
+    EXPECT_EQ(scene.getTransformIndices()->numel(), kWorkerRows);
+
+    // Undo shows the node again; its build starts held and lands with both nodes.
+    worker.hold();
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    step = combined::combinedModelWithin(scene, worker);
+    EXPECT_TRUE(step.prompt);
+    EXPECT_EQ(step.model, first_model);
+    ASSERT_TRUE(worker.waitEntered());
+    worker.release();
+    const auto* both = combined::settledCombinedModel(scene);
+    ASSERT_NE(both, nullptr);
+    EXPECT_EQ(static_cast<size_t>(both->size()), 2 * kWorkerRows);
+    EXPECT_EQ(scene.getVisibleNodeTransforms().size(), 2u);
+    EXPECT_EQ(scene.getTransformIndices()->numel(), 2 * kWorkerRows);
+
+    // Redo hides it while a fresh two-node build is held.
+    const auto* hidden = settleAfterMutationDuringBuild(scene, worker, [] {
+        EXPECT_TRUE(lfs::vis::op::undoHistory().redo().success);
+    });
+    EXPECT_EQ(hidden, first_model);
+    EXPECT_EQ(scene.getTransformIndices()->numel(), kWorkerRows);
+    EXPECT_EQ(scene.getVisibleSelectionIndices()->numel(), kWorkerRows);
+}
+
+TEST_F(UndoHistoryTest, CropApplyUndoRedoFollowsCombinedBuildInFlight) {
+    constexpr size_t kept = 1000;
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::services().set(scene_manager.get());
+    auto& scene = scene_manager->getScene();
+    scene.addSplat("first", make_linear_test_splat(kWorkerRows));
+    scene.addSplat("second", make_linear_test_splat(kWorkerRows));
+    combined::HeldWorker worker;
+    scene.setCombinedModelAllocator(worker.allocator());
+
+    // Both visible nodes are cropped to their first `kept` rows (soft delete).
+    const auto* cropped = settleAfterMutationDuringBuild(scene, worker, [] {
+        lfs::geometry::BoundingBox box;
+        box.setBounds(glm::vec3(-0.5f), glm::vec3(static_cast<float>(kept) - 0.5f, 0.5f, 0.5f));
+        lfs::core::events::cmd::CropPLY{.crop_box = box, .inverse = false}.emit();
+    });
+    ASSERT_NE(cropped, nullptr);
+    EXPECT_EQ(static_cast<size_t>(cropped->size()), 2 * kWorkerRows);
+    EXPECT_EQ(cropped->visible_count(), 2 * kept);
+    EXPECT_EQ(scene.getTransformIndices()->numel(), 2 * kWorkerRows);
+    EXPECT_EQ(scene.getNode("first")->model->visible_count(), kept);
+    EXPECT_EQ(scene.getNode("second")->model->visible_count(), kept);
+
+    const auto* restored = settleAfterMutationDuringBuild(scene, worker, [] {
+        EXPECT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    });
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(static_cast<size_t>(restored->size()), 2 * kWorkerRows);
+    EXPECT_EQ(restored->visible_count(), 2 * kWorkerRows);
+
+    const auto* recropped = settleAfterMutationDuringBuild(scene, worker, [] {
+        EXPECT_TRUE(lfs::vis::op::undoHistory().redo().success);
+    });
+    ASSERT_NE(recropped, nullptr);
+    EXPECT_EQ(static_cast<size_t>(recropped->size()), 2 * kWorkerRows);
+    EXPECT_EQ(recropped->visible_count(), 2 * kept);
+    EXPECT_EQ(scene.getTransformIndices()->numel(), 2 * kWorkerRows);
+}
+
+TEST_F(UndoHistoryTest, NodeDeleteAndDuplicateUndoFollowCombinedBuildInFlight) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::services().set(scene_manager.get());
+    auto& scene = scene_manager->getScene();
+    const auto first = scene.addSplat("first", make_linear_test_splat(kWorkerRows));
+    const auto second = scene.addSplat("second", make_linear_test_splat(kWorkerRows));
+    combined::HeldWorker worker;
+    scene.setCombinedModelAllocator(worker.allocator());
+    const auto* first_model = scene.getNodeById(first)->model.get();
+
+    const auto* after_delete = settleAfterMutationDuringBuild(scene, worker, [&] {
+        EXPECT_TRUE(scene_manager->removeNodeWithResult(second));
+    });
+    EXPECT_EQ(after_delete, first_model);
+    EXPECT_EQ(scene.getNode("second"), nullptr);
+    EXPECT_EQ(scene.getTransformIndices()->numel(), kWorkerRows);
+
+    // Undo restores the node; its two-node build starts held.
+    worker.hold();
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    ASSERT_NE(scene.getNode("second"), nullptr);
+    const auto restored_step = combined::combinedModelWithin(scene, worker);
+    EXPECT_TRUE(restored_step.prompt);
+    ASSERT_TRUE(worker.waitEntered());
+    worker.release();
+    const auto* restored = combined::settledCombinedModel(scene);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(static_cast<size_t>(restored->size()), 2 * kWorkerRows);
+
+    std::string duplicate;
+    const auto* duplicated = settleAfterMutationDuringBuild(scene, worker, [&] {
+        duplicate = scene_manager->duplicateNodeTree(std::string("first"));
+    });
+    ASSERT_FALSE(duplicate.empty());
+    ASSERT_NE(duplicated, nullptr);
+    EXPECT_EQ(static_cast<size_t>(duplicated->size()), 3 * kWorkerRows);
+    EXPECT_EQ(scene.getVisibleNodeTransforms().size(), 3u);
+    EXPECT_EQ(scene.getTransformIndices()->numel(), 3 * kWorkerRows);
+
+    const auto* undone = settleAfterMutationDuringBuild(scene, worker, [] {
+        EXPECT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    });
+    EXPECT_EQ(scene.getNode(duplicate), nullptr);
+    ASSERT_NE(undone, nullptr);
+    EXPECT_EQ(static_cast<size_t>(undone->size()), 2 * kWorkerRows);
+    EXPECT_EQ(scene.getVisibleNodeTransforms().size(), 2u);
+    EXPECT_EQ(scene.getTransformIndices()->numel(), 2 * kWorkerRows);
 }

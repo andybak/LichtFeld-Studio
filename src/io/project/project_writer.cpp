@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <format>
@@ -24,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <ostream>
 #include <set>
@@ -237,40 +239,42 @@ namespace lfs::io::project {
         constexpr int ZSTD_FIXED_LEVEL = 3;
         constexpr int ZSTD_PAYLOAD_LEVEL = 1;
 
-        // f32-word byte-plane transpose: [b0 b1 b2 b3 | b0 b1 b2 b3 | ...]
-        // -> plane0 || plane1 || plane2 || plane3. Requires size % 4 == 0.
-        std::vector<std::byte>
-        byte_plane_f32_words(const std::span<const std::byte> interleaved) {
-            const std::size_t n_words = interleaved.size() / 4;
-            std::vector<std::byte> out(interleaved.size());
-            const auto* src =
-                reinterpret_cast<const std::uint8_t*>(interleaved.data());
+        // Logical payload as consecutive segments of segment_bytes each (the
+        // last may be shorter). segment_bytes is a multiple of the framed
+        // record size, or the payload is one segment, so no record spans two.
+        struct FramedInput {
+            std::span<const std::span<const std::byte>> segments;
+            std::size_t segment_bytes = 0;
+            std::size_t size = 0;
+            // Called once for each segment that no remaining record reads.
+            std::function<void(std::size_t)> release;
+        };
+        static_assert(SegmentedPayload::SEGMENT_BYTES % detail::FRAMED_RECORD_TARGET_BYTES == 0);
+
+        // Bytes [offset, offset + out.size()) of the f32-word byte-plane
+        // transpose [b0 b1 b2 b3 | b0 b1 b2 b3 | ...] -> plane0 || plane1 ||
+        // plane2 || plane3, read straight from the interleaved words.
+        // Requires input.size % 4 == 0.
+        void gather_byte_planes(const FramedInput& input,
+                                const std::size_t offset,
+                                const std::span<std::byte> out) {
+            const std::size_t n_words = input.size / 4;
+            const std::size_t segment_words = input.segment_bytes / 4;
             auto* dst = reinterpret_cast<std::uint8_t*>(out.data());
-            const auto copy_range = [=](const std::size_t begin,
-                                        const std::size_t end) {
-                for (std::size_t w = begin; w < end; ++w) {
-                    dst[0 * n_words + w] = src[w * 4 + 0];
-                    dst[1 * n_words + w] = src[w * 4 + 1];
-                    dst[2 * n_words + w] = src[w * 4 + 2];
-                    dst[3 * n_words + w] = src[w * 4 + 3];
-                }
-            };
-            constexpr std::size_t PARALLEL_THRESHOLD_WORDS = 1ull << 20;
-            if (n_words < PARALLEL_THRESHOLD_WORDS) {
-                copy_range(0, n_words);
-                return out;
+            std::size_t done = 0;
+            while (done < out.size()) {
+                const std::size_t plane = (offset + done) / n_words;
+                const std::size_t word = (offset + done) % n_words;
+                const std::size_t first = word % segment_words;
+                const std::size_t run = std::min(
+                    {out.size() - done, n_words - word, segment_words - first});
+                const auto* in = reinterpret_cast<const std::uint8_t*>(
+                                     input.segments[word / segment_words].data()) +
+                                 first * 4 + plane;
+                for (std::size_t i = 0; i < run; ++i)
+                    dst[done + i] = in[i * 4];
+                done += run;
             }
-            const std::size_t worker_count = std::min<std::size_t>(
-                n_words,
-                std::max(1u, std::thread::hardware_concurrency()));
-            std::vector<std::jthread> workers;
-            workers.reserve(worker_count);
-            for (std::size_t worker = 0; worker < worker_count; ++worker) {
-                const std::size_t begin = n_words * worker / worker_count;
-                const std::size_t end = n_words * (worker + 1) / worker_count;
-                workers.emplace_back([=] { copy_range(begin, end); });
-            }
-            return out;
         }
 
         std::vector<std::byte>
@@ -310,16 +314,52 @@ namespace lfs::io::project {
             return out;
         }
 
-        lfs::Result<std::vector<std::byte>>
-        compress_zstd(const std::span<const std::byte> input,
-                      const std::filesystem::path& path,
-                      const std::string_view field,
-                      const int compression_level = ZSTD_FIXED_LEVEL) {
-            if (input.size() < ZSTD_STREAM_THRESHOLD_BYTES) {
+        // Inclusive segment ranges record `index` reads.
+        std::vector<std::pair<std::size_t, std::size_t>>
+        record_segments(const FramedInput& input, const bool byte_planes,
+                        const std::size_t index) {
+            const std::size_t begin = index * detail::FRAMED_RECORD_TARGET_BYTES;
+            const std::size_t end =
+                std::min(begin + detail::FRAMED_RECORD_TARGET_BYTES, input.size);
+            const auto segments_of = [&](const std::size_t first, const std::size_t last) {
+                return std::pair{first / input.segment_bytes, (last - 1) / input.segment_bytes};
+            };
+            if (!byte_planes)
+                return {segments_of(begin, end)};
+            const std::size_t n_words = input.size / 4;
+            std::vector<std::pair<std::size_t, std::size_t>> ranges;
+            for (std::size_t at = begin; at < end;) {
+                const std::size_t plane = at / n_words;
+                const std::size_t plane_end = std::min(end, (plane + 1) * n_words);
+                ranges.push_back(segments_of((at - plane * n_words) * 4,
+                                             (plane_end - plane * n_words) * 4));
+                at = plane_end;
+            }
+            return ranges;
+        }
+
+        // read(offset, bytes) returns input bytes [offset, offset + bytes), at
+        // most ZSTD_STREAM_OUT_WINDOW_BYTES at a time. The calls into zstd do
+        // not depend on where those bytes live.
+        template <class Read>
+        lfs::Result<std::size_t>
+        compress_zstd_from(const std::size_t input_size, Read&& read,
+                           const std::span<std::byte> output,
+                           const std::filesystem::path& path,
+                           const std::string_view field,
+                           const int compression_level) {
+            if (input_size < ZSTD_STREAM_THRESHOLD_BYTES) {
+                const std::span<const std::byte> input = read(0, input_size);
                 const std::size_t bound = ZSTD_compressBound(input.size());
-                std::vector<std::byte> compressed(bound);
+                if (output.size() < bound) {
+                    return writer_error(
+                        lfs::ErrorCode::ResourceExhausted, path,
+                        "There is not enough memory to compress this project payload.",
+                        "framed compression output slot is smaller than ZSTD_compressBound",
+                        field);
+                }
                 const std::size_t result = ZSTD_compress(
-                    compressed.data(), compressed.size(), input.data(),
+                    output.data(), output.size(), input.data(),
                     input.size(), compression_level);
                 if (ZSTD_isError(result)) {
                     return writer_error(
@@ -329,8 +369,7 @@ namespace lfs::io::project {
                                     ZSTD_getErrorName(result)),
                         field);
                 }
-                compressed.resize(result);
-                return compressed;
+                return result;
             }
 
             ZSTD_CCtx* cctx = ZSTD_createCCtx();
@@ -366,7 +405,7 @@ namespace lfs::io::project {
                     field);
             }
             if (const std::size_t rc = ZSTD_CCtx_setPledgedSrcSize(
-                    cctx, input.size());
+                    cctx, input_size);
                 ZSTD_isError(rc)) {
                 free_cctx();
                 return writer_error(
@@ -377,23 +416,32 @@ namespace lfs::io::project {
                     field);
             }
 
-            std::vector<std::byte> compressed;
-            // Conservative reserve: mature CKPT payloads compress ~10–20%.
-            compressed.reserve(input.size());
-            std::vector<std::byte> out_window(ZSTD_STREAM_OUT_WINDOW_BYTES);
-
+            std::size_t output_bytes = 0;
             std::size_t in_pos = 0;
-            while (in_pos < input.size()) {
+            while (in_pos < input_size) {
                 const std::size_t chunk = std::min(ZSTD_STREAM_OUT_WINDOW_BYTES,
-                                                   input.size() - in_pos);
-                ZSTD_inBuffer zin{input.data() + in_pos, chunk, 0};
+                                                   input_size - in_pos);
+                const std::span<const std::byte> piece = read(in_pos, chunk);
+                ZSTD_inBuffer zin{piece.data(), piece.size(), 0};
                 const ZSTD_EndDirective mode =
-                    (in_pos + chunk == input.size()) ? ZSTD_e_end
-                                                     : ZSTD_e_continue;
+                    (in_pos + chunk == input_size) ? ZSTD_e_end
+                                                   : ZSTD_e_continue;
                 std::size_t remaining = 1;
                 while (zin.pos < zin.size ||
                        (mode == ZSTD_e_end && remaining != 0)) {
-                    ZSTD_outBuffer zout{out_window.data(), out_window.size(), 0};
+                    if (output_bytes >= output.size()) {
+                        free_cctx();
+                        return writer_error(
+                            lfs::ErrorCode::ResourceExhausted, path,
+                            "There is not enough memory to compress this project payload.",
+                            "framed compression exceeded its bounded output slot",
+                            field);
+                    }
+                    const std::size_t window = std::min(
+                        ZSTD_STREAM_OUT_WINDOW_BYTES,
+                        output.size() - output_bytes);
+                    ZSTD_outBuffer zout{output.data() + output_bytes,
+                                        window, 0};
                     remaining =
                         ZSTD_compressStream2(cctx, &zout, &zin, mode);
                     if (ZSTD_isError(remaining)) {
@@ -405,9 +453,7 @@ namespace lfs::io::project {
                                         ZSTD_getErrorName(remaining)),
                             field);
                     }
-                    compressed.insert(compressed.end(), out_window.begin(),
-                                      out_window.begin() +
-                                          static_cast<std::ptrdiff_t>(zout.pos));
+                    output_bytes += zout.pos;
                     if (mode != ZSTD_e_end && zin.pos == zin.size) {
                         break;
                     }
@@ -415,36 +461,103 @@ namespace lfs::io::project {
                 in_pos += chunk;
             }
             free_cctx();
-            return compressed;
+            return output_bytes;
         }
 
-        struct FramedPayload {
-            std::vector<std::byte> header;
-            std::vector<std::vector<std::byte>> records;
-            std::size_t stored_bytes = 0;
+        lfs::Result<std::size_t>
+        compress_zstd(const std::span<const std::byte> input,
+                      const std::span<std::byte> output,
+                      const std::filesystem::path& path,
+                      const std::string_view field,
+                      const int compression_level = ZSTD_FIXED_LEVEL) {
+            return compress_zstd_from(
+                input.size(),
+                [input](const std::size_t offset, const std::size_t bytes) {
+                    return input.subspan(offset, bytes);
+                },
+                output, path, field, compression_level);
+        }
 
-            [[nodiscard]] std::vector<std::span<const std::byte>> parts() const {
-                std::vector<std::span<const std::byte>> result;
-                result.reserve(records.size() + 1);
-                result.emplace_back(header);
-                for (const auto& record : records)
-                    result.emplace_back(record);
-                return result;
-            }
-        };
-
-        lfs::Result<FramedPayload> frame_zstd(
+        lfs::Result<std::vector<std::byte>> compress_zstd(
             const std::span<const std::byte> input,
             const std::filesystem::path& path, const std::string_view field,
             const int compression_level = ZSTD_FIXED_LEVEL) {
+            std::vector<std::byte> compressed(ZSTD_compressBound(input.size()));
+            auto result = compress_zstd(input, compressed, path, field,
+                                        compression_level);
+            if (!result)
+                return std::move(result).error();
+            compressed.resize(*result);
+            return compressed;
+        }
+
+        // Framed header and record table, then one exactly-touched buffer per
+        // record. Records are never compacted into one allocation: that would
+        // keep up to twice the stored bytes resident.
+        struct FramedPayload {
+            std::vector<std::unique_ptr<std::byte[]>> buffers;
+            std::vector<std::span<const std::byte>> pieces;
+            std::size_t size = 0;
+        };
+
+        lfs::Result<FramedPayload> frame_zstd(
+            const FramedInput& input, const bool byte_planes,
+            const std::filesystem::path& path, const std::string_view field,
+            const int compression_level = ZSTD_FIXED_LEVEL) {
             const auto started = std::chrono::steady_clock::now();
-            const std::size_t record_count = detail::framed_record_count(input.size());
+            const std::size_t record_count = detail::framed_record_count(input.size);
             if (record_count == 0) {
                 return writer_error(lfs::ErrorCode::InvalidArgument, path,
                                     "The framed project payload is empty.",
                                     "framed payloads require at least one record", field);
             }
-            std::vector<std::vector<std::byte>> records(record_count);
+            const auto table_bytes = detail::checked_multiply(
+                record_count, detail::FRAMED_RECORD_BYTES, path, 0, field);
+            if (!table_bytes)
+                return std::move(table_bytes).error();
+            const auto header_bytes = detail::checked_add(
+                detail::FRAMED_HEADER_BYTES, *table_bytes, path, 0, field);
+            if (!header_bytes ||
+                *header_bytes > std::numeric_limits<std::size_t>::max()) {
+                return writer_error(
+                    lfs::ErrorCode::ResourceExhausted, path,
+                    "There is not enough memory to compress this project payload.",
+                    "framed record table exceeds size_t", field);
+            }
+            FramedPayload framed;
+            framed.buffers.resize(record_count + 1);
+            framed.buffers[0] = std::make_unique_for_overwrite<std::byte[]>(
+                static_cast<std::size_t>(*header_bytes));
+            const auto header = std::span<std::byte>(
+                framed.buffers[0].get(), static_cast<std::size_t>(*header_bytes));
+            put_bytes(header, 0, detail::FRAMED_MAGIC);
+            put_u16(header, 8, detail::FRAMED_VERSION);
+            put_u16(header, 10, 0);
+            put_u32(header, 12, static_cast<std::uint32_t>(record_count));
+            std::vector<std::size_t> record_sizes(record_count);
+            // Records go out in logical order, all planes of a word range
+            // together, so segments can be released behind the workers.
+            std::vector<std::size_t> order(record_count);
+            std::iota(order.begin(), order.end(), std::size_t{0});
+            if (byte_planes) {
+                const std::size_t n_words = input.size / 4;
+                const auto first_word = [&](const std::size_t index) {
+                    return index * detail::FRAMED_RECORD_TARGET_BYTES % n_words;
+                };
+                std::ranges::stable_sort(order, {}, first_word);
+            }
+            std::vector<std::vector<std::pair<std::size_t, std::size_t>>> reads;
+            std::vector<std::atomic<std::size_t>> readers;
+            if (input.release) {
+                reads.resize(record_count);
+                readers = std::vector<std::atomic<std::size_t>>(input.segments.size());
+                for (std::size_t index = 0; index < record_count; ++index) {
+                    reads[index] = record_segments(input, byte_planes, index);
+                    for (const auto [first, last] : reads[index])
+                        for (std::size_t segment = first; segment <= last; ++segment)
+                            readers[segment].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             std::atomic<std::size_t> next{0};
             std::mutex error_mutex;
             std::optional<lfs::Error> first_error;
@@ -468,10 +581,18 @@ namespace lfs::io::project {
                 for (std::size_t worker = 0; worker < worker_count; ++worker) {
                     workers.emplace_back([&] {
                         try {
+                            // Shuffled records are gathered one zstd input
+                            // window at a time instead of transposing the
+                            // whole payload first.
+                            std::unique_ptr<std::byte[]> gathered;
+                            if (byte_planes)
+                                gathered = std::make_unique_for_overwrite<std::byte[]>(
+                                    std::min(ZSTD_STREAM_OUT_WINDOW_BYTES, input.size));
                             while (true) {
-                                const std::size_t index = next.fetch_add(1, std::memory_order_relaxed);
-                                if (index >= record_count)
+                                const std::size_t position = next.fetch_add(1, std::memory_order_relaxed);
+                                if (position >= record_count)
                                     return;
+                                const std::size_t index = order[position];
                                 {
                                     std::scoped_lock lock(error_mutex);
                                     if (first_error)
@@ -479,17 +600,35 @@ namespace lfs::io::project {
                                 }
                                 const std::size_t offset = index * detail::FRAMED_RECORD_TARGET_BYTES;
                                 const std::size_t size = std::min(
-                                    detail::FRAMED_RECORD_TARGET_BYTES, input.size() - offset);
-                                auto compressed = compress_zstd(
-                                    input.subspan(offset, size), path, field,
-                                    compression_level);
+                                    detail::FRAMED_RECORD_TARGET_BYTES, input.size - offset);
+                                const std::size_t slot_bytes = ZSTD_compressBound(size);
+                                // Pages past the compressed size are never touched.
+                                auto slot = std::make_unique_for_overwrite<std::byte[]>(slot_bytes);
+                                const auto read = [&](const std::size_t at, const std::size_t bytes) {
+                                    if (!byte_planes)
+                                        return input.segments[offset / input.segment_bytes].subspan(
+                                            offset % input.segment_bytes + at, bytes);
+                                    const auto window = std::span<std::byte>(gathered.get(), bytes);
+                                    gather_byte_planes(input, offset + at, window);
+                                    return std::span<const std::byte>(window);
+                                };
+                                auto compressed = compress_zstd_from(
+                                    size, read, std::span<std::byte>(slot.get(), slot_bytes),
+                                    path, field, compression_level);
                                 if (!compressed) {
                                     std::scoped_lock lock(error_mutex);
                                     if (!first_error)
                                         first_error = std::move(compressed).error();
                                     return;
                                 }
-                                records[index] = std::move(*compressed);
+                                record_sizes[index] = *compressed;
+                                framed.buffers[index + 1] = std::move(slot);
+                                if (input.release) {
+                                    for (const auto [first, last] : reads[index])
+                                        for (std::size_t segment = first; segment <= last; ++segment)
+                                            if (readers[segment].fetch_sub(1, std::memory_order_acq_rel) == 1)
+                                                input.release(segment);
+                                }
                             }
                         } catch (const std::bad_alloc&) {
                             publish_worker_error(
@@ -530,46 +669,28 @@ namespace lfs::io::project {
                 return std::move(*first_error);
             const auto compressed_at = std::chrono::steady_clock::now();
 
-            std::size_t total = detail::FRAMED_HEADER_BYTES +
-                                record_count * detail::FRAMED_RECORD_BYTES;
-            for (const auto& record : records) {
-                auto checked = detail::checked_add(total, record.size(), path,
-                                                   total, field);
-                if (!checked)
-                    return std::move(checked).error();
-                total = *checked;
-            }
-            std::vector<std::byte> header(
-                detail::FRAMED_HEADER_BYTES + record_count * detail::FRAMED_RECORD_BYTES);
-            const auto bytes = std::span<std::byte>(header);
-            put_bytes(bytes, 0, detail::FRAMED_MAGIC);
-            put_u16(bytes, 8, detail::FRAMED_VERSION);
-            put_u16(bytes, 10, 0);
-            put_u32(bytes, 12, static_cast<std::uint32_t>(record_count));
+            framed.pieces.reserve(record_count + 1);
+            framed.pieces.emplace_back(header);
+            framed.size = header.size();
             for (std::size_t index = 0; index < record_count; ++index) {
                 const std::size_t source_offset = index * detail::FRAMED_RECORD_TARGET_BYTES;
                 const std::size_t uncompressed = std::min(
-                    detail::FRAMED_RECORD_TARGET_BYTES, input.size() - source_offset);
+                    detail::FRAMED_RECORD_TARGET_BYTES, input.size - source_offset);
                 const std::size_t table_offset = detail::FRAMED_HEADER_BYTES +
                                                  index * detail::FRAMED_RECORD_BYTES;
-                put_u64(bytes, table_offset, records[index].size());
-                put_u64(bytes, table_offset + 8, uncompressed);
+                put_u64(header, table_offset, record_sizes[index]);
+                put_u64(header, table_offset + 8, uncompressed);
+                framed.pieces.emplace_back(framed.buffers[index + 1].get(), record_sizes[index]);
+                framed.size += record_sizes[index];
             }
-            const auto assembled_at = std::chrono::steady_clock::now();
             const auto milliseconds = [](const auto begin, const auto end) {
                 return std::chrono::duration<double, std::milli>(end - begin).count();
             };
             LOG_DEBUG(
-                "Project payload save stages: field={} input_bytes={} records={} level={} compress={:.3f} ms assemble={:.3f} ms total={:.3f} ms stored_bytes={}",
-                field, input.size(), record_count, compression_level,
-                milliseconds(started, compressed_at),
-                milliseconds(compressed_at, assembled_at),
-                milliseconds(started, assembled_at), total);
-            return FramedPayload{
-                .header = std::move(header),
-                .records = std::move(records),
-                .stored_bytes = total,
-            };
+                "Project payload save stages: field={} input_bytes={} records={} level={} byte_planes={} compress={:.3f} ms stored_bytes={}",
+                field, input.size, record_count, compression_level, byte_planes,
+                milliseconds(started, compressed_at), framed.size);
+            return framed;
         }
 
         std::array<std::byte, SUPERBLOCK_BYTES>
@@ -688,7 +809,7 @@ namespace lfs::io::project {
             if (*total > MAX_INDEX_UNCOMPRESSED_BYTES ||
                 *total > std::numeric_limits<std::size_t>::max()) {
                 return writer_error(
-                    lfs::ErrorCode::ResourceExhausted, path,
+                    lfs::ErrorCode::BoundsViolation, path,
                     "The project index is too large.",
                     std::format("decoded index size {} exceeds the {}-byte limit",
                                 *total, MAX_INDEX_UNCOMPRESSED_BYTES),
@@ -737,7 +858,8 @@ namespace lfs::io::project {
                 capabilities.set(SIDECAR_OVERLAY_V1);
             }
             for (const auto& [key, row] : rows) {
-                (void)key;
+                if (row.row_kind != RowKind::Tombstone && key.fourcc == FOURCC_COLV)
+                    capabilities.set(COLLISION_VOLUMES_V1);
                 if (row.row_kind == RowKind::Live) {
                     if (row.compression == Compression::ZstdFramed) {
                         capabilities.set(CHUNK_ZSTD_V1);
@@ -2025,7 +2147,7 @@ namespace lfs::io::project {
         } else {
             auto lock_result =
                 detail::WriterLock::acquire(
-                    lock_anchor);
+                    lock_anchor, options.writer_lock_wait);
             if (!lock_result) {
                 return std::move(lock_result)
                     .error();
@@ -2099,10 +2221,19 @@ namespace lfs::io::project {
             }
             if (destination_exists) {
                 auto existing =
-                    ProjectReader::open(path);
+                    ProjectReader::open(path, options.compatibility);
                 if (!existing) {
                     return std::move(existing)
                         .error();
+                }
+                if ((!options.expected_project_uuid.is_nil() &&
+                     existing->superblock().project_uuid != options.expected_project_uuid) ||
+                    (!options.expected_commit_uuid.is_nil() &&
+                     existing->commit().commit_uuid != options.expected_commit_uuid)) {
+                    return writer_error(lfs::ErrorCode::FailedPrecondition, path,
+                                        "The project changed before publication.",
+                                        "replacement destination differs from the retained source",
+                                        "project.identity");
                 }
                 const WriteCompatibility
                     compatibility =
@@ -2517,13 +2648,235 @@ namespace lfs::io::project {
         return impl_->notify(CommitBoundary::PreflightComplete);
     }
 
+    namespace {
+        struct PreparedParts {
+            ChunkWriteOptions options;
+            std::optional<FramedPayload> framed;
+        };
+
+        lfs::Result<PreparedParts> prepare_parts(const FramedInput& input,
+                                                 const ChunkWriteOptions& options) {
+            PreparedParts parts{.options = options};
+            // Deterministic fallback: non-multiple-of-4 payloads cannot be
+            // f32-word plane-shuffled; emit framed Zstd instead (no knob).
+            if (options.compression == Compression::ByteShuffleZstdFramed && input.size % 4 != 0)
+                parts.options.compression = Compression::ZstdFramed;
+            const auto compression = parts.options.compression;
+            if (compression == Compression::ZstdFramed ||
+                compression == Compression::ByteShuffleZstdFramed) {
+                const bool byte_planes = compression == Compression::ByteShuffleZstdFramed;
+                auto framed = frame_zstd(input, byte_planes, std::filesystem::path{},
+                                         byte_planes ? "chunk.byteshuffle_zstd_framed" : "chunk.zstd_framed",
+                                         ZSTD_PAYLOAD_LEVEL);
+                if (!framed) {
+                    return std::move(framed).error();
+                }
+                parts.framed.emplace(std::move(*framed));
+            } else if (compression != Compression::Stored) {
+                return writer_error(
+                    lfs::ErrorCode::InvalidArgument, std::filesystem::path{},
+                    "The project chunk compression is invalid.",
+                    "compression must be STORED, ZSTD_FRAMED, or BYTESHUFFLE_ZSTD_FRAMED",
+                    "chunk.compression");
+            }
+            return parts;
+        }
+    } // namespace
+
+    lfs::Result<PreparedChunk>
+    ProjectWriter::prepare_chunk(const std::span<const std::byte> payload,
+                                 const ChunkWriteOptions& options) {
+        const std::span<const std::byte> segments[] = {payload};
+        auto parts = prepare_parts(
+            FramedInput{.segments = segments,
+                        .segment_bytes = std::max<std::size_t>(payload.size(), 1),
+                        .size = payload.size()},
+            options);
+        if (!parts) {
+            return std::move(parts).error();
+        }
+        PreparedChunk prepared;
+        if (parts->framed) {
+            prepared.bytes_ = std::move(parts->framed->buffers);
+            prepared.stored_ = std::move(parts->framed->pieces);
+            prepared.stored_bytes_ = parts->framed->size;
+        } else {
+            prepared.stored_ = {payload};
+            prepared.stored_bytes_ = payload.size();
+        }
+        prepared.options_ = parts->options;
+        prepared.logical_bytes_ = payload.size();
+        return prepared;
+    }
+
+    lfs::Result<PreparedChunk>
+    ProjectWriter::prepare_chunk(SegmentedPayload&& payload,
+                                 const ChunkWriteOptions& options) {
+        auto owned = std::make_shared<SegmentedPayload>(std::move(payload));
+        std::vector<std::span<const std::byte>> segments(owned->segment_count());
+        for (std::size_t index = 0; index < segments.size(); ++index)
+            segments[index] = owned->segment(index);
+        auto parts = prepare_parts(
+            FramedInput{.segments = segments,
+                        .segment_bytes = SegmentedPayload::SEGMENT_BYTES,
+                        .size = owned->size(),
+                        .release = [&owned](const std::size_t index) { owned->release(index); }},
+            options);
+        if (!parts) {
+            return std::move(parts).error();
+        }
+        PreparedChunk prepared;
+        prepared.logical_bytes_ = owned->size();
+        if (parts->framed) {
+            prepared.bytes_ = std::move(parts->framed->buffers);
+            prepared.stored_ = std::move(parts->framed->pieces);
+            prepared.stored_bytes_ = parts->framed->size;
+        } else {
+            prepared.stored_ = std::move(segments);
+            prepared.stored_bytes_ = owned->size();
+            prepared.stored_owner_ = std::move(owned);
+        }
+        prepared.options_ = parts->options;
+        return prepared;
+    }
+
+    lfs::Result<std::vector<std::byte>> PreparedChunk::decode() const {
+        std::vector<std::byte> logical(static_cast<std::size_t>(logical_bytes_));
+        if (options_.compression == Compression::Stored) {
+            std::size_t at = 0;
+            for (const auto piece : stored_) {
+                std::memcpy(logical.data() + at, piece.data(), piece.size());
+                at += piece.size();
+            }
+            return logical;
+        }
+        const bool byte_planes = options_.compression == Compression::ByteShuffleZstdFramed;
+        const std::size_t n_words = logical.size() / 4;
+        std::vector<std::byte> shuffled;
+        // stored_[0] is the framed header and table; one piece per record follows.
+        for (std::size_t index = 0; index + 1 < stored_.size(); ++index) {
+            const auto record = stored_[index + 1];
+            const std::size_t offset = index * detail::FRAMED_RECORD_TARGET_BYTES;
+            const std::size_t size =
+                std::min(detail::FRAMED_RECORD_TARGET_BYTES, logical.size() - offset);
+            if (byte_planes)
+                shuffled.resize(size);
+            auto* target = byte_planes ? shuffled.data() : logical.data() + offset;
+            const std::size_t written = ZSTD_decompress(target, size, record.data(), record.size());
+            if (ZSTD_isError(written) || written != size) {
+                return writer_error(
+                    lfs::ErrorCode::DataLoss, std::filesystem::path{},
+                    "A prepared project chunk could not be decoded.",
+                    std::format("record {} decoded to {} of {} bytes", index,
+                                ZSTD_isError(written) ? 0 : written, size),
+                    "chunk.decode");
+            }
+            if (!byte_planes)
+                continue;
+            auto* out = reinterpret_cast<std::uint8_t*>(logical.data());
+            const auto* in = reinterpret_cast<const std::uint8_t*>(shuffled.data());
+            for (std::size_t done = 0; done < size;) {
+                const std::size_t plane = (offset + done) / n_words;
+                const std::size_t word = (offset + done) % n_words;
+                const std::size_t run = std::min(size - done, n_words - word);
+                for (std::size_t i = 0; i < run; ++i)
+                    out[(word + i) * 4 + plane] = in[done + i];
+                done += run;
+            }
+        }
+        return logical;
+    }
+
+    lfs::Result<SegmentedPayload> SegmentedPayload::allocate(const std::uint64_t bytes) {
+        if (bytes > std::numeric_limits<std::size_t>::max()) {
+            return writer_error(lfs::ErrorCode::ResourceExhausted, std::filesystem::path{},
+                                "There is not enough memory to stage this project payload.",
+                                std::format("{} bytes exceed the address space", bytes), "payload.bytes");
+        }
+        SegmentedPayload payload;
+        payload.size_ = static_cast<std::size_t>(bytes);
+        const std::size_t count = (payload.size_ + SEGMENT_BYTES - 1) / SEGMENT_BYTES;
+        payload.segments_.reserve(count);
+        for (std::size_t index = 0; index < count; ++index) {
+            const std::size_t segment_bytes = std::min(SEGMENT_BYTES, payload.size_ - index * SEGMENT_BYTES);
+            auto* segment = static_cast<std::byte*>(std::calloc(segment_bytes, 1));
+            if (segment == nullptr) {
+                return writer_error(lfs::ErrorCode::ResourceExhausted, std::filesystem::path{},
+                                    "There is not enough memory to stage this project payload.",
+                                    std::format("calloc of segment {} of {} failed", index, count),
+                                    "payload.bytes");
+            }
+            payload.segments_.emplace_back(segment);
+        }
+        return payload;
+    }
+
+    void SegmentedPayload::Free::operator()(std::byte* const bytes) const noexcept {
+        std::free(bytes);
+    }
+
+    std::span<const std::byte> SegmentedPayload::segment(const std::size_t index) const noexcept {
+        if (index >= segments_.size() || !segments_[index])
+            return {};
+        return {segments_[index].get(), std::min(SEGMENT_BYTES, size_ - index * SEGMENT_BYTES)};
+    }
+
+    std::span<std::byte> SegmentedPayload::window(const std::size_t offset) noexcept {
+        const std::size_t index = offset / SEGMENT_BYTES;
+        assert(offset < size_ && segments_[index]);
+        const std::size_t first = offset % SEGMENT_BYTES;
+        return {segments_[index].get() + first,
+                std::min(SEGMENT_BYTES, size_ - index * SEGMENT_BYTES) - first};
+    }
+
+    void SegmentedPayload::read(const std::size_t offset,
+                                const std::span<std::byte> destination) const noexcept {
+        for (std::size_t done = 0; done < destination.size();) {
+            const auto from = segment((offset + done) / SEGMENT_BYTES).subspan((offset + done) % SEGMENT_BYTES);
+            const std::size_t bytes = std::min(from.size(), destination.size() - done);
+            std::memcpy(destination.data() + done, from.data(), bytes);
+            done += bytes;
+        }
+    }
+
+    void SegmentedPayload::release(const std::size_t index) noexcept {
+        if (index < segments_.size())
+            segments_[index].reset();
+    }
+
     lfs::Result<void>
     ProjectWriter::write_chunk(const ChunkKey& key,
                                const std::span<const std::byte> payload,
                                const ChunkWriteOptions& options) {
-        if (auto ready = impl_->require_ready(); !ready) {
+        if (auto ready = impl_->require_ready(); !ready)
             return ready;
+        // Large framed payloads are compressed while they are placed, without a
+        // compressed copy in memory. Non-multiple-of-4 payloads cannot be
+        // f32-word plane-shuffled and fall back to framed Zstd (no knob).
+        const bool framed = options.compression == Compression::ZstdFramed ||
+                            options.compression == Compression::ByteShuffleZstdFramed;
+        if (!framed || payload.size() < detail::FRAMED_RECORD_TARGET_BYTES) {
+            auto prepared = prepare_chunk(payload, options);
+            if (!prepared)
+                return lfs::Result<void>::failure(std::move(prepared).error());
+            return write_prepared_chunk(key, *prepared);
         }
+        if (auto valid = validate_chunk_write(key, options); !valid)
+            return valid;
+        const bool shuffled = options.compression == Compression::ByteShuffleZstdFramed &&
+                              payload.size() % 4 == 0;
+        ChunkWriteOptions placed_options = options;
+        if (!shuffled)
+            placed_options.compression = Compression::ZstdFramed;
+        return publish_placed_chunk(
+            key, impl_->place_framed_chunk(
+                     key, payload, placed_options, shuffled,
+                     shuffled ? "chunk.byteshuffle_zstd_framed" : "chunk.zstd_framed",
+                     ZSTD_PAYLOAD_LEVEL));
+    }
+
+    lfs::Result<void>
+    ProjectWriter::validate_chunk_write(const ChunkKey& key, const ChunkWriteOptions& options) const {
         if (auto valid = validate_key(key, impl_->destination_path); !valid) {
             return valid;
         }
@@ -2541,66 +2894,11 @@ namespace lfs::io::project {
                 "a key may be written only once per generation",
                 "chunk_key"));
         }
+        return {};
+    }
 
-        std::span<const std::byte> stored = payload;
-        std::optional<FramedPayload> framed;
-        ChunkWriteOptions placed_options = options;
-        std::optional<lfs::Result<ChunkInfo>> direct_placed;
-        if (options.compression == Compression::ByteShuffleZstdFramed) {
-            // Deterministic fallback: non-multiple-of-4 payloads cannot be
-            // f32-word plane-shuffled; emit framed Zstd instead (no knob).
-            if (payload.size() % 4 != 0) {
-                placed_options.compression = Compression::ZstdFramed;
-            } else if (payload.size() >=
-                       detail::FRAMED_RECORD_TARGET_BYTES) {
-                direct_placed.emplace(impl_->place_framed_chunk(
-                    key, payload, placed_options, true,
-                    "chunk.byteshuffle_zstd_framed", ZSTD_PAYLOAD_LEVEL));
-            } else {
-                const std::vector<std::byte> planes = byte_plane_f32_words(payload);
-                auto result = frame_zstd(planes, impl_->active_path,
-                                         "chunk.byteshuffle_zstd_framed",
-                                         ZSTD_PAYLOAD_LEVEL);
-                if (!result) {
-                    return status_failure(std::move(result).error());
-                }
-                framed = std::move(*result);
-            }
-        }
-        if (placed_options.compression == Compression::ZstdFramed && !framed &&
-            !direct_placed) {
-            if (payload.size() >= detail::FRAMED_RECORD_TARGET_BYTES) {
-                direct_placed.emplace(impl_->place_framed_chunk(
-                    key, payload, placed_options, false, "chunk.zstd_framed",
-                    ZSTD_PAYLOAD_LEVEL));
-            } else {
-                auto result = frame_zstd(payload, impl_->active_path,
-                                         "chunk.zstd_framed",
-                                         ZSTD_PAYLOAD_LEVEL);
-                if (!result) {
-                    return status_failure(std::move(result).error());
-                }
-                framed = std::move(*result);
-            }
-        } else if (placed_options.compression != Compression::Stored &&
-                   placed_options.compression != Compression::ZstdFramed &&
-                   placed_options.compression != Compression::ByteShuffleZstdFramed) {
-            return status_failure(writer_error(
-                lfs::ErrorCode::InvalidArgument, impl_->destination_path,
-                "The project chunk compression is invalid.",
-                "compression must be STORED, ZSTD_FRAMED, or BYTESHUFFLE_ZSTD_FRAMED",
-                "chunk.compression"));
-        }
-
-        lfs::Result<ChunkInfo> placed = [&]() -> lfs::Result<ChunkInfo> {
-            if (direct_placed)
-                return std::move(*direct_placed);
-            if (!framed)
-                return impl_->place_stored_chunk(key, stored, payload.size(), placed_options);
-            const auto parts = framed->parts();
-            return impl_->place_stored_chunk(key, parts, framed->stored_bytes,
-                                             payload.size(), placed_options);
-        }();
+    lfs::Result<void>
+    ProjectWriter::publish_placed_chunk(const ChunkKey& key, lfs::Result<ChunkInfo> placed) {
         if (!placed) {
             impl_->poisoned = true;
             return status_failure(std::move(placed).error());
@@ -2611,6 +2909,19 @@ namespace lfs::io::project {
         }
         impl_->rows[key] = std::move(*placed);
         return {};
+    }
+
+    lfs::Result<void>
+    ProjectWriter::write_prepared_chunk(const ChunkKey& key, const PreparedChunk& payload) {
+        if (auto ready = impl_->require_ready(); !ready) {
+            return ready;
+        }
+        if (auto valid = validate_chunk_write(key, payload.options_); !valid) {
+            return valid;
+        }
+        return publish_placed_chunk(
+            key, impl_->place_stored_chunk(key, payload.stored_, payload.stored_bytes_, payload.logical_bytes_,
+                                           payload.options_));
     }
 
     lfs::Result<void>
@@ -3230,16 +3541,26 @@ namespace lfs::io::project {
         CapabilitySet writer_capabilities = derive_writer_capabilities(
             impl_->superblock.role, impl_->used_opaque_carry_forward,
             impl_->used_clean_proof_reuse, preserve_legacy_fixture_envelope);
+        if (reader_capabilities.contains(COLLISION_VOLUMES_V1))
+            writer_capabilities.set(COLLISION_VOLUMES_V1);
         reader_capabilities |= options.extra_reader_capabilities;
         writer_capabilities |= options.extra_writer_capabilities;
         if (impl_->prior_reader.has_value()) {
-            reader_capabilities |=
-                impl_->prior_reader->commit().required_reader_capabilities;
+            auto inherited_reader_capabilities = impl_->prior_reader->commit().required_reader_capabilities;
+            if (options.recompute_shader_capabilities)
+                inherited_reader_capabilities.set(USER_SHADERS_V1, false);
+            reader_capabilities |= inherited_reader_capabilities;
             CapabilitySet inherited_writer_capabilities =
                 impl_->prior_reader->commit().required_writer_capabilities;
+            if (options.recompute_shader_capabilities)
+                inherited_writer_capabilities.set(USER_SHADERS_V1, false);
             inherited_writer_capabilities.set(OPAQUE_CHUNK_PRESERVATION, false);
             inherited_writer_capabilities.set(CLEAN_PROOF_REUSE, false);
             writer_capabilities |= inherited_writer_capabilities;
+        }
+        if (std::ranges::any_of(impl_->rows, [](const auto& item) { return item.first.fourcc == FOURCC_SHDR && item.second.row_kind != RowKind::Tombstone; })) {
+            writer_capabilities.set(USER_SHADERS_V1);
+            writer_capabilities.set(OPAQUE_CHUNK_PRESERVATION);
         }
         if (impl_->index_compression == IndexCompression::Zstd) {
             if (options.min_reader_version > CURRENT_CONTAINER_VERSION ||

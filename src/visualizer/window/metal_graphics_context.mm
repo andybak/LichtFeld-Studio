@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "metal_graphics_context.hpp"
+#include "preferences.hpp"
 
 #include "core/gpu_backend_fwd.hpp"
 #include "core/gpu_device_runtime.hpp"
@@ -24,12 +25,14 @@
 #include <future>
 #include <limits>
 #include <thread>
+#include <utility>
 
 namespace lfs::vis {
     namespace {
         constexpr std::uint32_t kFramesInFlight = 3;
         constexpr std::uint32_t kMaximumConsecutiveAcquireFailures = 8;
         constexpr auto kFrameWait = std::chrono::seconds(5);
+        constexpr auto kFramePoll = std::chrono::milliseconds(100);
 
         lfs::Error metalGraphicsError(const lfs::ErrorCode code, std::string detail) {
             return lfs::make_error({
@@ -70,8 +73,10 @@ namespace lfs::vis {
         id<MTLRenderPipelineState> rgba8_present = nil;
         id<MTLComputePipelineState> rgba8_clear = nil;
         dispatch_semaphore_t frame_slots = dispatch_semaphore_create(kFramesInFlight);
+        std::array<id<MTLCommandBuffer>, kFramesInFlight> presentations{}; // by submit serial
         std::shared_ptr<SharedState> shared = std::make_shared<SharedState>();
         lfs::core::Tensor final_image;
+        lfs::core::Tensor scene_capture; // The scene composite before overlays, when requested.
         std::array<float, 4> clear_color{0, 0, 0, 1};
         int width = 1;
         int height = 1;
@@ -95,6 +100,17 @@ namespace lfs::vis {
         std::string error() const {
             std::lock_guard lock(shared->error_mutex);
             return shared->error;
+        }
+
+        // A presentation commits only once the tensor work it shows has finished
+        // (MetalTensorReader). Until then, waiting for it means waiting for that
+        // work, which can take longer than the presentation stall deadline.
+        bool presentationWaitsForTensors() const {
+            const std::uint64_t next = shared->completed.load(std::memory_order_acquire) + 1;
+            if (next > submitted)
+                return false;
+            const id<MTLCommandBuffer> command = presentations[next % kFramesInFlight];
+            return command && command.status == MTLCommandBufferStatusEnqueued;
         }
 
         void releaseFrameSlot() {
@@ -258,6 +274,11 @@ kernel void clear_rgba8(device uchar4* destination [[buffer(0)]],
         return false;
     }
 
+    void MetalGraphicsContext::publishPrimaryGpuState()
+    {
+        publishRenderingGpuIdentity({}, deviceName());
+    }
+
     bool MetalGraphicsContext::initializeHeadless() {
         if (@available(macOS 26.0, *)) {
             try {
@@ -414,6 +435,7 @@ kernel void clear_rgba8(device uchar4* destination [[buffer(0)]],
                 });
             if (!command)
                 throw std::runtime_error("Metal tensor reader returned no presentation command buffer");
+            impl_->presentations[serial % kFramesInFlight] = command;
             impl_->frame_slot_held = false;
             return {};
         } catch (const std::exception& error) {
@@ -443,10 +465,12 @@ kernel void clear_rgba8(device uchar4* destination [[buffer(0)]],
     bool MetalGraphicsContext::hasActiveFrame() const noexcept { return impl_->active; }
 
     std::future<lfs::Result<WindowCapture>> MetalGraphicsContext::captureFinalFrameRgbaAsync() {
-        const auto tensor = impl_->final_image;
-        const int width = impl_->width;
-        const int height = impl_->height;
-        return std::async(std::launch::async, [tensor, width, height]() -> lfs::Result<WindowCapture> {
+        return captureRgbaAsync(impl_->final_image, impl_->width, impl_->height);
+    }
+
+    std::future<lfs::Result<WindowCapture>> MetalGraphicsContext::captureRgbaAsync(
+        lfs::core::Tensor tensor, const int width, const int height) {
+        return std::async(std::launch::async, [tensor = std::move(tensor), width, height]() -> lfs::Result<WindowCapture> {
             try {
                 if (!tensor.is_valid() || width <= 0 || height <= 0)
                     return metalGraphicsError(lfs::ErrorCode::NotFound,
@@ -471,14 +495,31 @@ kernel void clear_rgba8(device uchar4* destination [[buffer(0)]],
         return captureFinalFrameRgbaAsync().get();
     }
 
+    void MetalGraphicsContext::snapshotSceneCapture(const GraphicsFrame& frame) {
+        if (const auto* image = finalImageTensor(frame))
+            impl_->scene_capture = image->clone();
+    }
+
+    lfs::Result<WindowCapture> MetalGraphicsContext::captureSceneRgba() {
+        auto scene = std::exchange(impl_->scene_capture, lfs::core::Tensor{});
+        if (!scene.is_valid())
+            return metalGraphicsError(lfs::ErrorCode::NotFound,
+                                      "No scene composite was kept for this frame");
+        return captureRgbaAsync(std::move(scene), impl_->width, impl_->height).get();
+    }
+
     bool MetalGraphicsContext::waitForNextFrameSlot() {
         if (impl_->frame_slot_held)
             return true;
-        const auto timeout = dispatch_time(DISPATCH_TIME_NOW,
-                                           std::chrono::duration_cast<std::chrono::nanoseconds>(kFrameWait).count());
-        if (dispatch_semaphore_wait(impl_->frame_slots, timeout) != 0) {
-            impl_->setError("Timed out after 5 seconds waiting for a Metal presentation frame slot", true);
-            return false;
+        auto deadline = std::chrono::steady_clock::now() + kFrameWait;
+        while (dispatch_semaphore_wait(impl_->frame_slots, dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(kFramePoll).count())) != 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (impl_->presentationWaitsForTensors()) {
+                deadline = now + kFrameWait;
+            } else if (now >= deadline) {
+                impl_->setError("Timed out after 5 seconds waiting for a Metal presentation frame slot", true);
+                return false;
+            }
         }
         impl_->frame_slot_held = true;
         return true;
@@ -508,9 +549,12 @@ kernel void clear_rgba8(device uchar4* destination [[buffer(0)]],
     bool MetalGraphicsContext::waitForCompletedSubmitSerial(const std::uint64_t serial) {
         if (serial == 0)
             return true;
-        const auto deadline = std::chrono::steady_clock::now() + kFrameWait;
+        auto deadline = std::chrono::steady_clock::now() + kFrameWait;
         while (completedSubmitSerial() < serial) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (impl_->presentationWaitsForTensors()) {
+                deadline = now + kFrameWait;
+            } else if (now >= deadline) {
                 impl_->setError(std::format(
                     "Timed out after 5 seconds waiting for Metal presentation serial {} (completed {})",
                     serial, completedSubmitSerial()), true);
@@ -533,6 +577,14 @@ kernel void clear_rgba8(device uchar4* destination [[buffer(0)]],
         thread_local std::string snapshot;
         snapshot = impl_->error();
         return snapshot;
+    }
+
+    std::string MetalGraphicsContext::deviceName() const
+    {
+        if (!impl_->reader)
+            return {};
+        NSString* name = [impl_->reader->device() name];
+        return name ? name.UTF8String : "";
     }
 
     GraphicsCapabilities MetalGraphicsContext::capabilities() const noexcept {

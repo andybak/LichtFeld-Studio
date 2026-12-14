@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "core/error.hpp"
+#include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/export.hpp"
 #include "core/parameters.hpp"
@@ -28,6 +30,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
+namespace lfs::training {
+    class PPISP;
+    class PPISPControllerPool;
+} // namespace lfs::training
+
 namespace lfs::vis {
 
     class AppearanceTensorModel;
@@ -35,7 +42,8 @@ namespace lfs::vis {
 
     namespace op {
         class SceneSnapshot;
-    }
+        struct CameraMaskAssetSnapshot;
+    } // namespace op
 
     class LFS_VIS_API SceneManager {
     public:
@@ -107,6 +115,12 @@ namespace lfs::vis {
         // Service accessors (via service locator)
         TrainerManager* getTrainerManager() { return services().trainerOrNull(); }
         const TrainerManager* getTrainerManager() const { return services().trainerOrNull(); }
+        void setCameraMaskSnapshotCallback(std::function<std::shared_ptr<op::CameraMaskAssetSnapshot>(const core::Uuid&)> callback) {
+            camera_mask_snapshot_callback_ = std::move(callback);
+        }
+        [[nodiscard]] std::shared_ptr<op::CameraMaskAssetSnapshot> retainCameraMaskAsset(const core::Uuid& uuid) const {
+            return camera_mask_snapshot_callback_ ? camera_mask_snapshot_callback_(uuid) : nullptr;
+        }
         RenderingManager* getRenderingManager() { return services().renderingOrNull(); }
 
         void changeContentType(const ContentType& type);
@@ -180,6 +194,8 @@ namespace lfs::vis {
                                                                    bool keep_children = false);
         [[nodiscard]] BatchNodeRemovalResult removeNodesByIdsWithResult(const std::vector<core::NodeId>& ids,
                                                                         bool keep_children = false);
+        using DisabledCameraRemovalResult = lfs::Result<size_t>;
+        [[nodiscard]] DisabledCameraRemovalResult removeDisabledCamerasWithResult(core::NodeId camera_group_id);
         size_t publishLiveCameraCount();
         void removePLY(std::string name, bool keep_children = false);
         void setPLYVisibility(std::string name, bool visible);
@@ -237,6 +253,10 @@ namespace lfs::vis {
         // Ellipsoid operations for selected node
         core::NodeId getSelectedNodeEllipsoidId() const;
         core::NodeId getActiveSelectionEllipsoidId() const;
+
+        // The selected crop polygon, or the one attached to the selected splat.
+        core::NodeId getSelectedNodeCropPolygonId() const;
+        core::NodeId getActiveSelectionCropPolygonId() const;
 
         std::expected<void, std::string> loadDataset(const std::filesystem::path& path,
                                                      const lfs::core::param::TrainingParameters& params);
@@ -347,9 +367,24 @@ namespace lfs::vis {
         void completePendingSelectionCounts() const;
 
         void setAppearanceModel(std::unique_ptr<AppearanceTensorModel> model);
+#if LFS_BUILD_TRAINER
+        void setAppearanceModel(std::unique_ptr<lfs::training::PPISP> ppisp);
+        void setAppearanceModel(std::unique_ptr<lfs::training::PPISP> ppisp,
+                                std::unique_ptr<lfs::training::PPISPControllerPool> controller,
+                                bool training_viewport = false);
+        [[nodiscard]] lfs::training::PPISP* getAppearancePPISP() { return appearance_ppisp_.get(); }
+        [[nodiscard]] lfs::training::PPISPControllerPool* getAppearanceControllerPool() { return appearance_controller_pool_.get(); }
+        [[nodiscard]] bool appearanceUsesTrainingViewport() const { return appearance_training_viewport_; }
+#endif
         void clearAppearanceModel();
         [[nodiscard]] const AppearanceTensorModel* getAppearanceTensorModel() const { return appearance_tensor_model_.get(); }
-        [[nodiscard]] bool hasAppearanceModel() const { return appearance_tensor_model_ != nullptr; }
+        [[nodiscard]] bool hasAppearanceModel() const {
+#if LFS_BUILD_TRAINER
+            if (appearance_ppisp_)
+                return true;
+#endif
+            return appearance_tensor_model_ != nullptr;
+        }
 
         // Drop the GUI's borrowed scene-image tensor and drain the GPU so no
         // in-flight Vulkan work references model tensors that are about to be
@@ -411,6 +446,9 @@ namespace lfs::vis {
         void loadPPISPCompanion(const std::filesystem::path& ppisp_path);
         void handleCropActivePly(const lfs::geometry::BoundingBox& crop_box, bool inverse, core::NodeId target_node_id = core::NULL_NODE);
         void handleCropByEllipsoid(const glm::mat4& world_transform, const glm::vec3& radii, bool inverse, core::NodeId target_node_id = core::NULL_NODE);
+        void handleCropByPolygon(const glm::mat4& world_transform, const core::CropPolygonData& polygon, core::NodeId target_node_id);
+        void cropPointCloudByPolygon(core::NodeId node_id, const glm::mat4& world_transform,
+                                     const core::CropPolygonData& polygon);
         void handleRenamePly(const lfs::core::events::cmd::RenamePLY& event);
         void handleAddCropBox(std::string node_name);
         void handleAddCropBox(core::NodeId node_id);
@@ -460,7 +498,10 @@ namespace lfs::vis {
                 glm::mat4 local_transform{1.0f};
                 bool visible = true;
                 bool locked = false;
+                bool point_cloud_source = false;
                 std::unique_ptr<lfs::core::SplatData> data;
+                std::shared_ptr<lfs::core::MeshData> mesh;
+                std::shared_ptr<const core::CollisionVolume> collision{};
                 std::unique_ptr<core::CropBoxData> cropbox;
                 std::unique_ptr<core::EllipsoidData> ellipsoid;
                 std::vector<HierarchyNode> children;
@@ -483,6 +524,11 @@ namespace lfs::vis {
         void pasteNodeHierarchy(const ClipboardEntry::HierarchyNode& src, core::NodeId parent_id);
 
         std::unique_ptr<AppearanceTensorModel> appearance_tensor_model_;
+#if LFS_BUILD_TRAINER
+        bool appearance_training_viewport_ = false;
+        std::unique_ptr<lfs::training::PPISP> appearance_ppisp_;
+        std::unique_ptr<lfs::training::PPISPControllerPool> appearance_controller_pool_;
+#endif
 
         void beginSelectionPreview();
 
@@ -493,6 +539,7 @@ namespace lfs::vis {
         std::mutex consolidated_compaction_mutex_;
         std::jthread consolidated_compaction_thread_;
         std::function<void(const std::optional<std::vector<uint8_t>>&)> import_license_callback_;
+        std::function<std::shared_ptr<op::CameraMaskAssetSnapshot>(const core::Uuid&)> camera_mask_snapshot_callback_;
         bool consolidated_compaction_running_ = false;
         bool consolidated_compaction_pending_ = false;
 
@@ -509,6 +556,8 @@ namespace lfs::vis {
         std::optional<core::Tensor> modifier_preview_selection_;
         std::uint64_t modifier_preview_generation_ = 0;
         mutable std::uint64_t cached_render_modifier_preview_generation_ = 0;
+
+        lfs::event::ScopedHandler event_handlers_;
     };
 
 } // namespace lfs::vis

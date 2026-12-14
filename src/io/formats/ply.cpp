@@ -6,6 +6,7 @@
 #include "core/assert.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/pinned_memory_allocator.hpp"
 #include "core/provenance.hpp"
@@ -15,8 +16,10 @@
 #include "core/tensor_completion.hpp"
 #include "core/tensor_sh.hpp"
 #include "core/tensor_upload.hpp"
+#include "io/atomic_output_path.hpp"
 #include "io/error.hpp"
 #include "io/ply_export_internal.hpp"
+#include "ply_property_order.hpp"
 #include "tinyply.hpp"
 #include <algorithm>
 #include <array>
@@ -496,8 +499,7 @@ namespace lfs::io {
         }
 
         [[nodiscard]] bool map(const std::filesystem::path& filepath) {
-            auto wide_path = filepath.wstring();
-            file_handle = CreateFileW(wide_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+            file_handle = CreateFileW(lfs::core::native_fs::native_path(filepath).c_str(), GENERIC_READ, FILE_SHARE_READ,
                                       nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
             if (file_handle == INVALID_HANDLE_VALUE) {
                 return false;
@@ -1353,12 +1355,7 @@ namespace lfs::io {
                 const auto slot = canonical_component / 4u;
                 const auto component = canonical_component % 4u;
                 const size_t dst_offset =
-                    static_cast<size_t>(lfs::core::sh_swizzled_index(
-                        static_cast<std::uint32_t>(output_row),
-                        slot,
-                        layout_coeffs_rest)) *
-                        4u +
-                    component;
+                    lfs::core::sh_swizzled_index(output_row, slot, layout_coeffs_rest) * 4u + component;
                 output[dst_offset] =
                     read_unaligned_float32(vertex_data + base + offset);
             }
@@ -1727,11 +1724,7 @@ namespace lfs::io {
                                 const auto slot = canonical_component / 4u;
                                 const auto component = canonical_component % 4u;
                                 const size_t destination =
-                                    static_cast<size_t>(lfs::core::sh_swizzled_index(
-                                        static_cast<std::uint32_t>(row_index), slot,
-                                        layout_coeffs_rest)) *
-                                        4u +
-                                    component;
+                                    lfs::core::sh_swizzled_index(row_index, slot, layout_coeffs_rest) * 4u + component;
                                 host.shN_swizzled.ptr[destination] = value;
                             }
                         }
@@ -1890,7 +1883,7 @@ namespace lfs::io {
             LOG_TIMER("PLY File Loading");
             const auto start_time = std::chrono::steady_clock::now();
 
-            if (!std::filesystem::exists(filepath)) {
+            if (!lfs::core::native_fs::exists(filepath)) {
                 throw_ply_error(
                     lfs::ErrorCode::NotFound,
                     std::format("PLY file does not exist: {}", lfs::core::path_to_utf8(filepath)));
@@ -3027,17 +3020,16 @@ namespace lfs::io {
             const auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
 
             for (int attempt = 0; attempt < 128; ++attempt) {
-                auto candidate = output_path;
-                candidate += std::format(".{}.{}.tmp", ticks, counter.fetch_add(1, std::memory_order_relaxed));
+                const auto candidate = make_atomic_temp_output_path_for_suffix(
+                    output_path, std::format(".{}.{}.tmp", ticks, counter.fetch_add(1, std::memory_order_relaxed)));
 
                 std::error_code ec;
-                if (!std::filesystem::exists(candidate, ec))
+                if (!lfs::core::native_fs::exists(candidate, ec))
                     return candidate;
             }
 
-            auto candidate = output_path;
-            candidate += std::format(".{}.tmp", counter.fetch_add(1, std::memory_order_relaxed));
-            return candidate;
+            return make_atomic_temp_output_path_for_suffix(
+                output_path, std::format(".{}.tmp", counter.fetch_add(1, std::memory_order_relaxed)));
         }
 
         struct ScopedTempOutputFile {
@@ -3049,7 +3041,7 @@ namespace lfs::io {
                     return;
 
                 std::error_code ec;
-                std::filesystem::remove(path, ec);
+                lfs::core::native_fs::remove(path, ec);
             }
 
             void dismiss() {
@@ -3060,8 +3052,8 @@ namespace lfs::io {
         Result<void> replace_output_file(const std::filesystem::path& temp_path,
                                          const std::filesystem::path& output_path) {
 #ifdef _WIN32
-            if (!MoveFileExW(temp_path.wstring().c_str(),
-                             output_path.wstring().c_str(),
+            if (!MoveFileExW(lfs::core::native_fs::native_path(temp_path).c_str(),
+                             lfs::core::native_fs::native_path(output_path).c_str(),
                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 return make_error(ErrorCode::WRITE_FAILURE,
                                   std::format("Cannot replace output file: Windows error {}", GetLastError()),
@@ -3069,7 +3061,7 @@ namespace lfs::io {
             }
 #else
             std::error_code ec;
-            std::filesystem::rename(temp_path, output_path, ec);
+            lfs::core::native_fs::rename(temp_path, output_path, ec);
             if (ec) {
                 return make_error(ErrorCode::WRITE_FAILURE,
                                   std::format("Cannot replace output file: {}", ec.message()),
@@ -3136,7 +3128,7 @@ namespace lfs::io {
                     return {};
                 }
 
-                std::ifstream stream(path);
+                std::ifstream stream(lfs::core::native_fs::native_path(path));
                 LFS_ASSERT_MSG(stream.is_open(),
                                std::format("PLY writer verification must reopen the temporary ASCII "
                                            "output (is_open={}, path='{}')",
@@ -3470,11 +3462,7 @@ namespace lfs::io {
 
                 {
                     LOG_TIMER_DEBUG("PLY export: file write");
-#ifdef _WIN32
-                    FILE* file = _wfopen(temp_path.wstring().c_str(), L"wb");
-#else
-                    FILE* file = std::fopen(temp_path.c_str(), "wb");
-#endif
+                    FILE* file = lfs::core::open_file(temp_path, "wb");
                     if (!file) {
                         return make_error(ErrorCode::WRITE_FAILURE,
                                           "Cannot open temporary file", temp_path);
@@ -3800,11 +3788,7 @@ namespace lfs::io {
                 std::vector<char> legacy_io_buffer(ply_constants::PLY_WRITE_IO_BUFFER_BYTES);
                 fb.pubsetbuf(legacy_io_buffer.data(),
                              static_cast<std::streamsize>(legacy_io_buffer.size()));
-#ifdef _WIN32
-                fb.open(temp_path.wstring(), std::ios::out | std::ios::binary);
-#else
-                fb.open(temp_path, std::ios::out | std::ios::binary);
-#endif
+                fb.open(lfs::core::native_fs::native_path(temp_path), std::ios::out | std::ios::binary);
                 if (!fb.is_open()) {
                     return make_error(ErrorCode::WRITE_FAILURE, "Cannot open temporary file", temp_path);
                 }
@@ -4137,12 +4121,15 @@ namespace lfs::io {
             }
 
             // Create parent directories
+            const auto parent = options.output_path.parent_path();
             std::error_code ec;
-            std::filesystem::create_directories(options.output_path.parent_path(), ec);
+            if (!parent.empty()) {
+                lfs::core::native_fs::create_directories(parent, ec);
+            }
             if (ec) {
                 return make_error(ErrorCode::PERMISSION_DENIED,
                                   std::format("Cannot create directory: {}", ec.message()),
-                                  options.output_path.parent_path());
+                                  parent);
             }
         }
 
@@ -4185,7 +4172,7 @@ namespace lfs::io {
     }
 
     bool ply_has_faces(const std::filesystem::path& filepath) {
-        if (!std::filesystem::exists(filepath))
+        if (!lfs::core::native_fs::exists(filepath))
             return false;
 
         bool has_faces = false;
@@ -4200,7 +4187,7 @@ namespace lfs::io {
     }
 
     bool is_gaussian_splat_ply(const std::filesystem::path& filepath) {
-        if (!std::filesystem::exists(filepath))
+        if (!lfs::core::native_fs::exists(filepath))
             return false;
 
         bool has_opacity = false, has_scale = false, has_rotation = false;
@@ -4223,7 +4210,7 @@ namespace lfs::io {
                                                                            const LoadOptions& options) {
         constexpr uint8_t DEFAULT_COLOR = 255;
 
-        if (!std::filesystem::exists(filepath)) {
+        if (!lfs::core::native_fs::exists(filepath)) {
             return std::unexpected(std::format("File not found: {}", lfs::core::path_to_utf8(filepath)));
         }
 
@@ -4267,6 +4254,12 @@ namespace lfs::io {
             throw_if_load_cancel_requested(options, "PLY read cancelled");
             ply.read(file);
             throw_if_load_cancel_requested(options, "PLY read cancelled");
+
+            detail::order_ply_vertex_properties(ply, *vertices, {"x", "y", "z"}, options);
+            if (has_colors && colors)
+                detail::order_ply_vertex_properties(ply, *colors, {"red", "green", "blue"}, options);
+            if (has_normals && normals)
+                detail::order_ply_vertex_properties(ply, *normals, {"nx", "ny", "nz"}, options);
 
             const size_t N = vertices->count;
             if (N == 0) {

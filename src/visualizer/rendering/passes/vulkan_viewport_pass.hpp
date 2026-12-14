@@ -53,6 +53,10 @@ namespace lfs::vis {
         // Bucketed VkImage extent for padded output slots (defaults to size).
         glm::ivec2 scene_image_alloc_size{0, 0};
         bool scene_image_flip_y = false;
+        // Keeps the image's own aspect ratio and crops it to fill the viewport,
+        // instead of stretching it. For an image not rendered for the viewport:
+        // the VR mirror shows an eye, which has the headset's aspect ratio.
+        bool scene_image_crop_to_fill = false;
         VkImage external_scene_image = VK_NULL_HANDLE;
         VkImageView external_scene_image_view = VK_NULL_HANDLE;
         VkImageLayout external_scene_image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -73,6 +77,7 @@ namespace lfs::vis {
         glm::mat4 grid_projection{1.0f};
         glm::mat4 grid_view_projection{1.0f};
         glm::vec3 grid_view_position{0.0f, 0.0f, 0.0f};
+        glm::vec3 grid_pivot{0.0f, 0.0f, 0.0f};
         int grid_plane = 2;
         float grid_opacity = 1.0f;
         bool grid_orthographic = false;
@@ -103,8 +108,17 @@ namespace lfs::vis {
         // viewport pass.
         glm::mat4 mesh_view_projection{1.0f};
         glm::vec3 mesh_camera_position{0.0f};
+        glm::vec3 mesh_camera_backward{0.0f, 0.0f, 1.0f};
+        bool mesh_depth_view = false;
+        float mesh_depth_view_min = 0.0f;
+        float mesh_depth_view_max = 1.0f;
+        bool mesh_depth_grayscale = false;
         std::vector<VulkanMeshDrawItem> mesh_items;
         std::vector<VulkanMeshViewportPanel> mesh_panels;
+        // Set only for a requested scene capture. Invoked after scene geometry and
+        // before world/UI overlays are recorded into the window.
+        bool (*record_scene_capture)(void*, VkCommandBuffer) = nullptr;
+        void* scene_capture_context = nullptr;
 
         // GPU-rendered equirect environment background. Replaces the old CPU
         // `renderEnvironmentBackground` per-pixel sampling loop.
@@ -118,6 +132,13 @@ namespace lfs::vis {
         // blit with a two-panel composite (master-style divider/handle/grip in-shader).
         VulkanSplitViewParams split_view;
     };
+
+    [[nodiscard]] inline bool meshUsesLeftDepth(const VulkanViewportPassParams& params,
+                                                const bool split_active) {
+        const auto& left_depth = params.split_view.left.depth_blit;
+        return split_active && !params.mesh_panels.empty() &&
+               (left_depth.depth || left_depth.external_image_view != VK_NULL_HANDLE);
+    }
 
     class LFS_VIS_API VulkanViewportPass {
     public:

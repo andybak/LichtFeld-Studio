@@ -6,6 +6,7 @@
 #include "core/error_reporter.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_image.hpp"
@@ -17,11 +18,13 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -87,6 +90,10 @@ namespace lfs::io {
             mix_float(params.dst_cy * grid.scale_y);
             for (int i = 0; i < params.num_distortion; ++i)
                 mix_float(params.distortion[i]);
+            if (is_view(params)) {
+                for (const float value : params.view_rotation)
+                    mix_float(value);
+            }
             return hash;
         }
 
@@ -149,7 +156,8 @@ namespace lfs::io {
                 temp = std::getenv("TMP");
             return temp ? std::filesystem::path(temp) : std::filesystem::path("C:/Temp");
 #else
-            return std::filesystem::path("/tmp");
+            const char* temp = std::getenv("TMPDIR");
+            return temp && *temp ? std::filesystem::path(temp) : std::filesystem::path("/tmp");
 #endif
         }
 
@@ -182,18 +190,18 @@ namespace lfs::io {
         void remove_stale_run_spill_directories() {
             const auto base = run_spill_base();
             std::error_code ec;
-            if (!std::filesystem::is_directory(base, ec) || ec)
+            if (!lfs::core::native_fs::is_directory(base, ec) || ec)
                 return;
 
             constexpr std::string_view prefix = "ppl_run_";
-            for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(lfs::core::native_fs::traversal_path(base), ec)) {
                 if (ec)
                     break;
                 if (!entry.is_directory(ec) || ec) {
                     ec.clear();
                     continue;
                 }
-                const auto name = entry.path().filename().string();
+                const auto name = lfs::core::path_to_utf8(entry.path().filename());
                 if (!name.starts_with(prefix))
                     continue;
 
@@ -208,16 +216,29 @@ namespace lfs::io {
                     continue;
 
                 std::error_code remove_ec;
-                std::filesystem::remove_all(entry.path(), remove_ec);
+                lfs::core::native_fs::remove_all(entry.path(), remove_ec);
                 if (remove_ec) {
                     LOG_WARN("[PipelinedImageLoader] Failed to remove stale run spill {}: {}",
-                             lfs::core::path_to_utf8(entry.path()), remove_ec.message());
+                             lfs::core::path_to_utf8(lfs::core::native_fs::entry_path(base, entry.path())),
+                             remove_ec.message());
                 }
             }
         }
 
         [[nodiscard]] bool load_params_need_processing(const LoadParams& params) {
-            return params.resize_factor > 1 || params.max_width > 0 || params.undistort != nullptr;
+            return params.resize_factor > 1 || params.max_width > 0 || params.undistort != nullptr ||
+                   params.sharpen.enabled();
+        }
+
+        // Radius only changes the usm result.
+        std::string sharpen_cache_suffix(const lfs::core::SharpenParams& sharpen) {
+            if (!sharpen.enabled())
+                return {};
+            auto suffix = std::format("_sharpen_{}_a{}_t{}", lfs::core::sharpen_kernel_name(sharpen.kernel),
+                                      sharpen.amount, sharpen.threshold);
+            if (sharpen.kernel == lfs::core::SharpenKernel::Usm)
+                suffix += std::format("_r{}", sharpen.radius);
+            return suffix;
         }
 
         [[nodiscard]] bool is_regular_file_no_throw(const std::filesystem::path& path) {
@@ -225,11 +246,11 @@ namespace lfs::io {
                 return false;
             }
             std::error_code ec;
-            const bool exists = std::filesystem::exists(path, ec);
+            const bool exists = lfs::core::native_fs::exists(path, ec);
             if (ec || !exists) {
                 return false;
             }
-            const bool regular = std::filesystem::is_regular_file(path, ec);
+            const bool regular = lfs::core::native_fs::is_regular_file(path, ec);
             return !ec && regular;
         }
 
@@ -239,9 +260,7 @@ namespace lfs::io {
         : config_(std::move(config)),
           output_queue_(std::max<size_t>(1, config_.output_queue_size)) {
 
-        const bool cuda_run = config_.backend == lfs::core::GpuBackend::CUDA;
-        if (cuda_run)
-            cleanup_stale_run_spill_directories();
+        cleanup_stale_run_spill_directories();
         config_.jpeg_batch_size = std::clamp<size_t>(config_.jpeg_batch_size, 1, 12);
         if (config_.decode_frame_ring_capacity == 0) {
             config_.decode_frame_ring_capacity = DECODE_FRAME_RING_CAPACITY;
@@ -260,15 +279,15 @@ namespace lfs::io {
 
         ledger_.reserve(std::max(config_.prefetch_count, config_.output_queue_size) * 2);
 
-        if (cuda_run) {
+        {
             const auto base = run_spill_base();
             std::error_code ec;
-            std::filesystem::create_directories(base, ec);
+            lfs::core::native_fs::create_directories(base, ec);
             if (!ec) {
                 run_spill_folder_ = base /
                                     ("ppl_run_" + std::to_string(current_process_id()) + "_" +
                                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-                std::filesystem::create_directories(run_spill_folder_, ec);
+                lfs::core::native_fs::create_directories(run_spill_folder_, ec);
             }
             if (ec) {
                 LOG_WARN("[PipelinedImageLoader] Run spill folder creation failed: {}", ec.message());
@@ -277,11 +296,11 @@ namespace lfs::io {
         }
 
         running_ = true;
-        const bool cuda_stage = attach_cuda_decode_stage();
+        cuda_decode_stage_ = attach_cuda_decode_stage();
         for (size_t i = 0; i < config_.io_threads; ++i) {
             io_threads_.emplace_back([this] { prefetch_thread_func(); });
         }
-        if (cuda_stage) {
+        if (cuda_decode_stage_) {
             start_cuda_decode_workers();
         } else {
             for (size_t i = 0; i < config_.cold_process_threads; ++i) {
@@ -355,6 +374,10 @@ namespace lfs::io {
                 it->second.mask_expected = req.mask_path.has_value() || req.extract_alpha_as_mask;
                 it->second.depth_expected = req.depth_path.has_value();
                 it->second.normal_expected = req.normal_path.has_value();
+                it->second.prior_target_width = req.aux_target_width;
+                it->second.prior_target_height = req.aux_target_height;
+                it->second.depth_own_size = req.depth_own_size && !req.undistort;
+                it->second.normal_own_size = req.normal_own_size && !req.undistort;
                 accepted_sequences_.fetch_add(1, std::memory_order_relaxed);
                 in_flight_.fetch_add(1, std::memory_order_acq_rel);
             }
@@ -431,9 +454,17 @@ namespace lfs::io {
 
     lfs::Result<LoaderCompletion> PipelinedImageLoader::get_completion() {
         try {
-            const auto sequence_id = output_queue_.pop();
-            if (auto completion = take_completion(sequence_id)) {
-                return std::move(*completion);
+            for (;;) {
+                const auto sequence_id = output_queue_.pop();
+                if (auto completion = take_completion(sequence_id)) {
+                    return std::move(*completion);
+                }
+                // clear() wakes workers blocked on a full output queue; their
+                // old-generation tokens land after the ledger was emptied. Skip them.
+                if (loader_generation_.load(std::memory_order_acquire) > 0) {
+                    continue;
+                }
+                break;
             }
             return lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::Internal,
@@ -454,11 +485,16 @@ namespace lfs::io {
 
     std::optional<LoaderCompletion> PipelinedImageLoader::try_get_completion_for(
         const std::chrono::milliseconds timeout) {
-        const auto sequence_id = output_queue_.try_pop_for(timeout);
-        if (!sequence_id) {
-            return std::nullopt;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (const auto sequence_id = output_queue_.try_pop_for(
+                   std::max(std::chrono::milliseconds(0),
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now())))) {
+            if (auto completion = take_completion(*sequence_id)) {
+                return completion;
+            }
         }
-        return take_completion(*sequence_id);
+        return std::nullopt;
     }
 
     size_t PipelinedImageLoader::ready_count() const {
@@ -515,7 +551,12 @@ namespace lfs::io {
             adaptive_max_target_);
         size_t next = adaptive_target_;
         if (window_dl_wait_ms > 0.05) {
-            next = std::min(adaptive_max_target_, std::max(next + 1, recommended));
+            // The CUDA decode stage grows by one per waiting window. Host decoding measures its decode time per
+            // image, and more samples in flight than that time asks for only hold more decoded images in memory:
+            // a wait moves its target toward the recommendation, down at once and up by one sample per window,
+            // since the first windows at startup wait while the steps are still short.
+            next = cuda_decode_stage_ ? std::min(adaptive_max_target_, std::max(next + 1, recommended))
+                                      : std::min(recommended, adaptive_target_ + 1);
             adaptive_low_recommendation_windows_ = 0;
             adaptive_growth_cooldown_windows_ = 4;
         } else {
@@ -662,14 +703,18 @@ namespace lfs::io {
         if (config_.backend == lfs::core::GpuBackend::CUDA) {
             if (!decodes_16bit(params) && !decodes_float(path, params) && !load_params_need_processing(params))
                 return std::nullopt;
-            std::ifstream file(path, std::ios::binary);
+            std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
             unsigned char signature[2]{};
             file.read(reinterpret_cast<char*>(signature), sizeof(signature));
             if ((file.gcount() == 2 && signature[0] == 0xff && signature[1] == 0xd8) ||
                 (!params.skip_blob_cache && load_cached_jpeg_blob(make_cache_key(path, params))))
                 return std::nullopt;
         }
-        if (params.undistort || decodes_float(path, params))
+        if (config_.backend != lfs::core::GpuBackend::CUDA && uses_portable_prepared_cache(params) &&
+            load_cached_jpeg_blob(make_cache_key(path, params)))
+            return std::nullopt;
+        if (decodes_float(path, params) || (params.undistort && decodes_16bit(params)) ||
+            (config_.backend == lfs::core::GpuBackend::CUDA && params.undistort))
             return HostDecodeKind::Float32;
         return decodes_16bit(params) ? HostDecodeKind::UInt16 : HostDecodeKind::UInt8;
     }
@@ -715,14 +760,14 @@ namespace lfs::io {
                 << undistort_cache_hash(params, decodes_16bit(params), 0x726762ULL);
             if (params.decode_float)
                 key << "_f32";
-            return key.str();
+            return key.str() + sharpen_cache_suffix(params.sharpen);
         }
         auto key = lfs::core::path_to_utf8(path) + ":rf" + std::to_string(params.resize_factor) + "_mw" + std::to_string(params.max_width);
         if (decodes_16bit(params))
             key += "_16b";
         if (params.decode_float)
             key += "_f32";
-        return key;
+        return key + sharpen_cache_suffix(params.sharpen);
     }
 
     std::string PipelinedImageLoader::make_mask_cache_key(
@@ -746,18 +791,23 @@ namespace lfs::io {
         return data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
     }
 
-    std::vector<uint8_t> PipelinedImageLoader::read_file(const std::filesystem::path& path) const {
+    std::vector<uint8_t> PipelinedImageLoader::read_file(const std::filesystem::path& path,
+                                                         const std::optional<size_t> expected_size) const {
         std::ifstream file;
         if (!lfs::core::open_file_for_read(path, std::ios::binary | std::ios::ate, file))
             throw std::runtime_error("Failed to open: " + lfs::core::path_to_utf8(path));
 
         const auto size = file.tellg();
+        if (size < 0 || (expected_size && static_cast<uintmax_t>(size) != *expected_size))
+            throw std::runtime_error("Unexpected file size: " + lfs::core::path_to_utf8(path));
         file.seekg(0, std::ios::beg);
 
         std::vector<uint8_t> buffer(size);
         if (!file.read(reinterpret_cast<char*>(buffer.data()), size)) {
             throw std::runtime_error("Failed to read: " + lfs::core::path_to_utf8(path));
         }
+        if (expected_size && file.peek() != std::char_traits<char>::eof())
+            throw std::runtime_error("Run spill grew while reading: " + lfs::core::path_to_utf8(path));
         return buffer;
     }
 
@@ -796,6 +846,7 @@ namespace lfs::io {
     std::shared_ptr<std::vector<uint8_t>> PipelinedImageLoader::get_from_jpeg_cache(const std::string& cache_key) {
         relieve_host_memory_pressure();
         std::filesystem::path spill_path;
+        size_t spill_size = 0;
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
@@ -805,13 +856,14 @@ namespace lfs::io {
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 it->second.last_access = std::chrono::steady_clock::now();
                 spill_path = it->second.path;
+                spill_size = it->second.size_bytes;
             }
         }
 
         if (spill_path.empty())
             return nullptr;
         try {
-            return std::make_shared<std::vector<uint8_t>>(read_file(spill_path));
+            return std::make_shared<std::vector<uint8_t>>(read_file(spill_path, spill_size));
         } catch (const std::exception& e) {
             LOG_WARN("[PipelinedImageLoader] Run spill read failed for {}: {}",
                      lfs::core::path_to_utf8(spill_path), e.what());
@@ -819,7 +871,7 @@ namespace lfs::io {
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
                 std::error_code ec;
-                std::filesystem::remove(it->second.path, ec);
+                lfs::core::native_fs::remove(it->second.path, ec);
                 spill_cache_.erase(it);
             }
             return nullptr;
@@ -829,7 +881,9 @@ namespace lfs::io {
     void PipelinedImageLoader::put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data) {
         if (!data)
             return;
-        const size_t size = data->size();
+        // RAM holds the vector's allocation, not just its encoded payload.
+        // Disk spill still writes and accounts only the actual payload bytes.
+        const size_t size = data->capacity();
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
             if (const auto it = jpeg_cache_.find(cache_key); it != jpeg_cache_.end()) {
@@ -839,7 +893,7 @@ namespace lfs::io {
             if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
                 spill_cache_bytes_ -= it->second.size_bytes;
                 std::error_code ec;
-                std::filesystem::remove(it->second.path, ec);
+                lfs::core::native_fs::remove(it->second.path, ec);
                 spill_cache_.erase(it);
             }
             evict_jpeg_cache_if_needed(size);
@@ -861,7 +915,7 @@ namespace lfs::io {
         if (const auto it = spill_cache_.find(cache_key); it != spill_cache_.end()) {
             spill_cache_bytes_ -= it->second.size_bytes;
             std::error_code ec;
-            std::filesystem::remove(it->second.path, ec);
+            lfs::core::native_fs::remove(it->second.path, ec);
             spill_cache_.erase(it);
         }
     }
@@ -937,6 +991,19 @@ namespace lfs::io {
         const std::shared_ptr<std::vector<uint8_t>>& data) {
         if (!data || run_spill_folder_.empty())
             return;
+        std::error_code space_error;
+        const auto space = lfs::core::native_fs::space(run_spill_folder_, space_error);
+        if (space_error || space.available < config_.min_spill_free_bytes ||
+            space.available - config_.min_spill_free_bytes < data->size()) {
+            if (!spill_floor_reported_) {
+                LOG_WARN("[PipelinedImageLoader] Run spill stopped in {} ({}); evicted images are decoded again",
+                         lfs::core::path_to_utf8(run_spill_folder_),
+                         space_error ? space_error.message()
+                                     : std::format("{:.1f} GiB free", static_cast<double>(space.available) / double(1ull << 30)));
+                spill_floor_reported_ = true;
+            }
+            return;
+        }
 
         const auto path = run_spill_folder_ /
                           ("blob_" + std::to_string(++spill_sequence_) + ".bin");
@@ -958,7 +1025,7 @@ namespace lfs::io {
         if (run_spill_folder_.empty())
             return;
         std::error_code ec;
-        std::filesystem::remove_all(run_spill_folder_, ec);
+        lfs::core::native_fs::remove_all(run_spill_folder_, ec);
         if (ec) {
             LOG_WARN("[PipelinedImageLoader] Failed to remove run spill {}: {}",
                      lfs::core::path_to_utf8(run_spill_folder_), ec.message());
@@ -1262,6 +1329,10 @@ namespace lfs::io {
             .normal_ready = std::move(pair.normal_ready),
             .decoded_frame_leases = std::move(pair.decoded_frame_leases),
             .error = {},
+            .prior_target_width = pair.prior_target_width,
+            .prior_target_height = pair.prior_target_height,
+            .depth_own_size = pair.depth_own_size,
+            .normal_own_size = pair.normal_own_size,
         };
         const auto loader_generation = pair.loader_generation;
         const SidecarTally tally{
@@ -1322,9 +1393,10 @@ namespace lfs::io {
         key << lfs::core::path_to_utf8(item.path)
             << (kind == SidecarCacheFormat::Depth ? ":depth" : ":normal")
             << ":rf" << item.params.resize_factor
-            << ":mw" << item.params.max_width
-            << ":tw" << item.aux_target_width
-            << ":th" << item.aux_target_height;
+            << ":mw" << item.params.max_width;
+        // A prior resized to its target depends on that size; one at its own size does not.
+        if (!item.prior_own_size)
+            key << ":tw" << item.aux_target_width << ":th" << item.aux_target_height;
         if (item.undistort) {
             const auto& u = *item.undistort;
             key << ":ud4"
@@ -1339,6 +1411,10 @@ namespace lfs::io {
                 << ":nd" << u.num_distortion;
             for (int i = 0; i < u.num_distortion; ++i) {
                 key << ":d" << i << "=" << u.distortion[i];
+            }
+            if (is_view(u)) {
+                for (const float value : u.view_rotation)
+                    key << ":" << value;
             }
         }
         if (kind == SidecarCacheFormat::Normal) {
@@ -1459,20 +1535,17 @@ namespace lfs::io {
                 depth_result.undistort = request.undistort;
                 depth_result.aux_target_width = request.aux_target_width;
                 depth_result.aux_target_height = request.aux_target_height;
-                if (!cuda_run) {
-                    cold_queue_.push(std::move(depth_result));
-                    return;
-                }
+                depth_result.prior_own_size = request.depth_own_size && !request.undistort;
                 depth_result.cache_key = make_sidecar_key(depth_result, SidecarCacheFormat::Depth);
                 if (auto cached = load_cached_jpeg_blob(depth_result.cache_key)) {
                     depth_result.jpeg_data = std::move(cached);
                     depth_result.is_cache_hit = true;
-                    hot_queue_.push(std::move(depth_result));
+                    (cuda_run ? hot_queue_ : cold_queue_).push(std::move(depth_result));
                     std::lock_guard<std::mutex> lock(stats_mutex_);
                     ++stats_.hot_path_hits;
                     return;
                 }
-                if (!jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
+                if (!cuda_run || !jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
                     cold_queue_.push(std::move(depth_result));
                     return;
                 }
@@ -1505,20 +1578,17 @@ namespace lfs::io {
                 normal_result.undistort = request.undistort;
                 normal_result.aux_target_width = request.aux_target_width;
                 normal_result.aux_target_height = request.aux_target_height;
-                if (!cuda_run) {
-                    cold_queue_.push(std::move(normal_result));
-                    return;
-                }
+                normal_result.prior_own_size = request.normal_own_size && !request.undistort;
                 normal_result.cache_key = make_sidecar_key(normal_result, SidecarCacheFormat::Normal);
                 if (auto cached = load_cached_jpeg_blob(normal_result.cache_key)) {
                     normal_result.jpeg_data = std::move(cached);
                     normal_result.is_cache_hit = true;
-                    hot_queue_.push(std::move(normal_result));
+                    (cuda_run ? hot_queue_ : cold_queue_).push(std::move(normal_result));
                     std::lock_guard<std::mutex> lock(stats_mutex_);
                     ++stats_.hot_path_hits;
                     return;
                 }
-                if (!jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
+                if (!cuda_run || !jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
                     cold_queue_.push(std::move(normal_result));
                     return;
                 }
@@ -1539,10 +1609,29 @@ namespace lfs::io {
                 continue;
             }
 
+            auto rgb_key = make_cache_key(request.path, request.params);
+            const bool fills_rgb = request.fill_masked_rgb &&
+                                   (request.mask_path || request.rgb_mask || request.extract_alpha_as_mask);
+            if (fills_rgb) {
+                const auto& policy = request.extract_alpha_as_mask
+                                         ? request.alpha_mask_params
+                                         : request.mask_params;
+                rgb_key += "_maskfill_" + std::to_string(std::bit_cast<std::uint32_t>(policy.threshold)) +
+                           (policy.invert ? "_inv" : "_normal") +
+                           (request.mask_keep_high_band ? "_high" : "_weighted");
+                if (request.extract_alpha_as_mask) {
+                    rgb_key += "_alpha";
+                } else if (request.rgb_mask) {
+                    rgb_key += "_memory_" + std::to_string(request.rgb_mask_revision) + "_" +
+                               std::to_string(reinterpret_cast<std::uintptr_t>(request.rgb_mask->data_ptr()));
+                } else {
+                    rgb_key += "_sidecar_" + lfs::core::path_to_utf8(*request.mask_path);
+                }
+            }
+
             if (!cuda_run) {
-                // As on CUDA, the run cache keeps each JPEG's encoded bytes and
-                // every request decodes them. Other formats, alpha masks and
-                // 16-bit color decode the file in the worker.
+                // Derived warps are encoded/decoded by the portable worker using
+                // this same blob cache. Never store original bytes under a derived key.
                 PrefetchedImage result;
                 result.sequence_id = request.sequence_id;
                 result.loader_generation = request.loader_generation;
@@ -1551,11 +1640,45 @@ namespace lfs::io {
                 result.needs_processing = true;
                 result.alpha_as_mask = request.extract_alpha_as_mask;
                 result.alpha_mask_params = request.alpha_mask_params;
+                result.fill_masked_rgb = fills_rgb;
                 result.undistort = request.undistort;
-                if (!request.extract_alpha_as_mask && !config_.use_16bit_color) {
+                std::shared_ptr<std::promise<lfs::core::Tensor>> mask_source;
+                if (fills_rgb) {
+                    // The worker fills the decoded source as the CUDA cold path does, then
+                    // publishes the prepared RGB (and alpha) under the mask-keyed RGB key.
+                    result.cache_key = rgb_key;
+                    result.mask_keep_high_band = request.mask_keep_high_band;
+                    result.alpha_is_transparency = request.alpha_is_transparency;
+                    if (!request.extract_alpha_as_mask) {
+                        result.rgb_mask_path = request.mask_path && is_regular_file_no_throw(*request.mask_path)
+                                                   ? request.mask_path
+                                                   : std::nullopt;
+                        result.rgb_mask = request.rgb_mask;
+                        result.mask_params = request.mask_params;
+                    }
+                    result.caches_filled_rgb = caches_portable_filled_rgb(request.params);
+                    if (result.caches_filled_rgb) {
+                        result.jpeg_data = load_cached_jpeg_blob(rgb_key);
+                        if (result.jpeg_data && result.alpha_as_mask) {
+                            result.alpha_data = load_cached_jpeg_blob(portable_alpha_cache_key(
+                                request.path, request.params, request.alpha_is_transparency));
+                            if (!result.alpha_data)
+                                result.jpeg_data.reset();
+                        }
+                        result.is_cache_hit = result.jpeg_data != nullptr;
+                    }
+                    // A cold RGB refills its output grid with the sidecar's prepared mask,
+                    // so the sidecar goes first for a single worker.
+                    if (!result.is_cache_hit && result.rgb_mask_path && !result.rgb_mask) {
+                        mask_source = std::make_shared<std::promise<lfs::core::Tensor>>();
+                        result.rgb_mask_source = mask_source->get_future().share();
+                    }
+                } else if (!request.extract_alpha_as_mask && !config_.use_16bit_color &&
+                           !request.params.undistort && !request.undistort) {
                     try {
                         result.cache_key = make_cache_key(request.path, request.params);
-                        result.jpeg_data = load_cached_jpeg_blob(result.cache_key);
+                        if (!request.params.skip_blob_cache)
+                            result.jpeg_data = load_cached_jpeg_blob(result.cache_key);
                         if (!result.jpeg_data) {
                             auto bytes = read_file(request.path);
                             {
@@ -1564,7 +1687,8 @@ namespace lfs::io {
                             }
                             if (is_jpeg_data(bytes)) {
                                 result.jpeg_data = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
-                                put_in_jpeg_cache(result.cache_key, result.jpeg_data);
+                                if (!request.params.skip_blob_cache)
+                                    put_in_jpeg_cache(result.cache_key, result.jpeg_data);
                             }
                         }
                     } catch (const std::exception& e) {
@@ -1574,10 +1698,9 @@ namespace lfs::io {
                         continue;
                     }
                 }
-                cold_queue_.push(std::move(result));
                 {
                     std::lock_guard<std::mutex> lock(stats_mutex_);
-                    ++stats_.cold_path_misses;
+                    ++(result.is_cache_hit ? stats_.hot_path_hits : stats_.cold_path_misses);
                 }
                 if (request.mask_path && !request.extract_alpha_as_mask) {
                     if (!is_regular_file_no_throw(*request.mask_path)) {
@@ -1595,19 +1718,20 @@ namespace lfs::io {
                         mask_result.needs_processing = true;
                         mask_result.mask_params = request.mask_params;
                         mask_result.undistort = request.undistort;
+                        mask_result.mask_source_promise = std::move(mask_source);
                         cold_queue_.push(std::move(mask_result));
                         std::lock_guard<std::mutex> lock(stats_mutex_);
                         ++stats_.mask_cache_misses;
                     }
                 }
+                cold_queue_.push(std::move(result));
                 enqueue_depth_request();
                 enqueue_normal_request();
                 continue;
             }
 
             if (request.extract_alpha_as_mask) {
-                const auto rgb_key = make_cache_key(request.path, request.params);
-                const auto alpha_key = make_mask_cache_key(request.path, request.params);
+                const auto alpha_key = make_mask_cache_key(request.path, request.params) + (request.alpha_is_transparency ? "_transparency" : "");
                 auto cached_rgb = get_from_jpeg_cache(rgb_key);
                 auto cached_alpha = get_from_jpeg_cache(alpha_key);
 
@@ -1631,6 +1755,7 @@ namespace lfs::io {
                     mask_item.jpeg_data = cached_alpha;
                     mask_item.is_mask = true;
                     mask_item.mask_params = request.alpha_mask_params;
+                    mask_item.alpha_is_transparency = request.alpha_is_transparency;
                     mask_item.is_cache_hit = true;
                     hot_queue_.push(std::move(mask_item));
 
@@ -1644,7 +1769,10 @@ namespace lfs::io {
                     result.params = request.params;
                     result.cache_key = rgb_key;
                     result.alpha_as_mask = true;
+                    result.alpha_is_transparency = request.alpha_is_transparency;
                     result.alpha_mask_params = request.alpha_mask_params;
+                    result.fill_masked_rgb = request.fill_masked_rgb;
+                    result.mask_keep_high_band = request.mask_keep_high_band;
                     result.needs_processing = true;
                     result.undistort = request.undistort;
 
@@ -1662,14 +1790,22 @@ namespace lfs::io {
             result.loader_generation = request.loader_generation;
             result.path = request.path;
             result.params = request.params;
-            result.cache_key = make_cache_key(request.path, request.params);
+            result.cache_key = rgb_key;
+            result.fill_masked_rgb = request.fill_masked_rgb;
+            result.mask_keep_high_band = request.mask_keep_high_band;
+            result.rgb_mask_path = request.mask_path && is_regular_file_no_throw(*request.mask_path)
+                                       ? request.mask_path
+                                       : std::nullopt;
+            result.rgb_mask = request.rgb_mask;
+            result.mask_params = request.mask_params;
             result.is_mask = false;
             result.undistort = request.undistort;
 
+            std::optional<PrefetchedImage> cold_rgb;
             try {
                 const bool needs_requested_processing = load_params_need_processing(request.params);
-
-                if (auto cached = load_cached_jpeg_blob(result.cache_key)) {
+                // Only the GPU decode thread drains the hot queue; without it every image decodes on the CPU.
+                if (auto cached = nvcodec_hot_path_ ? load_cached_jpeg_blob(result.cache_key) : nullptr) {
                     result.jpeg_data = std::move(cached);
                     result.is_cache_hit = true;
                     result.needs_processing = false;
@@ -1699,7 +1835,10 @@ namespace lfs::io {
                         ++stats_.hot_path_hits;
                     } else {
                         result.needs_processing = true;
-                        cold_queue_.push(std::move(result));
+                        if (result.fill_masked_rgb && result.rgb_mask_path && !result.rgb_mask)
+                            cold_rgb = std::move(result);
+                        else
+                            cold_queue_.push(std::move(result));
                         std::lock_guard<std::mutex> lock(stats_mutex_);
                         ++stats_.cold_path_misses;
                     }
@@ -1711,55 +1850,60 @@ namespace lfs::io {
             }
 
             if (request.mask_path) {
-                if (!is_regular_file_no_throw(*request.mask_path)) {
-                    LOG_DEBUG("[PipelinedImageLoader] Skipping missing mask {}", lfs::core::path_to_utf8(*request.mask_path));
-                    std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
-                    fail_sidecar_locked(request.sequence_id, request.loader_generation,
-                                        SidecarKind::Mask,
-                                        *request.mask_path, "file does not exist or is not a regular file", lock);
-                } else {
-                    PrefetchedImage mask_result;
-                    mask_result.sequence_id = request.sequence_id;
-                    mask_result.loader_generation = request.loader_generation;
-                    mask_result.path = *request.mask_path;
-                    mask_result.params = request.params;
-                    mask_result.cache_key = make_mask_cache_key(*request.mask_path, request.params);
-                    mask_result.is_mask = true;
-                    mask_result.mask_params = request.mask_params;
-                    mask_result.undistort = request.undistort;
+                PrefetchedImage mask_result;
+                mask_result.sequence_id = request.sequence_id;
+                mask_result.loader_generation = request.loader_generation;
+                mask_result.path = *request.mask_path;
+                mask_result.params = request.params;
+                mask_result.cache_key = make_mask_cache_key(*request.mask_path, request.params);
+                mask_result.is_mask = true;
+                mask_result.mask_params = request.mask_params;
+                mask_result.undistort = request.undistort;
 
-                    try {
-                        if (auto cached = get_from_jpeg_cache(mask_result.cache_key)) {
-                            mask_result.jpeg_data = cached;
-                            mask_result.is_cache_hit = true;
-                            hot_queue_.push(std::move(mask_result));
-                            std::lock_guard<std::mutex> lock(stats_mutex_);
-                            ++stats_.mask_cache_hits;
-                        } else {
-                            mask_result.raw_bytes = read_file(*request.mask_path);
-                            mask_result.is_original_jpeg = is_jpeg_data(mask_result.raw_bytes);
-                            mask_result.is_cache_hit = false;
-
-                            {
-                                std::lock_guard<std::mutex> lock(stats_mutex_);
-                                stats_.total_bytes_read += mask_result.raw_bytes.size();
-                            }
-
-                            mask_result.needs_processing = true;
-                            cold_queue_.push(std::move(mask_result));
-                            std::lock_guard<std::mutex> lock(stats_mutex_);
-                            ++stats_.mask_cache_misses;
-                        }
-                    } catch (const std::exception& e) {
-                        LOG_WARN("[PipelinedImageLoader] Mask prefetch error {}: {} - continuing without mask",
-                                 lfs::core::path_to_utf8(*request.mask_path), e.what());
+                try {
+                    if (auto cached = get_from_jpeg_cache(mask_result.cache_key)) {
+                        mask_result.jpeg_data = cached;
+                        mask_result.is_cache_hit = true;
+                        hot_queue_.push(std::move(mask_result));
+                        std::lock_guard<std::mutex> lock(stats_mutex_);
+                        ++stats_.mask_cache_hits;
+                    } else if (!is_regular_file_no_throw(*request.mask_path)) {
+                        LOG_DEBUG("[PipelinedImageLoader] Skipping missing mask {}", lfs::core::path_to_utf8(*request.mask_path));
                         std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
                         fail_sidecar_locked(request.sequence_id, request.loader_generation,
-                                            SidecarKind::Mask,
-                                            *request.mask_path, e.what(), lock);
+                                            SidecarKind::Mask, *request.mask_path,
+                                            "file does not exist or is not a regular file", lock);
+                    } else {
+                        mask_result.raw_bytes = read_file(*request.mask_path);
+                        mask_result.is_original_jpeg = is_jpeg_data(mask_result.raw_bytes);
+                        mask_result.is_cache_hit = false;
+
+                        {
+                            std::lock_guard<std::mutex> lock(stats_mutex_);
+                            stats_.total_bytes_read += mask_result.raw_bytes.size();
+                        }
+
+                        mask_result.needs_processing = true;
+                        if (cold_rgb && cold_rgb->fill_masked_rgb && cold_rgb->rgb_mask_path) {
+                            auto source = std::make_shared<std::promise<lfs::core::Tensor>>();
+                            cold_rgb->rgb_mask_source = source->get_future().share();
+                            mask_result.mask_source_promise = std::move(source);
+                        }
+                        cold_queue_.push(std::move(mask_result));
+                        std::lock_guard<std::mutex> lock(stats_mutex_);
+                        ++stats_.mask_cache_misses;
                     }
+                } catch (const std::exception& e) {
+                    LOG_WARN("[PipelinedImageLoader] Mask prefetch error {}: {} - continuing without mask",
+                             lfs::core::path_to_utf8(*request.mask_path), e.what());
+                    std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
+                    fail_sidecar_locked(request.sequence_id, request.loader_generation,
+                                        SidecarKind::Mask, *request.mask_path, e.what(), lock);
                 }
             }
+
+            if (cold_rgb)
+                cold_queue_.push(std::move(*cold_rgb));
 
             enqueue_depth_request();
             enqueue_normal_request();

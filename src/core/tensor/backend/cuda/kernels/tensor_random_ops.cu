@@ -7,6 +7,7 @@
 #include "core/tensor/backend/cuda/kernels/tensor_ops.hpp"
 #include "internal/tensor_functors.hpp"
 #include <cub/device/device_scan.cuh>
+#include <cuda/std/functional>
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 
@@ -51,7 +52,8 @@ namespace lfs::core::tensor_ops {
     // Uniform random generation
     __global__ void uniform_kernel(float* data, size_t n, float low, float high,
                                    unsigned long long seed) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: a whole-model tensor passes 2^31 elements (an [N, 45] one at 47.7M rows).
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
         if (idx < n) {
             curandState state;
@@ -69,7 +71,8 @@ namespace lfs::core::tensor_ops {
     // Bernoulli random generation
     __global__ void bernoulli_kernel(float* data, size_t n, float p,
                                      unsigned long long seed) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: a whole-model tensor passes 2^31 elements (an [N, 45] one at 47.7M rows).
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
         if (idx < n) {
             curandState state;
@@ -82,7 +85,8 @@ namespace lfs::core::tensor_ops {
     // Random integer generation
     __global__ void randint_kernel(int* data, size_t n, int low, int high,
                                    unsigned long long seed) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        // 64-bit: a whole-model tensor passes 2^31 elements (an [N, 45] one at 47.7M rows).
+        const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
         if (idx < n) {
             curandState state;
@@ -200,7 +204,7 @@ namespace lfs::core::tensor_ops {
                 weights_ptr, weights_ptr + n,
                 multinomial_weight_to_double{},
                 0.0,
-                thrust::plus<double>());
+                cuda::std::plus<double>{});
         }
 
         LFS_ASSERT_MSG(invalid_count == 0,
@@ -244,7 +248,7 @@ namespace lfs::core::tensor_ops {
                 sync_policy,
                 keys.begin(), keys.end(),
                 indices.begin(),
-                thrust::greater<float>());
+                cuda::std::greater<float>{});
 
             thrust::copy_n(
                 sync_policy,

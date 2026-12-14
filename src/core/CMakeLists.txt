@@ -5,6 +5,12 @@
 # core module - LibTorch-free core + tensor library (SHARED)
 # ============================================================================
 
+include("${CMAKE_SOURCE_DIR}/cmake/GpuBackendRegistry.cmake")
+lfs_generate_backend_registry()
+# Core leaf libraries also compile public backend descriptors, before lfs_core
+# exists. Propagate generated inventories without introducing a dependency cycle.
+link_libraries(lfs_backend_configuration)
+
 # Tensor CUDA kernels (STATIC, linked privately)
 if(LFS_HAS_CUDA)
     add_subdirectory(tensor)
@@ -39,18 +45,22 @@ add_subdirectory(image_codecs)
 
 # Tensor C++ sources (merged from src/core/tensor/)
 set(TENSOR_SOURCES
+        "${CMAKE_BINARY_DIR}/generated_backend_registration.cpp"
         tensor/backend/cuda/runtime/cuda_event_pool.cpp
         tensor/backend/cuda/runtime/cuda_stream_context.cpp
         tensor/backend/cuda/runtime/stream_lifetime.cpp
         tensor/backend/cuda/runtime/gpu_slab_allocator.cpp
         tensor/backend/cuda/runtime/size_bucketed_pool.cpp
         tensor/lazy_config.cpp
+        tensor/backend/cuda/runtime/lazy_device_storage.cpp
         tensor/lazy_ir.cpp
         tensor/lazy_executor.cpp
         tensor/expression_program.cpp
         tensor/expression_codegen.cpp
         tensor/expression_cache.cpp
         tensor/tensor_fused.cpp
+        tensor/tensor_protocol_export.cpp
+        tensor/backend/cuda/cuda_tensor_export.cpp
         tensor/tensor_backend.cpp
         tensor/tensor_gpu_elapsed.cpp
         tensor/tensor_execution.cpp
@@ -81,6 +91,8 @@ set(TENSOR_SOURCES
         tensor/backend/cuda/cuda_ops_index_mask.cpp
         tensor/backend/cuda/cuda_ops_movement.cpp
         tensor/backend/cuda/cuda_services.cpp
+        tensor/backend/cuda/cuda_driver.cpp
+        tensor/backend/cuda/cuda_runtime_services.cpp
         tensor/tensor.cpp
         tensor/tensor_label.cpp
         tensor/tensor_trace.cpp
@@ -126,8 +138,14 @@ set(TENSOR_SOURCES
         nn/weight_file.cpp
         nn/weight_file_open.cpp
         nn/activation_arena.cpp
+        nn/models/bert_text.cpp
+        nn/models/swin_tiny.cpp
+        nn/models/llmdet_encoder.cpp
+        nn/models/llmdet_decoder.cpp
+        nn/models/llmdet.cpp
         nn/models/moge2.cpp
         nn/models/sam2.cpp
+        nn/models/sam2_video.cpp
         nn/models/lpips.cpp
         nn/models/romav1.cpp
 )
@@ -140,6 +158,22 @@ if(NOT LFS_HAS_CUDA)
     list(FILTER TENSOR_SOURCES EXCLUDE REGEX "tensor/backend/cuda/")
     list(APPEND TENSOR_SOURCES tensor/backend/cuda/runtime/pinned_memory_allocator.cpp)
     list(REMOVE_ITEM TENSOR_SOURCES nn/models/romav1.cpp)
+endif()
+
+if(LFS_HAS_CUDA)
+    list(APPEND TENSOR_SOURCES tensor/backend/cuda/cuda_work_queue.cpp)
+endif()
+if(NOT LFS_TENSOR_VULKAN)
+    list(APPEND TENSOR_SOURCES tensor/backend/queue_host_timeline_unavailable.cpp)
+    if(LFS_HAS_CUDA)
+        list(APPEND TENSOR_SOURCES tensor/backend/cuda/cuda_queue_timeline_unavailable.cpp)
+    endif()
+else()
+    list(APPEND TENSOR_SOURCES tensor/backend/vulkan/queue_host_timeline.cpp tensor/backend/vulkan/vk_work_queue.cpp)
+    if(LFS_HAS_CUDA)
+        list(APPEND TENSOR_SOURCES tensor/backend/cuda/cuda_queue_timeline_vulkan.cpp)
+        list(APPEND TENSOR_SOURCES tensor/backend/cuda/cuda_driver_interop.cpp tensor/backend/vulkan/vulkan_tensor_export_cuda.cpp)
+    endif()
 endif()
 
 if(LFS_TENSOR_VULKAN)
@@ -172,6 +206,8 @@ if(LFS_TENSOR_VULKAN)
         tensor/backend/vulkan/vk_ops_filters.cpp
         tensor/backend/vulkan/vk_ops_export.cpp
         tensor/backend/vulkan/vk_services.cpp
+        tensor/backend/vulkan/vulkan_driver.cpp
+        tensor/backend/vulkan/vk_runtime_services.cpp
     )
     if(LFS_HAS_CUDA)
         list(APPEND TENSOR_SOURCES tensor/backend/vulkan/vk_cuda_bridge.cpp)
@@ -180,10 +216,22 @@ endif()
 
 # The GPU export driver, shared by the Vulkan and Metal backends. Its host edge
 # refinement uses the same independent double rounding as decimation.
-if(LFS_TENSOR_VULKAN OR LFS_TENSOR_METAL)
+if(LFS_TENSOR_VULKAN OR LFS_TENSOR_METAL OR LFS_TENSOR_HIP)
     list(APPEND TENSOR_SOURCES tensor/backend/export_pipeline.cpp)
     set_source_files_properties(tensor/backend/export_pipeline.cpp PROPERTIES
         COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>")
+endif()
+
+if(LFS_TENSOR_HIP)
+    list(APPEND TENSOR_SOURCES
+        tensor/backend/hip/hip_backend_ops.cpp
+        tensor/backend/hip/hip_driver.cpp
+        tensor/backend/hip/hip_image_ops.cpp
+        tensor/backend/hip/hip_shared_image_ops.cpp
+        tensor/backend/hip/hip_movement_ops.cpp
+        tensor/backend/hip/hip_work_queue.cpp
+        tensor/backend/hip/runtime_context.cpp
+        tensor/backend/hip/runtime_module.cpp)
 endif()
 
 # Metal tensor backend: the kernel sources are embedded and compiled at
@@ -192,7 +240,7 @@ if(LFS_TENSOR_METAL)
     set(_lfs_metal_kernels_cpp ${CMAKE_CURRENT_BINARY_DIR}/lfs_metal_kernels.cpp)
     set(_lfs_metal_sources tensor/backend/metal/kernels.metal tensor/backend/metal/export.metal
                            tensor/backend/metal/nn.metal tensor/backend/metal/raster.metal
-                           tensor/backend/metal/image.metal)
+                           tensor/backend/metal/image.metal tensor/backend/metal/collision.metal)
     list(TRANSFORM _lfs_metal_sources PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/ OUTPUT_VARIABLE _lfs_metal_inputs)
     string(REPLACE ";" "$<SEMICOLON>" _lfs_metal_inputs "${_lfs_metal_inputs}")
     add_custom_command(
@@ -208,15 +256,20 @@ if(LFS_TENSOR_METAL)
         tensor/backend/metal/expression_msl.cpp
         tensor/backend/metal/metal_context.mm
         tensor/backend/metal/metal_ops.mm
+        tensor/backend/metal/metal_driver.mm
+        tensor/backend/metal/metal_runtime_services.mm
         tensor/backend/metal/metal_shared_image.mm
         tensor/backend/metal/metal_module.mm
         tensor/backend/metal/metal_program.mm
         tensor/backend/metal/metal_tensor_reader.mm
         tensor/backend/metal/metal_work_queue.mm
+        tensor/backend/metal/metal_backend_work_queue.cpp
         ${_lfs_metal_kernels_cpp}
     )
     if(LFS_TENSOR_VULKAN)
-        list(APPEND TENSOR_SOURCES tensor/backend/metal/metal_vulkan_interop.mm)
+        list(APPEND TENSOR_SOURCES tensor/backend/metal/metal_vulkan_interop.mm tensor/backend/metal/metal_queue_consumer_vulkan.cpp)
+    else()
+        list(APPEND TENSOR_SOURCES tensor/backend/metal/metal_queue_consumer_native.cpp)
     endif()
 else()
     list(APPEND TENSOR_SOURCES tensor/backend/metal/metal_unavailable.cpp)
@@ -230,6 +283,7 @@ set(CORE_SOURCES
         cuda_diagnostic_modes.cpp
         cuda_error.cpp
         cuda_error_typed.cpp
+        gpu_device_info.cpp
         device_fault.cpp
         exif.cpp
         host_metrics.cpp
@@ -241,7 +295,14 @@ set(CORE_SOURCES
         animatable_property.cpp
         camera.cpp
         undistort_params.cpp
+        collision.cpp
+        camera_views.cpp
+        collision_volume.cpp
+        collision_walk.cpp
+        $<$<BOOL:${LFS_HAS_CUDA}>:collision_voxelization.cpp>
+        $<$<BOOL:${LFS_TENSOR_METAL}>:collision_voxelization_metal.mm>
         checkpoint_format.cpp
+        crop_polygon.cpp
         image_loader.cpp
         cuda_version.cpp
         image_io.cpp
@@ -287,6 +348,7 @@ set(CORE_SOURCES
         nodes/builtin_instances.cpp
         system_info.cpp
         user_paths.cpp
+        persisted_settings.cpp
         legacy_settings_migration.cpp
 )
 
@@ -301,17 +363,32 @@ if(NOT LFS_HAS_CUDA)
     list(APPEND CORE_SOURCES
         cuda_error_no_cuda.cpp)
     list(APPEND TENSOR_SOURCES
-        tensor/tensor_cuda_interop_no_cuda.cpp)
+        tensor/backend/cuda/cuda_unavailable.cpp)
 endif()
 
-add_library(lfs_core SHARED ${CORE_SOURCES} ${TENSOR_SOURCES} shared_image_ops.cpp)
+if(LFS_TENSOR_VULKAN)
+    list(APPEND TENSOR_SOURCES tensor/backend/vulkan/tensor_backend_vulkan.cpp)
+else()
+    list(APPEND TENSOR_SOURCES tensor/backend/tensor_backend_vulkan_unavailable.cpp)
+endif()
+if(LFS_TENSOR_VULKAN AND LFS_HAS_CUDA)
+    list(APPEND TENSOR_SOURCES tensor/backend/vulkan/vulkan_cuda_tensor_view.cpp)
+else()
+    list(APPEND TENSOR_SOURCES tensor/backend/vulkan_cuda_tensor_view_unavailable.cpp)
+endif()
+if(LFS_HAS_CUDA)
+    list(APPEND TENSOR_SOURCES tensor/backend/cuda/cuda_pinned_stats.cpp tensor/backend/cuda/cuda_memory_pressure.cpp tensor/backend/cuda/cuda_random_state.cpp tensor/backend/cuda/cuda_target_lifetime.cpp tensor/backend/cuda/cuda_reduction_tuning.cpp)
+endif()
+add_library(lfs_core SHARED ${CORE_SOURCES} ${TENSOR_SOURCES})
 include(${CMAKE_SOURCE_DIR}/cmake/GpuPrograms.cmake)
 target_sources(lfs_core PRIVATE tensor/tensor_vignette.cpp tensor/tensor_color.cpp)
 lfs_add_gpu_program(lfs_core rgb_to_yuv_program SOURCE tensor/programs/rgb_to_yuv.slang COMPUTE rgbToYuv420p DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tensor/programs/rgb_to_yuv_math.h")
 lfs_add_gpu_program(lfs_core linear_video_program SOURCE tensor/programs/linear_video.slang COMPUTE linearVideo
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tensor/programs/video_sampling.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/include/core/video_color_math.h" "${CMAKE_CURRENT_SOURCE_DIR}/include/core/color_transfer.h")
+lfs_add_gpu_program(lfs_core nn_sampling_program SOURCE nn/image_sampling.slang COMPUTE sampleAttention resampleAxis)
 lfs_add_gpu_program(lfs_core vignette_program SOURCE tensor/programs/vignette.slang COMPUTE vignette)
-lfs_add_gpu_program(lfs_core mirror_centroid_program SOURCE tensor/programs/mirror_centroid.slang COMPUTE mirrorCentroid DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/core/rounded_math.slangh")
+lfs_add_gpu_program(lfs_core mirror_centroid_program SOURCE tensor/programs/mirror_centroid.slang COMPUTE mirrorCentroid
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/core/rounded_math.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/include/core/gpu_address.slangh")
 if(LFS_TENSOR_METAL)
     lfs_add_gpu_program(lfs_core image_warp_program
         SOURCE tensor/backend/vulkan/shaders/image_warp.slang COMPUTE imageWarp
@@ -333,10 +410,20 @@ if(LFS_TENSOR_METAL)
     target_link_libraries(lfs_core PRIVATE "-framework Metal" "-framework Foundation")
 endif()
 
+if(LFS_TENSOR_HIP)
+    add_subdirectory(tensor/backend/hip)
+    add_dependencies(lfs_core lfs_hip_runtime_build)
+    target_compile_definitions(lfs_core PUBLIC LFS_TENSOR_HIP=1)
+    target_compile_definitions(lfs_core PRIVATE "LFS_HIP_RUNTIME_DEFAULT_MODULE=\"${LFS_HIP_RUNTIME_LIBRARY}\"")
+endif()
+
 add_dependencies(lfs_core lfs_core_abi_stamp)
 target_include_directories(lfs_core BEFORE PRIVATE "${LFS_CORE_ABI_INCLUDE_DIR}")
 
 target_compile_definitions(lfs_core PRIVATE LFS_CORE_EXPORTS LFS_TENSOR_PRIVATE_ACCESS)
+if(LFS_HAS_CUDA)
+    target_compile_definitions(lfs_core PRIVATE LFS_MIN_SM=${LFS_RUNTIME_MIN_SM})
+endif()
 
 # Keep headless descriptors and the English UI catalogue identical, including
 # before the localisation manager is initialised.
@@ -438,6 +525,13 @@ target_link_libraries(lfs_core
 )
 # OpenMP for tensor multi-threaded operations
 find_package(OpenMP)
+if(MSVC AND LFS_HAS_CUDA)
+    # A complete CUDA+Vulkan build must start on machines without NVIDIA's
+    # driver DLL. Propagate delay loading to consumers using driver APIs too.
+    target_link_options(lfs_core PUBLIC "/DELAYLOAD:nvcuda.dll")
+    target_link_libraries(lfs_core PUBLIC delayimp)
+endif()
+
 if(OpenMP_CXX_FOUND)
     target_link_libraries(lfs_core PRIVATE OpenMP::OpenMP_CXX)
     message(STATUS "[ok] OpenMP support enabled for lfs_core")

@@ -8,14 +8,23 @@
 // that owns one joint-bounds row.
 
 // Per-primitive gradient helper row: mean2d (0, 1), conic (2..4), opacity
-// (5), color (6..8; replaced by the SH mean gradient), depth (9).
+// (5), color (6..8; replaced by the SH mean gradient), depth (9), and with
+// kFastBlendPeak the largest blend weight alpha * T over the view's pixels
+// (10, float bits raised by atomic max).
 constant constexpr uint kFastGradStride = 12u;
+constant constexpr uint kFastGradPeak = 10u;
 constant constexpr float kFastGradClamp = 1e4f;
 
 static float fast_clamp_grad(const float g) { return fmin(fmax(g, -kFastGradClamp), kFastGradClamp); }
 
 static bool fast_valid_instance_count(device const uint* counts, const uint capacity) {
     return counts[1] == 0u && counts[0] > 0u && counts[0] <= capacity;
+}
+
+// The instance count fits the capacity. An empty frame fits too: as in CUDA's
+// preprocess backward, its primitives still take their regularizer and Adam steps.
+static bool fast_instances_fit(device const uint* counts, const uint capacity) {
+    return counts[1] == 0u && counts[0] <= capacity;
 }
 
 struct FastClearGradParams {
@@ -41,6 +50,7 @@ struct FastBlendBackwardParams {
     device const uint* counts;
     device const uint2* ranges;
     device const uint* values;
+    device const uchar* coverage;
     device const FastMeanBox* mean_box;
     device const float4* conic_opacity;
     device const float4* color_depth;
@@ -59,6 +69,8 @@ struct FastBlendBackwardParams {
     device const float* error_map;
     device const float* edge_weight;
     device atomic_float* edge_score;
+    device atomic_float* impact_sum;
+    device atomic_uint* impact_peak; // non-negative float bits, so uint max is float max
     uint n_instances, n_primitives, width, height;
     uint grid_w, capacity, unused1, unused2;
 };
@@ -73,15 +85,16 @@ struct FastBackwardPixel {
     float grad_depth;
     float error;
     float edge_weight;
+    // Composite of everything behind the walk so far, starting at the background.
+    float3 behind;
+    // Contributors of the pixel in the forward; 0 outside the image, so the walk skips those pixels on it alone.
     uint last;
-    bool inside;
 };
 
 static FastBackwardPixel fast_backward_pixel(constant FastBlendBackwardParams& p, const uint2 pix, const bool inside,
                                              const uint final_index) {
     FastBackwardPixel s;
     s.pixel = float2(pix) + 0.5f;
-    s.inside = inside;
     s.grad_color = float3(0.0f);
     s.grad_normal = float3(0.0f);
     s.transmittance = 1.0f;
@@ -89,6 +102,7 @@ static FastBackwardPixel fast_backward_pixel(constant FastBlendBackwardParams& p
     s.grad_depth = 0.0f;
     s.error = 1.0f;
     s.edge_weight = 0.0f;
+    s.behind = float3(0.0f);
     s.last = 0u;
     if (!inside)
         return s;
@@ -96,9 +110,12 @@ static FastBackwardPixel fast_backward_pixel(constant FastBlendBackwardParams& p
     const uint pixel = p.width * pix.y + pix.x;
     s.last = p.n_contrib[pixel];
     s.transmittance = p.final_transmittance[final_index];
-    s.grad_color = float3(p.grad_image[pixel], p.grad_image[n_pixels + pixel], p.grad_image[2u * n_pixels + pixel]);
+    if (kFastImpactScore != 2u)
+        s.grad_color = float3(p.grad_image[pixel], p.grad_image[n_pixels + pixel], p.grad_image[2u * n_pixels + pixel]);
     // dL/dT of output = color + T * background; alpha = 1 - T.
     const float3 bg = fast_background(p.bg_color, p.bg_image, pixel, n_pixels);
+    if (kFastImpactScore != 0u)
+        s.behind = bg;
     float grad_alpha = -dot(s.grad_color, bg);
     if (p.grad_alpha != nullptr)
         grad_alpha += p.grad_alpha[pixel];
@@ -116,8 +133,7 @@ static FastBackwardPixel fast_backward_pixel(constant FastBlendBackwardParams& p
 }
 
 struct FastBlendAccum {
-    float2 mean;
-    float3 conic;
+    float3 column_sums;
     float opacity;
     float3 color;
     float depth;
@@ -125,13 +141,16 @@ struct FastBlendAccum {
     float densification_weight;
     float densification_error;
     float edge;
+    float impact_sum;
+    float impact_peak;
+    float blend_peak;
 };
 
 // One pixel's contribution of one splat, walking back to front.
 static bool fast_accumulate_pixel(thread FastBackwardPixel& s, thread FastBlendAccum& a, const uint tile_primitive,
                                   const float2 mean, const float4 conic_opacity, const float3 color,
                                   const float3 color_factor, const float depth, const float3 normal) {
-    if (!s.inside || tile_primitive >= s.last)
+    if (tile_primitive >= s.last)
         return false;
     const float2 d = mean - s.pixel;
     const float sigma_over_2 =
@@ -147,7 +166,21 @@ static bool fast_accumulate_pixel(thread FastBackwardPixel& s, thread FastBlendA
     const float one_minus_alpha = 1.0f - alpha;
     const float transmittance_before = s.transmittance / fmax(one_minus_alpha, 1e-4f);
     const float weight = transmittance_before * alpha;
+    if (kFastBlendPeak != 0u)
+        a.blend_peak = fmax(a.blend_peak, weight);
     a.edge += weight * s.edge_weight;
+    if (kFastImpactScore != 0u) {
+        // How much the pixel changes when this splat is removed.
+        const float3 difference = abs(color - s.behind);
+        const float removal_impact = weight * (difference.x + difference.y + difference.z);
+        a.impact_sum += kFastImpactScore == 2u ? weight * weight * dot(difference, difference) : removal_impact;
+        a.impact_peak = fmax(a.impact_peak, removal_impact);
+        s.behind = alpha * color + one_minus_alpha * s.behind;
+    }
+    if (kFastImpactScore == 2u) {
+        s.transmittance = transmittance_before;
+        return true;
+    }
     const float normal_dot = kFastNormalChannel != 0u ? dot(normal, s.grad_normal) : 0.0f;
     a.densification_weight += weight;
     a.densification_error += weight * s.error;
@@ -160,8 +193,7 @@ static bool fast_accumulate_pixel(thread FastBackwardPixel& s, thread FastBlendA
     if (kFastNormalChannel != 0u)
         a.normal += weight * s.grad_normal;
     const float helper = saturated ? 0.0f : -alpha * dL_dalpha;
-    a.conic += 0.5f * helper * float3(d.x * d.x, d.x * d.y, d.y * d.y);
-    a.mean += helper * float2(conic_opacity.x * d.x + conic_opacity.y * d.y, conic_opacity.y * d.x + conic_opacity.z * d.y);
+    a.column_sums += helper * float3(1.0f, d.y, d.y * d.y);
     s.grad_transmittance = dot(s.grad_color, alpha * color) + alpha * depth * s.grad_depth + alpha * normal_dot +
                            s.grad_transmittance * one_minus_alpha;
     s.transmittance = transmittance_before;
@@ -204,8 +236,8 @@ constant constexpr uint kFastBwdWarps = 2u;
 constant constexpr uint kFastBwdSubtiles = 8u / kFastBwdWarps;
 constant constexpr uint kFastBwdThreads = 32u * kFastBwdWarps;
 
-// Port of blend_backward_cu: reverse walk over [0, T_eff) with the exact
-// ellipse sub-tile cull; one atomic per splat per SIMD group.
+// Each SIMD group stages its own reverse walk using forward coverage; no
+// threadgroup barriers, and one atomic per splat per SIMD group.
 kernel void fast_blend_backward(constant FastBlendBackwardParams& p [[buffer(0)]],
                                 const uint tile_idx [[threadgroup_position_in_grid]],
                                 const uint rank [[thread_index_in_threadgroup]],
@@ -213,14 +245,12 @@ kernel void fast_blend_backward(constant FastBlendBackwardParams& p [[buffer(0)]
                                 const uint warp [[simdgroup_index_in_threadgroup]]) {
     if (!fast_valid_instance_count(p.counts, p.capacity))
         return;
-    threadgroup uint s_prim[kFastBlendThreads];
-    threadgroup float2 s_mean[kFastBlendThreads];
-    threadgroup ushort4 s_bbox[kFastBlendThreads];
-    threadgroup float4 s_conic[kFastBlendThreads];
-    threadgroup float4 s_color[kFastBlendThreads];
-    threadgroup float s_depth[kFastBlendThreads];
-    threadgroup float3 s_normal[kFastBlendThreads];
-    threadgroup uint s_max[kFastBwdWarps];
+    threadgroup uint s_prim[kFastBwdThreads];
+    threadgroup float2 s_mean[kFastBwdThreads];
+    threadgroup float4 s_conic[kFastBwdThreads];
+    threadgroup float4 s_color[kFastBwdThreads];
+    threadgroup float s_depth[kFastBwdThreads];
+    threadgroup float3 s_normal[kFastBwdThreads];
 
     const uint2 range = p.ranges[tile_idx];
     if (range.x >= range.y || range.y > p.n_instances)
@@ -229,119 +259,125 @@ kernel void fast_blend_backward(constant FastBlendBackwardParams& p [[buffer(0)]
 
     const uint2 origin = uint2(tile_idx % p.grid_w, tile_idx / p.grid_w) * kFastTileSize;
     const uint2 local = uint2(lane & 7u, lane >> 3);
-    uint2 sub[kFastBwdSubtiles];
     FastBackwardPixel px[kFastBwdSubtiles];
     uint last = 0u;
 #pragma unroll
     for (uint k = 0u; k < kFastBwdSubtiles; ++k) {
         const uint st = warp + kFastBwdWarps * k;
         const uint2 offset = uint2((st & 1u) * 8u, (st >> 1) * 4u);
-        sub[k] = origin + offset;
-        const uint2 pixel = sub[k] + local;
+        const uint2 pixel = origin + offset + local;
         const bool inside = pixel.x < p.width && pixel.y < p.height;
         px[k] = fast_backward_pixel(p, pixel, inside,
                                     tile_idx * kFastTilePixels + (offset.y + local.y) * kFastTileSize + offset.x + local.x);
         last = max(last, px[k].last);
     }
 
-    const uint warp_max = simd_max(last);
-    if (lane == 0u)
-        s_max[warp] = warp_max;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tile_max = 0u;
-    for (uint w = 0u; w < kFastBwdWarps; ++w)
-        tile_max = max(tile_max, s_max[w]);
-    const int t_eff = min(tile_n, int(tile_max));
-    if (t_eff <= 0)
-        return;
-    const int batch_size = t_eff <= 4 ? 32 : (t_eff <= 16 ? 64 : (t_eff <= 36 ? 96 : int(kFastBlendThreads)));
+    const int t_eff = min(tile_n, int(simd_max(last)));
     const bool edge = kFastEdgeWeight != 0u && p.edge_score != nullptr;
+    const uint warp_regions = (kFastBwdWarps == 2u ? 0x55u : 0x11u) << warp;
 
-    for (int batch_base = 0; batch_base < t_eff; batch_base += batch_size) {
-        const int n_batch = min(batch_size, t_eff - batch_base);
-        for (int slot = int(rank); slot < n_batch; slot += int(kFastBwdThreads)) {
-            const uint prim = p.values[range.x + uint(t_eff - (batch_base + slot) - 1)];
-            const bool valid = prim < p.n_primitives;
-            s_prim[slot] = valid ? prim : kFastInvalid;
-            if (valid) {
-                const FastMeanBox geom = p.mean_box[prim];
+    for (int end = t_eff; end > 0; end -= 32) {
+        const int entry = end - 1 - int(lane);
+        const uint coverage = entry >= 0 ? uint(p.coverage[range.x + uint(entry)]) : 0u;
+        bool staged = false;
+        if ((coverage & warp_regions) != 0u) {
+            const uint prim = p.values[range.x + uint(entry)];
+            if (prim < p.n_primitives) {
+                staged = true;
+                s_prim[rank] = prim;
                 const float4 cd = p.color_depth[prim];
-                s_mean[slot] = geom.mean;
-                s_bbox[slot] = geom.bbox;
-                s_conic[slot] = p.conic_opacity[prim];
-                // Clamped color; w holds which channels stayed below the upper clamp.
+                s_mean[rank] = p.mean_box[prim].mean;
+                s_conic[rank] = p.conic_opacity[prim];
+                // Clamped color; w holds which channels stayed below the upper clamp (bits 0-2) and the entry's
+                // sub-tile coverage (bits 8-15), so the walk keeps no ballot mask per sub-tile.
                 const uint factor_bits = (cd.x <= kFastMaxBlendColor ? 1u : 0u) |
                                          (cd.y <= kFastMaxBlendColor ? 2u : 0u) |
                                          (cd.z <= kFastMaxBlendColor ? 4u : 0u);
-                s_color[slot] = float4(fmin(fmax(cd.xyz, 0.0f), kFastMaxBlendColor), as_type<float>(factor_bits));
-                s_depth[slot] = cd.w;
+                s_color[rank] = float4(fmin(fmax(cd.xyz, 0.0f), kFastMaxBlendColor),
+                                       as_type<float>(factor_bits | (coverage << 8)));
+                s_depth[rank] = cd.w;
                 if (kFastNormalChannel != 0u)
-                    s_normal[slot] = p.normals[prim].xyz;
+                    s_normal[rank] = p.normals[prim].xyz;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint live = uint(static_cast<simd_vote::vote_t>(simd_ballot(staged)));
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        while (live != 0u) {
+            const uint bit = ctz(live);
+            live &= live - 1u;
+            const uint j = warp * 32u + bit;
+            const uint tile_primitive = uint(end - 1) - bit;
+            const uint prim = s_prim[j];
+            const float2 mean = s_mean[j];
+            const float4 co = s_conic[j];
+            const float4 c = s_color[j];
+            const uint bits = as_type<uint>(c.w);
+            const float3 factor = float3((bits & 1u) ? 1.0f : 0.0f, (bits & 2u) ? 1.0f : 0.0f, (bits & 4u) ? 1.0f : 0.0f);
+            const float depth = s_depth[j];
+            const float3 normal = kFastNormalChannel != 0u ? s_normal[j] : float3(0.0f);
 
-        for (int j_base = 0; j_base < n_batch; j_base += 32) {
-            const int j_test = j_base + int(lane);
-            uint mask[kFastBwdSubtiles];
-            uint live = 0u;
-            const bool testable = j_test < n_batch && s_prim[j_test] != kFastInvalid;
-            const ushort4 bb = testable ? s_bbox[j_test] : ushort4(0);
-            const float4 co_test = testable ? s_conic[j_test] : float4(0.0f);
-            const float2 mean_test = testable ? s_mean[j_test] : float2(0.0f);
-            const float power_test = log(co_test.w * kFastMinAlphaRcp);
+            FastBlendAccum a = {float3(0.0f), 0.0f, float3(0.0f), 0.0f, float3(0.0f), 0.0f, 0.0f, 0.0f,
+                               0.0f, 0.0f, 0.0f};
+            bool contributed = false;
 #pragma unroll
             for (uint k = 0u; k < kFastBwdSubtiles; ++k) {
-                const bool hit = testable && fast_bbox_hits(bb, sub[k]) &&
-                                 fast_overlaps_subtile(mean_test, co_test.xyz, co_test.w, power_test, float2(sub[k]));
-                mask[k] = uint(static_cast<simd_vote::vote_t>(simd_ballot(hit)));
-                live |= mask[k];
+                if ((bits >> (8u + warp + kFastBwdWarps * k)) & 1u)
+                    contributed |= fast_accumulate_pixel(px[k], a, tile_primitive, mean, co, c.xyz, factor, depth, normal);
             }
-            while (live != 0u) {
-                const uint bit = ctz(live);
-                live &= live - 1u;
-                const int j = j_base + int(bit);
-                const uint tile_primitive = uint(t_eff - (batch_base + j) - 1);
-                const uint prim = s_prim[j];
-                const float2 mean = s_mean[j];
-                const float4 co = s_conic[j];
-                const float4 c = s_color[j];
-                const uint bits = as_type<uint>(c.w);
-                const float3 factor = float3((bits & 1u) ? 1.0f : 0.0f, (bits & 2u) ? 1.0f : 0.0f, (bits & 4u) ? 1.0f : 0.0f);
-                const float depth = s_depth[j];
-                const float3 normal = kFastNormalChannel != 0u ? s_normal[j] : float3(0.0f);
-
-                FastBlendAccum a = {float2(0.0f), float3(0.0f), 0.0f, float3(0.0f), 0.0f, float3(0.0f), 0.0f, 0.0f, 0.0f};
-                bool contributed = false;
-#pragma unroll
-                for (uint k = 0u; k < kFastBwdSubtiles; ++k) {
-                    if ((mask[k] >> bit) & 1u)
-                        contributed |= fast_accumulate_pixel(px[k], a, tile_primitive, mean, co, c.xyz, factor, depth, normal);
+            // The rows share dx. Form mean/conic gradients once from H, Hy, Hyy.
+            const float3 sums = a.column_sums;
+            const float dx = mean.x - px[0].pixel.x;
+            const float h_dx = dx * sums.x;
+            const float2 grad_mean = float2(co.x * h_dx + co.y * sums.y, co.y * h_dx + co.z * sums.y);
+            const float3 grad_conic = 0.5f * float3(dx * h_dx, dx * sums.y, sums.z);
+            // A pixel that took part left its weight alpha * T in the peak, and that weight is positive: alpha is at
+            // least kFastMinAlpha, and T at least the pixel's final transmittance, which the forward leaves at
+            // 1e-4 * (1 - kFastMaxFragmentAlpha) or more. So with the peak kept, the peak tells whether any pixel
+            // took part, and the walk keeps no register for the flag.
+            if (!simd_any(kFastBlendPeak != 0u ? a.blend_peak > 0.0f : contributed))
+                continue;
+            if (kFastImpactScore != 0u) {
+                const float impact_sum = simd_sum(a.impact_sum);
+                const float impact_peak = simd_max(a.impact_peak);
+                if (lane == 0u) {
+                    if (impact_sum != 0.0f)
+                        fast_atomic_add(p.impact_sum + prim, impact_sum);
+                    if (kFastImpactScore != 2u && impact_peak > 0.0f)
+                        atomic_fetch_max_explicit(p.impact_peak + prim, as_type<uint>(impact_peak),
+                                                  memory_order_relaxed);
                 }
-                if (!simd_any(contributed))
-                    continue;
-                float v[16] = {a.mean.x, a.mean.y, a.conic.x, a.conic.y, a.conic.z, a.opacity,
-                               a.color.x, a.color.y, a.color.z, a.depth, a.normal.x, a.normal.y,
-                               a.normal.z, a.densification_weight, a.densification_error, a.edge};
-                const float total = fast_transpose_sum16(v, lane);
-                const uint component = (lane >> 1u) & 15u;
-                // Zero totals leave the +0-initialized accumulators unchanged.
-                if ((lane & 1u) == 0u && total != 0.0f) {
-                    if (component < 10u) {
-                        fast_atomic_add(p.grads + prim * kFastGradStride + component, fast_clamp_grad(total));
-                    } else if (component < 13u) {
-                        if (kFastNormalChannel != 0u)
-                            fast_atomic_add(p.normal_grads + prim * 4u + (component - 10u), fast_clamp_grad(total));
-                    } else if (component < 15u) {
-                        if (kFastDensification != 0u)
-                            fast_atomic_add(p.densification + (component - 13u) * p.n_primitives + prim, total);
-                    } else if (edge) {
-                        fast_atomic_add(p.edge_score + prim, total);
-                    }
+            }
+            if (kFastImpactScore == 2u)
+                continue;
+            float v[16] = {grad_mean.x, grad_mean.y, grad_conic.x, grad_conic.y, grad_conic.z, a.opacity,
+                           a.color.x, a.color.y, a.color.z, a.depth, a.normal.x, a.normal.y,
+                           a.normal.z, a.densification_weight, a.densification_error, a.edge};
+            const float total = fast_transpose_sum16(v, lane);
+            const uint component = (lane >> 1u) & 15u;
+            // Zero totals leave the +0-initialized accumulators unchanged.
+            if ((lane & 1u) == 0u && total != 0.0f) {
+                if (component < 10u) {
+                    fast_atomic_add(p.grads + ulong(prim) * kFastGradStride + component, fast_clamp_grad(total));
+                } else if (component < 13u) {
+                    if (kFastNormalChannel != 0u)
+                        fast_atomic_add(p.normal_grads + prim * 4u + (component - 10u), fast_clamp_grad(total));
+                } else if (component < 15u) {
+                    if (kFastDensification != 0u)
+                        fast_atomic_add(p.densification + (component - 13u) * p.n_primitives + prim, total);
+                } else if (edge) {
+                    fast_atomic_add(p.edge_score + prim, total);
                 }
+            }
+            // Lane 1 has no sum to add: it raises the peak in the row the sums go to.
+            if (kFastBlendPeak != 0u) {
+                const float peak = simd_max(a.blend_peak);
+                if (lane == 1u && peak > 0.0f)
+                    atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint*>(
+                                                  p.grads + ulong(prim) * kFastGradStride + kFastGradPeak),
+                                              as_type<uint>(peak), memory_order_relaxed);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -370,6 +406,7 @@ struct FastAdamGroup {
     device const uchar* frozen;
     device const uchar* crop;
     device const float* screen_share;
+    device float* gradient;
     int frozen_n, crop_n, screen_share_n;
     int joint_bits, value_bits, value_cells;
     int primitives, elements, attributes;
@@ -461,6 +498,12 @@ static void fast_adam_row(constant FastAdamGroup& g, thread const float* grads, 
 static void fast_adam_step(constant FastAdamGroup& g, thread const float* grads, const uint p, const uint row_elements,
                            const float step_scale, const float beta1, const float beta2, const float eps,
                            threadgroup float4* scratch, const FastLane t, const bool owner = true) {
+    if (g.gradient != nullptr) {
+        if (owner && p < uint(g.primitives))
+            for (uint i = 0; i < row_elements; ++i)
+                g.gradient[p * row_elements + i] += grads[i];
+        return;
+    }
     if (g.joint_bits == 16)
         fast_adam_row<16>(g, grads, p, row_elements, step_scale, beta1, beta2, eps, scratch, t, owner);
     else if (g.joint_bits == 8)
@@ -491,14 +534,14 @@ static float2 fast_slot_codes(const uint2 packed, const uint c) {
 }
 
 static float4 fast_shN_load(constant FastAdamGroup& g, const bool q16, const bool f16, const uint p, const uint k,
-                            const uint slot, const uint cells, const float2 vmm) {
+                            const ulong slot, const uint cells, const float2 vmm) {
     if (q16) {
-        device const ushort* codes = reinterpret_cast<device const ushort*>(g.param);
+        device const ushort* codes = sh_q16_cells(reinterpret_cast<device const ushort*>(g.param), p, cells);
         float4 v = float4(0.0f);
         for (uint c = 0; c < 4u; ++c) {
             const uint cell = k * 4u + c;
             if (cell < cells)
-                v[c] = sh_q16_decode(codes[sh_q16_index(p, cell, cells)], vmm.x, vmm.y);
+                v[c] = sh_q16_decode(codes[cell * kShReorder], vmm.x, vmm.y);
         }
         return v;
     }
@@ -532,12 +575,42 @@ constant constexpr uint kFastShParts = kShMaxSlots / kFastShSlotsPerThread;
 // the threadgroup must call it.
 static void fast_adam_shN(constant FastAdamGroup& g, const uint p, const uint part, const uint layout_rest,
                           const float3 grad_color, const float3 direction, const bool compute, const bool3 regularizer_allowed,
-                          const float sh_weight, device atomic_float* sh_loss, const uint primitives, const float beta1,
+                          const float sh_weight, thread float& sh_loss, const uint primitives, const float beta1,
                           const float beta2, const float eps, threadgroup float4* scratch, const FastLane t) {
     const bool q16 = kFastShStorage == kFastShQ16;
     const bool f16 = kFastShStorage == kFastShFloat16;
     const uint cells = q16 ? uint(g.value_cells) : 0u;
     const uint layout_slots = sh_float4_slots(layout_rest);
+    const ulong slot0 = sh_slot_start(p, layout_slots);
+    if (g.gradient != nullptr) {
+        if (p >= uint(g.primitives))
+            return;
+        float basis[15];
+        if (compute)
+            fast_sh_basis(direction, basis);
+        const float2 vmm = q16 ? g.value_bounds[t.block] : float2(0.0f);
+        for (uint j = 0; j < kFastShSlotsPerThread; ++j) {
+            const uint k = part * kFastShSlotsPerThread + j;
+            if (k >= layout_slots)
+                continue;
+            const ulong slot = slot0 + k * kShReorder;
+            float4 grad = fast_shN_slot_grad(k, compute, basis, grad_color);
+            if (sh_weight > 0.0f) {
+                const float4 values = fast_shN_load(g, q16, f16, p, k, slot, cells, vmm);
+                const float coefficient = sh_weight / (float(primitives) * float((kFastShBases - 1u) * 3u));
+                for (uint c = 0; c < 4u; ++c) {
+                    const uint attribute = k * 4u + c;
+                    if (attribute < (kFastShBases - 1u) * 3u) {
+                        if (regularizer_allowed[attribute % 3u])
+                            grad[c] += 2.0f * coefficient * values[c];
+                        sh_loss += coefficient * values[c] * values[c];
+                    }
+                }
+            }
+            reinterpret_cast<device float4*>(g.gradient)[slot] += grad;
+        }
+        return;
+    }
     const FastRowStep r = fast_row_step(g, p, 1.0f);
     const bool touch = r.touch && layout_slots > 0u && !(g.primitives > 0 && p >= uint(g.primitives));
     const uint active_slots = kFastShBases > 9u ? 12u : (kFastShBases > 4u ? 6u : 3u);
@@ -557,7 +630,7 @@ static void fast_adam_shN(constant FastAdamGroup& g, const uint p, const uint pa
         const uint k = part * kFastShSlotsPerThread + j;
         if (!touch || k >= layout_slots)
             continue;
-        const uint slot = sh_swizzled_index(p, k, layout_rest);
+        const ulong slot = slot0 + k * kShReorder;
         const bool active_slot = k < active_slots;
         float4 grad = fast_shN_slot_grad(k, compute && active_slot, basis, grad_color);
         float4 values = fast_shN_load(g, q16, f16, p, k, slot, cells, old_vmm);
@@ -569,8 +642,7 @@ static void fast_adam_shN(constant FastAdamGroup& g, const uint p, const uint pa
                 const float coefficient = sh_weight / (float(primitives) * float((kFastShBases - 1u) * 3u));
                 if (regularizer_allowed[attribute % 3u])
                     grad[c] += 2.0f * coefficient * value;
-                if (sh_loss != nullptr)
-                    atomic_fetch_add_explicit(sh_loss, coefficient * value * value, memory_order_relaxed);
+                sh_loss += coefficient * value * value;
             }
             const float2 us = fast_shN_moment(grad[c], fast_slot_codes(packed, c), old_mm, r.apply, active_slot,
                                               beta1, beta2, r.step, eps, g.bc2_sqrt_rcp, value);
@@ -604,12 +676,13 @@ static void fast_adam_shN(constant FastAdamGroup& g, const uint p, const uint pa
     if (!touch)
         return;
     const float2 inv = fast_inverse_ranges(mm);
+    device ushort* q16_codes = sh_q16_cells(reinterpret_cast<device ushort*>(g.param), p, cells);
 #pragma unroll
     for (uint j = 0; j < kFastShSlotsPerThread; ++j) {
         const uint k = part * kFastShSlotsPerThread + j;
         if (k >= layout_slots)
             continue;
-        const uint slot = sh_swizzled_index(p, k, layout_rest);
+        const ulong slot = slot0 + k * kShReorder;
         uint2 encoded = uint2(0u);
         for (uint c = 0; c < 4u; ++c) {
             const float2 q = JointCodec<8>::encode_codes(us_u[j][c], us_s[j][c], mm.x, mm.z, inv.x, inv.y);
@@ -619,8 +692,7 @@ static void fast_adam_shN(constant FastAdamGroup& g, const uint p, const uint pa
             else
                 encoded.y |= cell_bits;
             if (q16 && k * 4u + c < cells)
-                reinterpret_cast<device ushort*>(g.param)[sh_q16_index(p, k * 4u + c, cells)] =
-                    sh_q16_encode(updated[j][c], vmm.x, vmm.y);
+                q16_codes[(k * 4u + c) * kShReorder] = sh_q16_encode(updated[j][c], vmm.x, vmm.y);
         }
         reinterpret_cast<device uint2*>(g.packed)[slot] = encoded;
     }
@@ -707,7 +779,7 @@ kernel void fast_backward_sh(constant FastBackwardShParams& p [[buffer(0)]],
                              const uint simd_lane [[thread_index_in_simdgroup]],
                              const uint simd_group [[simdgroup_index_in_threadgroup]],
                              const uint simd_groups [[simdgroups_per_threadgroup]]) {
-    if (!fast_valid_instance_count(p.counts, p.capacity))
+    if (!fast_instances_fit(p.counts, p.capacity))
         return;
     threadgroup float4 scratch[32];
     const FastLane t = {lane, simd_lane, simd_group, simd_groups, group};
@@ -720,7 +792,7 @@ kernel void fast_backward_sh(constant FastBackwardShParams& p [[buffer(0)]],
     float3 direction = float3(0.0f);
     float3 mean_grad = float3(0.0f);
     if (visible) {
-        device const float* g = p.grads + idx * kFastGradStride;
+        device const float* g = p.grads + ulong(idx) * kFastGradStride;
         grad_color = float3(g[6], g[7], g[8]);
         // The blend clamps colour at zero. Below it, keep only the image
         // gradients that brighten the splat; the forward never saw the rest.
@@ -742,6 +814,7 @@ kernel void fast_backward_sh(constant FastBackwardShParams& p [[buffer(0)]],
         }
     }
     bool3 regularizer_allowed = bool3(false);
+    float dc_loss = 0.0f, sh_loss = 0.0f;
     if (idx < p.n && (p.dc_weight > 0.0f || p.sh_weight > 0.0f)) {
         const float3 colour = visible ? p.color_depth[idx].xyz
                                       : fast_sh_color(p.sh0_values, p.shN, p.sh_bounds,
@@ -752,26 +825,35 @@ kernel void fast_backward_sh(constant FastBackwardShParams& p [[buffer(0)]],
         if (part == 0u && p.sh0.param != nullptr) {
             device const float* dc = reinterpret_cast<device const float*>(p.sh0.param) + idx * 3u;
             const float limit = 0.5f / 0.28209479177387814f;
-            float loss = 0.0f;
             for (uint c = 0; c < 3u; ++c) {
                 const float delta = dc[c] > limit ? dc[c] - limit : (dc[c] < -limit ? dc[c] + limit : 0.0f);
                 if (regularizer_allowed[c])
                     sh0_grads[c] += (2.0f * p.dc_weight / 3.0f) * delta;
-                loss += (p.dc_weight / 3.0f) * delta * delta;
+                dc_loss += (p.dc_weight / (3.0f * float(p.n))) * delta * delta;
             }
-            if (p.dc_loss != nullptr && loss != 0.0f)
-                atomic_fetch_add_explicit(p.dc_loss, loss, memory_order_relaxed);
         }
     }
     // The mean gradient reads the rest coefficients before any part updates them,
     // and every part reads the color gradient before part 0 overwrites it.
     threadgroup_barrier(mem_flags::mem_device);
     fast_adam_step(p.sh0, sh0_grads, idx, 3u, 1.0f, p.beta1, p.beta2, p.eps, scratch, t, part == 0u);
-    if (kFastShBases > 1u && p.shN_adam.joint_bits == 8)
-        fast_adam_shN(p.shN_adam, idx, part, kFastShLayoutRest, grad_color, direction, visible, regularizer_allowed, p.sh_weight, p.sh_loss, p.n, p.beta1, p.beta2,
+    if (kFastShBases > 1u && (p.shN_adam.joint_bits == 8 || p.shN_adam.gradient != nullptr))
+        fast_adam_shN(p.shN_adam, idx, part, kFastShLayoutRest, grad_color, direction, visible, regularizer_allowed, p.sh_weight, sh_loss, p.n, p.beta1, p.beta2,
                       p.eps, scratch, t);
+    // The regularizer losses are only reported. One atomic per SIMD group: an add
+    // per coefficient into one address cost more than the regularizers themselves.
+    if (p.dc_loss != nullptr) {
+        const float total = simd_sum(dc_loss);
+        if (simd_lane == 0u && total != 0.0f)
+            atomic_fetch_add_explicit(p.dc_loss, total, memory_order_relaxed);
+    }
+    if (p.sh_loss != nullptr) {
+        const float total = simd_sum(sh_loss);
+        if (simd_lane == 0u && total != 0.0f)
+            atomic_fetch_add_explicit(p.sh_loss, total, memory_order_relaxed);
+    }
     if (visible && part == 0u) {
-        device float* g = p.grads + idx * kFastGradStride;
+        device float* g = p.grads + ulong(idx) * kFastGradStride;
         g[6] = mean_grad.x;
         g[7] = mean_grad.y;
         g[8] = mean_grad.z;
@@ -792,27 +874,34 @@ struct FastBackwardGeometryParams {
     device float* densification;
     device atomic_float* scale_loss;
     device atomic_float* opacity_loss;
-    device const float* sparsity_sigmoid;
-    device const float* sparsity_z;
-    device const float* sparsity_u;
     FastAdamGroup means_adam;
     FastAdamGroup rotation_adam;
     FastAdamGroup scaling_adam;
     FastAdamGroup opacity_adam;
     float beta1, beta2, eps;
-    float scale_reg_weight, flatten_reg_weight, opacity_reg_weight, sparsity_rho, sparsity_grad_loss;
+    float scale_reg_weight, flatten_reg_weight, opacity_reg_weight;
         float width, height, fx, fy;
     float clip_left, clip_right, clip_top, clip_bottom;
-    uint n, sparsity_n, capacity;
+    uint n, capacity;
     uint log_scale;
     device float* rendered_count;
     device atomic_float* erank_loss;
     device const uchar* mean_far;
     float scale_normalizer, erank_weight, mean_median;
     uint per_splat_mean_step;
+    // Optional [N] row raised to each splat's peak blend weight of the view (kFastBlendPeak).
+    device float* blend_peak;
+    // The scale, flatten and rank regularizers skip splats that did not contribute (needs kFastBlendPeak).
+    uint reg_rendered_only;
 };
 
 static float fast_sigmoid(const float x) { return 1.0f / (1.0f + exp(-x)); }
+
+static float fast_sigmoid_derivative_from_logit(const float x) {
+    const float e = exp(-fabs(x));
+    const float d = 1.0f + e;
+    return e / (d * d);
+}
 
 static float fast_scale_reg_grad(constant FastBackwardGeometryParams& p, const uint element) {
     constant FastAdamGroup& g = p.scaling_adam;
@@ -837,13 +926,8 @@ static float fast_opacity_extra_grad(constant FastBackwardGeometryParams& p, con
     constant FastAdamGroup& g = p.opacity_adam;
     float grad = 0.0f;
     if (p.opacity_reg_weight > 0.0f && g.elements > 0) {
-        const float opacity = fast_sigmoid(reinterpret_cast<device const float*>(g.param)[idx]);
-        grad += p.opacity_reg_weight * opacity * (1.0f - opacity) / float(g.elements);
-    }
-    if (p.sparsity_sigmoid != nullptr && p.sparsity_z != nullptr && p.sparsity_u != nullptr && idx < p.sparsity_n) {
-        const float opacity = p.sparsity_sigmoid[idx];
-        grad += p.sparsity_rho * (opacity - p.sparsity_z[idx] + p.sparsity_u[idx]) * opacity * (1.0f - opacity) *
-                p.sparsity_grad_loss;
+        const float derivative = fast_sigmoid_derivative_from_logit(reinterpret_cast<device const float*>(g.param)[idx]);
+        grad += p.opacity_reg_weight * derivative / float(g.elements);
     }
     return grad;
 }
@@ -868,7 +952,7 @@ kernel void fast_backward_geometry(constant FastBackwardGeometryParams& p [[buff
                                    const uint simd_lane [[thread_index_in_simdgroup]],
                                    const uint simd_group [[simdgroup_index_in_threadgroup]],
                                    const uint simd_groups [[simdgroups_per_threadgroup]]) {
-    if (!fast_valid_instance_count(p.counts, p.capacity))
+    if (!fast_instances_fit(p.counts, p.capacity))
         return;
     threadgroup float4 scratch[32];
     threadgroup float sum_scratch[32];
@@ -908,14 +992,24 @@ kernel void fast_backward_geometry(constant FastBackwardGeometryParams& p [[buff
     float scale_grads[3] = {0.0f, 0.0f, 0.0f};
     float opacity_grads[1] = {0.0f};
     const bool visible = in_range && p.n_touched[idx] > 0u;
+    // The blend's peak is positive exactly when the splat covered a pixel of the view, as
+    // CUDA's touched flag; only visible splats have a cleared row.
+    const float blend_peak =
+        kFastBlendPeak != 0u && visible ? p.grads[ulong(idx) * kFastGradStride + kFastGradPeak] : 0.0f;
+    const bool contributed = kFastBlendPeak != 0u ? blend_peak > 0.0f : visible;
+    const bool shape_reg = p.reg_rendered_only == 0u || contributed;
+    if (kFastBlendPeak != 0u && p.blend_peak != nullptr && blend_peak > 0.0f)
+        p.blend_peak[idx] = fmax(p.blend_peak[idx], blend_peak);
     if (in_range && !visible) {
         // Regularizers only; the other groups decay their moments.
-        for (uint i = 0; i < 3u; ++i)
-            scale_grads[i] = fast_scale_reg_grad(p, idx * 3u + i);
-        fast_flatten_reg_grads(p, idx * 3u, scale_grads);
+        if (shape_reg) {
+            for (uint i = 0; i < 3u; ++i)
+                scale_grads[i] = fast_scale_reg_grad(p, idx * 3u + i);
+            fast_flatten_reg_grads(p, idx * 3u, scale_grads);
+        }
         opacity_grads[0] = fast_opacity_extra_grad(p, idx);
     } else if (visible) {
-        device const float* g = p.grads + idx * kFastGradStride;
+        device const float* g = p.grads + ulong(idx) * kFastGradStride;
         const float3 mean3d = float3(p.means[idx]);
         const float4 w1 = p.view[0], w2 = p.view[1], w3 = p.view[2];
         const float depth = w3.x * mean3d.x + w3.y * mean3d.y + w3.z * mean3d.z + w3.w;
@@ -952,14 +1046,14 @@ kernel void fast_backward_geometry(constant FastBackwardGeometryParams& p [[buff
                                                   bc * dconic.x - (ac + bb) * dconic.y + ab * dconic.z,
                                                   2.0f * ab * dconic.y - bb * dconic.x - aa * dconic.z);
 
-        const float original_opacity = fast_sigmoid(p.opacities[idx]);
         float compensation = 1.0f;
         if (kFastMipFilter != 0u) {
             const float det_raw = raw_a * raw_c - raw_b * raw_b;
             compensation = det_raw > kFastMinDeterminant && determinant > kFastMinDeterminant ? sqrt(det_raw * det_rcp)
                                                                                               : 0.0f;
         }
-        opacity_grads[0] = g[5] * compensation * original_opacity * (1.0f - original_opacity) +
+        const float sigmoid_derivative = fast_sigmoid_derivative_from_logit(p.opacities[idx]);
+        opacity_grads[0] = g[5] * compensation * sigmoid_derivative +
                            fast_opacity_extra_grad(p, idx);
 
         const FastCov3 dcov3d = {
@@ -1008,9 +1102,10 @@ kernel void fast_backward_geometry(constant FastBackwardGeometryParams& p [[buff
                 2.0f * (col2.x * col2.y * dcov3d.m12 + col2.x * col2.z * dcov3d.m13 + col2.y * col2.z * dcov3d.m23));
         for (uint i = 0; i < 3u; ++i) {
             const float draw = raw_scale[i] < kFastMaxRawScale ? 2.0f * variance[i] * dvariance[i] : 0.0f;
-            scale_grads[i] = fast_clamp_grad(draw) + fast_scale_reg_grad(p, idx * 3u + i);
+            scale_grads[i] = fast_clamp_grad(draw) + (shape_reg ? fast_scale_reg_grad(p, idx * 3u + i) : 0.0f);
         }
-        fast_flatten_reg_grads(p, idx * 3u, scale_grads);
+        if (shape_reg)
+            fast_flatten_reg_grads(p, idx * 3u, scale_grads);
 
         // dL/dR, rows; rs = R diag(variance).
         const float3 rs0 = rot.r0 * variance, rs1 = rot.r1 * variance, rs2 = rot.r2 * variance;
@@ -1064,8 +1159,9 @@ kernel void fast_backward_geometry(constant FastBackwardGeometryParams& p [[buff
         const EffectiveRankPenalty penalty = effective_rank_penalty(raw.x, raw.y, raw.z);
         const float coefficient = p.erank_weight / float(p.n);
         erank_loss = coefficient * penalty.value;
-        for (uint axis = 0; axis < 3u; ++axis)
-            scale_grads[axis] += coefficient * penalty.gradient[axis];
+        if (shape_reg)
+            for (uint axis = 0; axis < 3u; ++axis)
+                scale_grads[axis] += coefficient * penalty.gradient[axis];
     }
     if (p.erank_loss != nullptr) {
         const float total = fast_block_sum(erank_loss, sum_scratch, t);

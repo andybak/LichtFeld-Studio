@@ -26,6 +26,9 @@ struct RoiParams {
     device const float* world_to_camera;
     device const float* camera_position;
     device float* output;
+    device const float* camera_rays;   // [H,W,3] or null: pinhole rays from the intrinsics
+    device const float* surface_depth; // [H,W] or null
+    device const float* surface_alpha; // [H,W] or null
     float4 world_to_cropbox[3];
     float3 crop_min;
     float3 crop_max;
@@ -33,6 +36,8 @@ struct RoiParams {
     int width, height;
     float outside_weight;
     uint inverse;
+    device const float* polygon;
+    uint polygon_count;
 };
 
 static float3 affine_point(constant float4* rows, const float3 point) {
@@ -69,19 +74,83 @@ static bool ray_hits_box(const float3 origin, const float3 direction, const floa
     return t_exit >= 0.0f;
 }
 
+static float2 polygonVertex(constant RoiParams& p, uint i) {
+    device const float* v = p.polygon;
+    return float2(v[2u * i], v[2u * i + 1u]);
+}
+static bool outlineContains(constant RoiParams& p, float2 q) {
+    bool inside = false;
+    float2 b = polygonVertex(p, p.polygon_count - 1u);
+    for (uint i = 0; i < p.polygon_count; ++i) {
+        float2 a = polygonVertex(p, i);
+        if ((a.y > q.y) != (b.y > q.y) && q.x < (b.x - a.x) * (q.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+        b = a;
+    }
+    return inside;
+}
+static float cross2(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }
+// The ray (t >= 0) clipped to the slab and the outline bounds must leave a segment that
+// touches the outline: an endpoint inside it, or a crossing with one of its edges.
+static bool rayHitsPrism(constant RoiParams& p, float3 origin, float3 direction) {
+    float enter = 0.0f, leave = 3.402823466e+38f;
+    for (uint axis = 0; axis < 3; ++axis) {
+        if (fabs(direction[axis]) < 1.0e-8f) {
+            if (origin[axis] < p.crop_min[axis] || origin[axis] > p.crop_max[axis]) return false;
+        } else {
+            float inverseDirection = 1.0f / direction[axis];
+            float a = (p.crop_min[axis] - origin[axis]) * inverseDirection;
+            float b = (p.crop_max[axis] - origin[axis]) * inverseDirection;
+            if (a > b) { float t = a; a = b; b = t; }
+            enter = max(enter, a); leave = min(leave, b);
+            if (leave < enter) return false;
+        }
+    }
+    if (leave == 3.402823466e+38f) leave = enter;
+    float2 p0 = origin.xy + enter * direction.xy, p1 = origin.xy + leave * direction.xy;
+    if (outlineContains(p, p0) || outlineContains(p, p1)) return true;
+    float2 d = p1 - p0;
+    float2 a = polygonVertex(p, p.polygon_count - 1u);
+    for (uint i = 0; i < p.polygon_count; ++i) {
+        float2 b = polygonVertex(p, i), e = b - a;
+        if (((cross2(d, a - p0) > 0.0f) != (cross2(d, b - p0) > 0.0f)) &&
+            ((cross2(e, p0 - a) > 0.0f) != (cross2(e, p1 - a) > 0.0f))) return true;
+        a = b;
+    }
+    return false;
+}
+
 kernel void training_image_roi(constant RoiParams& p [[buffer(0)]], uint index [[thread_position_in_grid]]) {
     if (index >= uint(p.width) * uint(p.height))
         return;
     const int x = int(index % uint(p.width));
     const int y = int(index / uint(p.width));
-    const float3 camera = float3((float(x) + 0.5f - p.cx) / p.fx, (float(y) + 0.5f - p.cy) / p.fy, 1.0f);
+    float3 camera = float3((float(x) + 0.5f - p.cx) / p.fx, (float(y) + 0.5f - p.cy) / p.fy, 1.0f);
+    if (p.camera_rays != nullptr) {
+        camera = float3(p.camera_rays[3u * index], p.camera_rays[3u * index + 1u], p.camera_rays[3u * index + 2u]);
+        // The lens has no ray for this pixel.
+        if (!all(isfinite(camera))) {
+            p.output[index] = p.inverse != 0 ? 1.0f : p.outside_weight;
+            return;
+        }
+    }
     device const float* m = p.world_to_camera;
     const float3 world = float3(m[0] * camera.x + m[4] * camera.y + m[8] * camera.z,
                                 m[1] * camera.x + m[5] * camera.y + m[9] * camera.z,
                                 m[2] * camera.x + m[6] * camera.y + m[10] * camera.z);
     const float3 origin = float3(p.camera_position[0], p.camera_position[1], p.camera_position[2]);
-    const bool hit = ray_hits_box(affine_point(p.world_to_cropbox, origin),
-                                  affine_direction(p.world_to_cropbox, world), p.crop_min, p.crop_max);
+    const float3 origin_in_box = affine_point(p.world_to_cropbox, origin);
+    const float3 direction_in_box = affine_direction(p.world_to_cropbox, world);
+    bool hit;
+    if (p.surface_depth != nullptr && p.surface_alpha != nullptr) {
+        // Below half coverage a pixel shows mostly background, so no surface in the box.
+        const float alpha = p.surface_alpha[index];
+        const float3 point = origin_in_box + (p.surface_depth[index] / alpha) * direction_in_box;
+        hit = alpha >= 0.5f && all(point >= p.crop_min) && all(point <= p.crop_max) &&
+              (p.polygon_count == 0u || outlineContains(p, point.xy));
+    } else {
+        hit = p.polygon_count != 0u ? rayHitsPrism(p, origin_in_box, direction_in_box)
+                                   : ray_hits_box(origin_in_box, direction_in_box, p.crop_min, p.crop_max);
+    }
     p.output[index] = (p.inverse != 0 ? !hit : hit) ? 1.0f : p.outside_weight;
 }
 
@@ -148,6 +217,7 @@ kernel void training_image_random_background(constant RandomBackgroundParams& p 
 struct CannyParams {
     device const void* input;
     device float* output;
+    device const float* mask;
     int height, width;
 };
 
@@ -192,8 +262,10 @@ kernel void training_image_canny(constant CannyParams& p [[buffer(0)]],
             const int yi = min(max(int(group.y) * kBlock + y - kHalo, 0), p.height - 1);
             const int xi = min(max(int(group.x) * kBlock + x - kHalo, 0), p.width - 1);
             const int i = yi * p.width + xi;
-            pixels[y][x] = 0.299f * canny_value(p, i) + 0.587f * canny_value(p, i + plane) +
-                           0.114f * canny_value(p, i + 2 * plane);
+            const bool keep = p.mask == nullptr || p.mask[i] > 0.0f;
+            pixels[y][x] = keep ? 0.299f * canny_value(p, i) + 0.587f * canny_value(p, i + plane) +
+                                      0.114f * canny_value(p, i + 2 * plane)
+                                : 0.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -243,8 +315,13 @@ kernel void training_image_canny(constant CannyParams& p [[buffer(0)]],
         if (magnitude < length(forward) || magnitude < length(backward))
             magnitude = 0.0f;
     }
-    if (y_id < p.height && x_id < p.width)
+    if (y_id < p.height && x_id < p.width) {
+        if (p.mask != nullptr && p.mask[y_id * p.width + x_id] <= 0.0f) {
+            p.output[y_id * p.width + x_id] = 0.0f;
+            return;
+        }
         p.output[y_id * p.width + x_id] = magnitude;
+    }
 }
 
 struct NormalizeScalarParams {

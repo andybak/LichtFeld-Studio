@@ -4,15 +4,20 @@
 // Metal backend conformance: every operation runs on Metal and on the CPU
 // reference or the Vulkan backend, and they must agree.
 
+#include "core/camera.hpp"
+#include "core/camera_views.hpp"
 #include "core/nn/ops.hpp"
 #include "core/rad_dequant_math.hpp"
 #include "core/sh_layout.hpp"
 #include "core/sh_value_quant.hpp"
+#include "core/splat_data.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor/backend/facade_trace.hpp"
 #include "core/tensor/backend/gpu_backend_ops.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_environment.hpp"
+#include "core/tensor_execution.hpp"
 #include "core/tensor_export.hpp"
 #include "core/tensor_filters.hpp"
 #include "core/tensor_fused.hpp"
@@ -24,16 +29,25 @@
 #include "core/tensor_sh.hpp"
 #include "core/tensor_spatial.hpp"
 #include "core/tensor_splat.hpp"
+#include "core/tensor_upload.hpp"
+#include "large_model_test_support.hpp"
 
+#include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <numbers>
+#include <numeric>
 #include <random>
 #include <set>
 #include <span>
@@ -99,6 +113,28 @@ namespace {
             ASSERT_EQ(gpu_backend_of(metal), GpuBackend::Metal);
             expect_close(metal, cpu, 0.0f, 0.0f);
         }
+    }
+
+    // A synchronous upload into storage that queued GPU work still uses stages its bytes instead of waiting for
+    // that work: it returns while the work runs, and the device sees the bytes after it.
+    TEST_F(TensorMetal, UploadIntoStorageInUseReturnsBeforeTheGpuFinishes) {
+        GpuBackendScope scope(GpuBackend::Metal);
+        constexpr size_t n = 2048;
+        Tensor product = Tensor::ones({n, n}, Device::GPU);
+        const Tensor identity = Tensor::eye(n, Device::GPU);
+        for (int i = 0; i < 40; ++i)
+            product = product.mm(identity);
+        Tensor destination = Tensor::empty({n}, Device::GPU);
+        destination.copy_from(product.slice(0, 0, 1).reshape({n})); // the queued work's last use of the destination
+        TensorFence queued(GpuBackend::Metal);
+        queued.record(TensorExecutionTarget::current());
+        if (queued.ready())
+            GTEST_SKIP() << "the GPU finished the queued work before the upload";
+        std::vector<float> values(n);
+        std::iota(values.begin(), values.end(), 0.0f);
+        destination.copy_from(Tensor::from_vector(values, {n}, Device::CPU));
+        EXPECT_FALSE(queued.ready()) << "the upload waited for the GPU";
+        EXPECT_EQ(destination.cpu().to_vector(), values);
     }
 
     TEST_F(TensorMetal, FactoriesMatchCpu) {
@@ -803,6 +839,29 @@ namespace {
         }
     }
 
+    // Concatenating tensors that queued GPU work still writes copies them on the queue after that work, without a
+    // host wait per input.
+    TEST_F(TensorMetal, CatOfInputsInUseReturnsBeforeTheGpuFinishes) {
+        GpuBackendScope scope(GpuBackend::Metal);
+        constexpr size_t n = 2048;
+        Tensor product = Tensor::ones({n, n}, Device::GPU);
+        const Tensor identity = Tensor::eye(n, Device::GPU);
+        for (int i = 0; i < 40; ++i)
+            product = product.mm(identity);
+        const Tensor first = product.slice(0, 0, 1).reshape({n}) * 2.0f;
+        const Tensor second = Tensor::full({n}, 3.0f, Device::GPU);
+        TensorFence queued(GpuBackend::Metal);
+        queued.record(TensorExecutionTarget::current());
+        if (queued.ready())
+            GTEST_SKIP() << "the GPU finished the queued work before the concatenation";
+        const Tensor joined = Tensor::cat({first, second, first}, 0);
+        EXPECT_FALSE(queued.ready()) << "cat waited for the GPU";
+        std::vector<float> expected(n, 2.0f);
+        expected.resize(2 * n, 3.0f);
+        expected.resize(3 * n, 2.0f);
+        EXPECT_EQ(joined.cpu().to_vector(), expected);
+    }
+
     std::vector<int> pseudo_indices(const size_t count, const size_t extent, const unsigned seed) {
         std::mt19937 generator(seed);
         std::uniform_int_distribution<int> distribution(0, static_cast<int>(extent) - 1);
@@ -1477,6 +1536,53 @@ namespace {
         }
     }
 
+    TEST_F(TensorMetal, PointRasterTintsSelection) {
+        const Tensor points = Tensor::from_vector({0.0f, 0.0f, -1.0f}, {1, 3}, Device::CPU);
+        const std::vector<float> color{0.2f, 0.4f, 0.6f};
+        const Tensor colors = Tensor::from_vector(color, {1, 3}, Device::CPU);
+        std::vector<float> table(258 * 4, 0.0f);
+        table[3 * 4 + 2] = 1.0f;
+        table[256 * 4 + 1] = 1.0f;
+        auto raster = raster_camera(33, 33);
+        raster.selection_colors = table;
+        for (const auto backend : {GpuBackend::Metal, GpuBackend::Vulkan}) {
+            if (!gpu_backend_available(backend))
+                continue;
+            SCOPED_TRACE(static_cast<int>(backend));
+            GpuBackendScope scope(backend);
+            const Tensor gpu_points = points.to(Device::GPU), gpu_colors = colors.to(Device::GPU);
+            const Tensor selection = Tensor::from_vector(std::vector<int>{3}, {1}, Device::GPU).to(DataType::UInt8);
+            const Tensor preview = Tensor::from_vector(std::vector<int>{1}, {1}, Device::GPU).to(DataType::Bool);
+            const auto render = [&](const Tensor* selected, const Tensor* previewed) {
+                return rasterize_points(gpu_points, gpu_colors, raster, nullptr, nullptr, nullptr, nullptr,
+                                        selected, previewed)
+                    .first.cpu()
+                    .to_vector();
+            };
+            const size_t plane = 33 * 33, center = 16 * 33 + 16;
+            const auto plain = render(nullptr, nullptr), selected = render(&selection, nullptr);
+            // Packed colors are rounded to the nearest 8-bit value.
+            constexpr float tolerance = 0.5f / 255.0f + 1.0e-6f;
+            for (size_t c = 0; c < 3; ++c) {
+                const float expected = color[c] + ((c == 2 ? 1.0f : 0.0f) - color[c]) * 0.75f;
+                EXPECT_NEAR(selected[c * plane + center], expected, tolerance);
+                EXPECT_NEAR(selected[c * plane + center + 2], expected, tolerance);
+                EXPECT_FLOAT_EQ(plain[c * plane + center + 2], raster.background[c]);
+            }
+            for (const bool additive : {true, false}) {
+                SCOPED_TRACE(additive);
+                raster.preview_additive = additive;
+                const auto previewed = render(nullptr, &preview);
+                for (size_t c = 0; c < 3; ++c) {
+                    const float expected = additive
+                                               ? color[c] + ((c == 1 ? 1.0f : 0.0f) - color[c]) * 0.9f
+                                               : color[c];
+                    EXPECT_NEAR(previewed[c * plane + center], expected, tolerance);
+                }
+            }
+        }
+    }
+
     TEST_F(TensorMetal, PointRasterMatchesVulkan) {
         if (!gpu_backend_available(GpuBackend::Vulkan))
             GTEST_SKIP() << "No Vulkan device";
@@ -1494,6 +1600,9 @@ namespace {
         const Tensor indices = Tensor::from_vector(index_values, {count}, Device::CPU);
         const Tensor visibility = Tensor::from_vector(std::vector<int>{1, 1, 0}, {3}, Device::CPU).to(DataType::UInt8);
         const Tensor deleted = random_tensor(count, 0.0f, 1.0f, 304) > 0.9f;
+        const Tensor selection = random_tensor(count, 0.0f, 3.99f, 305).to(DataType::UInt8);
+        const Tensor preview = random_tensor(count, 0.0f, 1.0f, 306) > 0.5f;
+        const auto selection_colors = random_tensor(258 * 4, 0.0f, 1.0f, 307).to_vector();
 
         std::vector<std::pair<std::string, PointRaster>> cases;
         cases.emplace_back("perspective", raster_camera(160, 120));
@@ -1520,6 +1629,11 @@ namespace {
         ellipsoid.crop_to_local = box.crop_to_local;
         ellipsoid.crop_min = {1.0f, 0.6f, 1.5f};
         cases.emplace_back("ellipsoid", ellipsoid);
+        auto overlay = box;
+        overlay.transparent_background = true;
+        overlay.selection_colors = selection_colors;
+        overlay.preview_additive = true;
+        cases.emplace_back("selection and preview", overlay);
 
         for (const auto& [name, raster] : cases) {
             for (const bool nodes : {false, true}) {
@@ -1528,9 +1642,13 @@ namespace {
                     GpuBackendScope scope(backend);
                     const Tensor gpu_transforms = transforms.to(Device::GPU), gpu_indices = indices.to(Device::GPU);
                     const Tensor gpu_visibility = visibility.to(Device::GPU), gpu_deleted = deleted.to(Device::GPU);
+                    const bool overlays = !raster.selection_colors.empty();
+                    const Tensor gpu_selection = overlays ? selection.to(Device::GPU) : Tensor{};
+                    const Tensor gpu_preview = overlays ? preview.to(Device::GPU) : Tensor{};
                     const auto [image, depth] = rasterize_points(
                         points.to(Device::GPU), colors.to(Device::GPU), raster, nodes ? &gpu_transforms : nullptr,
-                        nodes ? &gpu_indices : nullptr, nodes ? &gpu_visibility : nullptr, nodes ? &gpu_deleted : nullptr);
+                        nodes ? &gpu_indices : nullptr, nodes ? &gpu_visibility : nullptr, nodes ? &gpu_deleted : nullptr,
+                        overlays ? &gpu_selection : nullptr, overlays ? &gpu_preview : nullptr);
                     return std::pair{image.cpu().to_vector(), depth.cpu().to_vector()};
                 };
                 const auto [metal_image, metal_depth] = rasterize(GpuBackend::Metal);
@@ -1758,6 +1876,125 @@ namespace {
                             1.0e-6f, 1.0e-6f);
         expect_same_on_both([&] { return internal::resize_image_prior_tensor(normals.to(Device::GPU), 23, 97, true); },
                             1.0e-6f, 1.0e-6f);
+    }
+
+    struct ViewSource {
+        std::shared_ptr<Camera> camera;
+        float lens_limit;
+    };
+
+    // Panoramas of even and odd width, whose faces sample across the seam and both poles, and
+    // fisheye lenses whose side faces reach the image edge.
+    std::vector<ViewSource> view_sources() {
+        const auto camera = [](const CameraModelType model, const float focal, const int width, const int height,
+                               Tensor radial, Tensor tangential) {
+            return std::make_shared<Camera>(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), focal, focal,
+                                            width / 2.0f, height / 2.0f, std::move(radial), std::move(tangential), model,
+                                            "view.png", std::filesystem::path{}, std::filesystem::path{}, width, height, 0);
+        };
+        const float reach = 95.0f * std::numbers::pi_v<float> / 180.0f;
+        const auto coefficients = [](std::vector<float> values) {
+            const size_t count = values.size();
+            return Tensor::from_vector(std::move(values), {count}, Device::CPU);
+        };
+        return {{camera(CameraModelType::EQUIRECTANGULAR, 0.0f, 128, 64, {}, {}), 0.0f},
+                {camera(CameraModelType::EQUIRECTANGULAR, 0.0f, 127, 64, {}, {}), 0.0f},
+                {camera(CameraModelType::FISHEYE, 48.0f / reach, 96, 96, coefficients({0.02f, -0.003f, 0.0002f, 0.00001f}), {}),
+                 std::sqrt(2.0f) * reach},
+                {camera(CameraModelType::THIN_PRISM_FISHEYE, 48.0f / reach, 96, 96,
+                        coefficients({0.02f, -0.003f, 0.0002f, 0.00001f}), coefficients({0.008f, -0.005f, 0.003f, -0.006f})),
+                 std::sqrt(2.0f) * reach}};
+    }
+
+    // Equal NaN placement and finite values within `tolerance`.
+    void expect_view_warp(const Tensor& actual, const Tensor& expected, const float tolerance, const char* what) {
+        ASSERT_EQ(actual.shape(), expected.shape());
+        const auto a = actual.cpu().to_vector(), b = expected.cpu().to_vector();
+        float worst = 0.0f;
+        size_t nan_mismatches = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (std::isnan(a[i]) || std::isnan(b[i]))
+                nan_mismatches += std::isnan(a[i]) != std::isnan(b[i]);
+            else
+                worst = std::max(worst, std::abs(a[i] - b[i]));
+        }
+        EXPECT_EQ(nan_mismatches, 0u) << what;
+        EXPECT_LE(worst, tolerance) << what;
+    }
+
+    // The backend undistort entry follows Vulkan's: a camera view goes through the warp, because the
+    // ordinary resampler knows no view rotation and no panorama taps.
+    TEST_F(TensorMetal, ImageUndistortRoutesCameraViewsThroughTheWarp) {
+        const GpuBackendScope scope(GpuBackend::Metal);
+        unsigned seed = 880;
+        for (const auto& source : view_sources()) {
+            const auto views = plan_camera_views(*source.camera, source.lens_limit);
+            ASSERT_FALSE(views.empty());
+            for (const auto& view : views) {
+                const auto& p = view.params;
+                SCOPED_TRACE(::testing::Message() << "model " << int(p.model_type) << " width " << p.src_width << " view " << view.suffix);
+                ASSERT_TRUE(is_view(p));
+                const Tensor image = to_metal(random_tensor(size_t(3) * p.src_width * p.src_height, 0.0f, 1.0f, seed++)
+                                                  .reshape(TensorShape{3, size_t(p.src_height), size_t(p.src_width)}));
+                for (const bool mask : {false, true}) {
+                    const Tensor input = mask ? image.slice(0, 0, 1).squeeze(0).contiguous() : image;
+                    auto& ops = internal::backend_ops_for(input);
+                    const auto undistorted = ops.image_undistort(input, p, mask, {});
+                    const auto warped = ops.image_warp(input, p, mask ? 1 : 0, false, nullptr, {});
+                    ASSERT_EQ(undistorted.shape(), warped.shape());
+                    EXPECT_EQ(undistorted.cpu().to_vector(), warped.cpu().to_vector()) << "mask " << mask;
+                }
+            }
+        }
+    }
+
+    // Each source type and filter of the warp maps camera views like the host reference: Float32 and
+    // UInt8 images through the Lanczos filter, and masks, depths and normals through the area filter.
+    TEST_F(TensorMetal, CameraViewWarpsMatchTheHostReference) {
+        const GpuBackendScope scope(GpuBackend::Metal);
+        unsigned seed = 900;
+        for (const auto& source : view_sources()) {
+            const auto views = plan_camera_views(*source.camera, source.lens_limit);
+            ASSERT_FALSE(views.empty());
+            const size_t width = views.front().params.src_width, height = views.front().params.src_height;
+            const size_t plane = width * height;
+            const Tensor image = random_tensor(3 * plane, 0.0f, 1.0f, seed++).reshape(TensorShape{3, height, width});
+            std::vector<uint8_t> byte_values(3 * plane);
+            std::mt19937 generator(seed++);
+            for (auto& value : byte_values)
+                value = uint8_t(generator() % 256);
+            const Tensor bytes = Tensor::from_blob(byte_values.data(), {3, height, width}, Device::CPU, DataType::UInt8).clone();
+            // Invalid taps: zero, negative or NaN masks and depths, NaN normals. The area filter renormalizes
+            // over valid taps, so two invalid neighbours would make it jump across their shared edge, and a
+            // last-bit difference in a sample position could land on either side. Invalid pixels therefore
+            // stay isolated, also across the seam, and off the rows that the poles reflect into one another.
+            auto mask_values = random_tensor(plane, 0.05f, 1.0f, seed++).to_vector();
+            auto depth_values = random_tensor(plane, 0.5f, 3.0f, seed++).to_vector();
+            auto normal_values = random_tensor(3 * plane, -0.5f, 0.5f, seed++).to_vector();
+            const std::array invalid{0.0f, -0.25f, std::numeric_limits<float>::quiet_NaN()};
+            for (size_t y = 0; y < height; ++y)
+                for (size_t x = 0; x < width; ++x) {
+                    const size_t i = y * width + x;
+                    // Normals around +z keep their averages long, so normalizing them does not amplify rounding.
+                    normal_values[2 * plane + i] += 1.0f;
+                    if (x % 5 != 2 || y % 3 != 1)
+                        continue;
+                    mask_values[i] = depth_values[i] = invalid[(x / 5 + y / 3) % invalid.size()];
+                    normal_values[i] = std::numeric_limits<float>::quiet_NaN();
+                }
+            const Tensor mask = Tensor::from_vector(mask_values, {height, width}, Device::CPU);
+            const Tensor depth = Tensor::from_vector(depth_values, {height, width}, Device::CPU);
+            const Tensor normals = Tensor::from_vector(normal_values, {3, height, width}, Device::CPU);
+            for (const auto& view : views) {
+                const auto& p = view.params;
+                SCOPED_TRACE(::testing::Message() << "model " << int(p.model_type) << " width " << p.src_width << " view " << view.suffix);
+                expect_view_warp(undistort_image(to_metal(image), p, nullptr), undistort_image(image, p, nullptr), 2.0e-5f, "float");
+                expect_view_warp(undistort_image(to_metal(bytes), p, nullptr), undistort_image(bytes, p, nullptr), 2.0e-5f, "bytes");
+                expect_view_warp(undistort_mask_area(to_metal(mask), p, nullptr), undistort_mask_area(mask, p, nullptr), 2.0e-5f, "mask");
+                expect_view_warp(undistort_depth_area(to_metal(depth), p, nullptr), undistort_depth_area(depth, p, nullptr), 2.0e-5f, "depth");
+                expect_view_warp(undistort_normal_area(to_metal(normals), p, nullptr), undistort_normal_area(normals, p, nullptr), 2.0e-5f, "normal");
+            }
+        }
     }
 
     TEST_F(TensorMetal, ShCodecMatchesVulkan) {
@@ -2464,6 +2701,140 @@ namespace {
             EXPECT_EQ(mismatches, 0u) << "region " << region;
         }
         EXPECT_LT(rounded, 64u);
+    }
+
+    // Generic fills and copies move elements of 16, 4 or 1 bytes, by the alignment of their size and offsets: each
+    // width, at aligned and unaligned offsets, writes every byte.
+    TEST_F(TensorMetal, FillsAndCopiesOfEveryElementWidthWriteEveryByte) {
+        GpuBackendScope scope(GpuBackend::Metal);
+        // 1,000 floats move as 250 16-byte elements, 1,001 as 4-byte ones, 1,003 bytes one by one.
+        for (const auto& [count, dtype] : {std::pair{size_t{1000}, DataType::Float32},
+                                           std::pair{size_t{1001}, DataType::Float32},
+                                           std::pair{size_t{1003}, DataType::UInt8}}) {
+            SCOPED_TRACE(std::to_string(count) + (dtype == DataType::UInt8 ? " bytes" : " floats"));
+            const Tensor cpu = random_tensor(count, 0.0f, 200.0f, 3).to(dtype);
+            const Tensor metal = to_metal(cpu);
+            expect_close(metal.clone(), cpu, 0.0f, 0.0f);
+            expect_close(Tensor::zeros({count}, Device::GPU, dtype), Tensor::zeros({count}, Device::CPU, dtype), 0.0f, 0.0f);
+            expect_close(Tensor::full({count}, 7.0f, Device::GPU, dtype), Tensor::full({count}, 7.0f, Device::CPU, dtype),
+                         0.0f, 0.0f);
+            // One element in: 4-byte aligned for floats but not 16, unaligned for bytes.
+            Tensor shifted = Tensor::zeros({count}, Device::GPU, dtype);
+            shifted.slice(0, 1, count).copy_from(metal.slice(0, 0, count - 1));
+            Tensor expected = Tensor::zeros({count}, Device::CPU, dtype);
+            expected.slice(0, 1, count).copy_from(cpu.slice(0, 0, count - 1));
+            expect_close(shifted, expected, 0.0f, 0.0f);
+        }
+    }
+
+    // The host's float4 slot index of a primitive is 64-bit: at SH 3 a primitive has 12 slots of 32 lanes, so the
+    // index passes 2^32 at 357.9M primitives. Row 400M is checked without any memory.
+    TEST(ShLayout, SwizzledIndexStaysExactPastTheThirtyTwoBitWrap) {
+        constexpr std::size_t row = 400'000'000;
+        constexpr std::size_t expected = row / 32 * (12 * 32) + 11 * 32 + row % 32;
+        static_assert(expected > std::numeric_limits<std::uint32_t>::max());
+        EXPECT_EQ(lfs::core::sh_swizzled_index(row, 11, 15), expected);
+        EXPECT_EQ(lfs::core::sh_swizzled_index(row + 31, 0), (row + 31) / 32 * (12 * 32) + (row + 31) % 32);
+    }
+
+    // A GPU SH rotation goes in chunks of INT32_MAX / (15 * 3 * 7) = 6,817,408 rows at SH 3. The views of the third
+    // chunk start 2.45e9 bytes into the coefficients, which the expression launcher refused before. Runs on Metal and,
+    // where available, on Vulkan. Opt-in, about 8 GB per backend.
+    TEST_F(TensorMetal, ShRotationReachesRowsPastTwoGigabytesOfCoefficients) {
+        LFS_LARGE_MODEL_NEEDS(size_t{8'000'000'000});
+        constexpr size_t third_chunk = 2 * 6'817'408, n = third_chunk + 4096;
+        const std::array<size_t, 6> probes{0, 6'817'407, 6'817'408, third_chunk, third_chunk + 1, n - 1};
+        constexpr size_t probed = probes.size();
+        std::vector<float> values(probed * 45), rotations(probed * 4, 0.0f);
+        std::mt19937 random(4202);
+        std::uniform_real_distribution<float> coefficient(-0.4f, 0.4f);
+        for (float& value : values)
+            value = coefficient(random);
+        for (size_t p = 0; p < probed; ++p)
+            rotations[4 * p] = 1.0f;
+        const glm::mat4 rotation = glm::rotate(glm::mat4(1.0f), 0.7f, glm::normalize(glm::vec3(0.3f, -0.5f, 0.8f)));
+
+        // The probed rows alone, rotated on the CPU.
+        SplatData reference(3, Tensor::zeros({probed, 3}, Device::CPU), Tensor::zeros({probed, 1, 3}, Device::CPU),
+                            Tensor::from_vector(values, {probed, 15, 3}, Device::CPU),
+                            Tensor::zeros({probed, 3}, Device::CPU), Tensor::from_vector(rotations, {probed, 4}, Device::CPU),
+                            Tensor::zeros({probed, 1}, Device::CPU), 1.0f);
+        transform(reference, rotation);
+        const auto expected = reference.shN_canonical().cpu().contiguous();
+
+        for (const GpuBackend backend : {GpuBackend::Metal, GpuBackend::Vulkan}) {
+            if (!gpu_backend_available(backend))
+                continue;
+            SCOPED_TRACE(gpu_backend_name(backend));
+            GpuBackendScope scope(backend);
+            auto coefficients = Tensor::zeros({n, 15, 3}, Device::GPU);
+            for (size_t p = 0; p < probed; ++p)
+                coefficients.slice(0, probes[p], probes[p] + 1)
+                    .copy_from(Tensor::from_vector(std::vector<float>(values.begin() + p * 45, values.begin() + (p + 1) * 45),
+                                                   {1, 15, 3}, Device::CPU)
+                                   .to(Device::GPU));
+            const auto identity = Tensor::cat({Tensor::ones({n, 1}, Device::GPU), Tensor::zeros({n, 3}, Device::GPU)}, 1);
+            SplatData model(3, Tensor::zeros({n, 3}, Device::GPU), Tensor::zeros({n, 1, 3}, Device::GPU), coefficients,
+                            Tensor::zeros({n, 3}, Device::GPU), identity, Tensor::zeros({n, 1}, Device::GPU), 1.0f);
+            try {
+                transform(model, rotation);
+            } catch (const std::exception& error) {
+                ADD_FAILURE() << "the rotation threw: " << error.what();
+                continue;
+            }
+            const auto actual = model.shN_canonical();
+            for (size_t p = 0; p < probed; ++p) {
+                const auto row = actual.slice(0, probes[p], probes[p] + 1).cpu().contiguous();
+                for (size_t v = 0; v < 45; ++v)
+                    ASSERT_NEAR(row.ptr<float>()[v], expected.ptr<float>()[p * 45 + v], 2e-6)
+                        << "row " << probes[p] << " value " << v;
+            }
+        }
+    }
+
+    // A GEMM whose output passes 2^31 floats: C[i][j] = i for A[i] = (i, 0, 0, 0) and B all ones. Rows past 65,408 sit
+    // more than 2^31 elements into C, past what the tiles' int32 views could reach from the matrix start. Opt-in, 8.6 GB.
+    TEST_F(TensorMetal, GemmRowsPastInt32ElementsAreExact) {
+        constexpr size_t m = 65600, n = 32832, k = 4;
+        LFS_LARGE_MODEL_NEEDS(m * n * sizeof(float));
+        GpuBackendScope scope(GpuBackend::Metal);
+        std::vector<float> a(m * k, 0.0f);
+        for (size_t i = 0; i < m; ++i)
+            a[i * k] = static_cast<float>(i);
+        const Tensor product = Tensor::from_vector(a, {m, k}, Device::CPU).to(Device::GPU).mm(Tensor::ones({k, n}, Device::GPU));
+        for (const size_t first : {size_t{0}, size_t{65300}}) {
+            const auto rows = product.slice(0, first, first + 300).contiguous().cpu().to_vector();
+            for (size_t r = 0; r < 300; ++r)
+                for (size_t j = 0; j < n; j += 997)
+                    ASSERT_EQ(rows[r * n + j], static_cast<float>(first + r)) << "row " << first + r << " column " << j;
+        }
+    }
+
+    // MRNF's ray-depth state is [N, 6]: past 357,913,941 rows its elements pass INT32_MAX, while its rows do not.
+    // Row assignment there must reach the last rows. Opt-in, 8.6 GB.
+    TEST_F(TensorMetal, IndexPutRowsPastInt32ElementsReachTheLastRows) {
+        constexpr size_t n = 357'913'942 + 1024, width = 6;
+        LFS_LARGE_MODEL_NEEDS(n * width * sizeof(float));
+        GpuBackendScope scope(GpuBackend::Metal);
+        auto state = Tensor::zeros({n, width}, Device::GPU);
+        const std::vector<int> rows{0, 357'913'940, 357'913'941, 357'913'942, static_cast<int>(n - 1)};
+        std::vector<float> values(rows.size() * width);
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = static_cast<float>(i + 1);
+        state.index_put_(Tensor::from_vector(rows, {rows.size()}, Device::CPU).to(Device::GPU),
+                         Tensor::from_vector(values, {rows.size(), width}, Device::CPU).to(Device::GPU));
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const size_t row = static_cast<size_t>(rows[r]);
+            const auto written = state.slice(0, row, row + 1).cpu().to_vector();
+            for (size_t c = 0; c < width; ++c)
+                EXPECT_EQ(written[c], values[r * width + c]) << "row " << row << " column " << c;
+        }
+        // Rows next to the written ones stay zero.
+        for (const size_t row : {size_t{1}, size_t{357'913'939}, size_t{357'913'943}, n - 2}) {
+            const auto untouched = state.slice(0, row, row + 1).cpu().to_vector();
+            for (size_t c = 0; c < width; ++c)
+                EXPECT_EQ(untouched[c], 0.0f) << "row " << row << " column " << c;
+        }
     }
 
 } // namespace

@@ -5,6 +5,8 @@
 #pragma once
 #include "core/error_envelope.hpp"
 #include "core/event_bridge/event_bridge.hpp"
+#include "core/extracted_frame.hpp"
+#include "core/side_dock.hpp"
 #include "core/uuid.hpp"
 #include "geometry/bounding_box.hpp"
 #include <cstdint>
@@ -36,7 +38,8 @@ namespace lfs::core {
                               GALLERY_SOG = 10,
                               GALLERY_SSOG = 11,
                               GALLERY_SPZ = 12, // Internal local-node staging for gallery bundles.
-                              GLB = 13 };
+                              GLB = 13,
+                              COUNT = 14 }; // Keep last; the scene exporter registry must cover every format.
 
 // Event macro using shared event bridge (solves singleton duplication between exe and Python module)
 #define EVENT(Name, ...)                                   \
@@ -63,7 +66,9 @@ namespace lfs::core {
             EVENT(ResumeTraining, );
             EVENT(StopTraining, );
             EVENT(ResetTraining, );
-            EVENT(LoadFile, std::filesystem::path path; bool is_dataset; std::filesystem::path output_path = {}; std::filesystem::path init_path = {}; std::vector<std::filesystem::path> add_splat_paths = {}; std::vector<bool> add_splat_freeze = {}; float freeze_lr_scale = 0.0f; bool exclude_frozen_add_splats_from_export = false; std::string centralize_dataset = {}; std::optional<int> max_width = {}; std::optional<int> min_track_length = {}; bool apply_auto_crop = false; bool stop_training = false; bool discard_changes = false; bool replace = false; std::vector<std::filesystem::path> paths = {}; bool user_batch = false;);
+            // LoadFile::user_batch records a UI drop (one or more files), not
+            // a file count. Confirmation continuations retain this provenance.
+            EVENT(LoadFile, std::filesystem::path path; bool is_dataset; std::filesystem::path output_path = {}; std::filesystem::path init_path = {}; std::vector<std::filesystem::path> add_splat_paths = {}; std::vector<bool> add_splat_freeze = {}; float freeze_lr_scale = 0.0f; bool exclude_frozen_add_splats_from_export = false; std::string centralize_dataset = {}; std::optional<int> max_width = {}; std::optional<int> min_track_length = {}; bool apply_auto_crop = false; bool stop_training = false; bool discard_changes = false; bool replace = false; std::vector<std::filesystem::path> paths = {}; bool user_batch = false; std::string images_folder = {};);
             EVENT(PrepareGalleryProject, std::filesystem::path source_path; std::filesystem::path destination; ExportFormat payload_format = ExportFormat::GALLERY_SOG; std::string expected_commit_uuid;);
             EVENT(CreateSplatFromPhoto, std::filesystem::path path;);
             EVENT(LoadGalleryScene, std::vector<std::filesystem::path> paths; std::vector<std::string> names; std::vector<glm::mat4> transforms; std::vector<int> sh_degrees; std::string group_name; bool hidden = false;);
@@ -101,10 +106,18 @@ namespace lfs::core {
             EVENT(ForceExit, bool discard_autosave = false;);
             EVENT(SwitchToEditMode, );
             EVENT(ResetCamera, );
+            EVENT(SetVrActive, bool active;);
+            EVENT(RecenterVr, );
+            EVENT(DetectVr, );                 // look again for a headset connected after startup
+            EVENT(SnapTurnVr, int direction;); // -1 left, +1 right
+            EVENT(SetVrPreferences, bool enabled; float resolution_scale; float scene_units_per_meter; float move_speed; bool show_hands; bool persist;);
             EVENT(ShowWindow, std::string window_name; bool show;);
             EVENT(ExecuteConsole, std::string command;);
             EVENT(GoToCamView, int cam_id;);
             EVENT(OpenCameraPreview, int cam_id;);
+            EVENT(OpenImagePreview, std::vector<std::filesystem::path> paths; std::filesystem::path weights;
+                  std::vector<ExtractedFrame> frames{}; std::filesystem::path video{};
+                  std::filesystem::path output{}; Uuid run{};);
             EVENT(PrepareTrainingFromScene, );
             EVENT(AddPLY, std::filesystem::path path; std::string name;);
             EVENT(RemovePLY, std::string name; bool keep_children = false;);
@@ -123,13 +136,16 @@ namespace lfs::core {
             EVENT(AddGroupByParentId, std::string name; int32_t parent_id;); // -1 parent = root
             EVENT(DuplicateNode, std::string name;);                         // Duplicate node (and children if group)
             EVENT(DuplicateNodeById, int32_t node_id;);                      // Duplicate node (and children if group)
-            EVENT(MergeGroup, std::string name;);                            // Merge group children into single PLY
-            EVENT(MergeGroupById, int32_t node_id;);                         // Merge group children into single PLY
+            EVENT(MergeGroup, std::string name;);                            // Merge group children into a single model
+            EVENT(MergeGroupById, int32_t node_id;);                         // Merge group children into a single model
             EVENT(SetNodeLocked, std::string name; bool locked;);            // Lock/unlock node for editing
             EVENT(CropPLY, lfs::geometry::BoundingBox crop_box; bool inverse; int32_t target_node_id = -1;);
             EVENT(CropPLYEllipsoid, glm::mat4 world_transform; glm::vec3 radii; bool inverse; int32_t target_node_id = -1;);
+            // world_transform maps the polygon's local frame to data world space.
+            EVENT(CropPLYPolygon, glm::mat4 world_transform; std::vector<glm::vec2> vertices; float half_depth; bool inverse; int32_t target_node_id = -1;);
             EVENT(ApplyCropBox, );
             EVENT(ApplyEllipsoid, );
+            EVENT(ApplyCropPolygon, );
             EVENT(AddCropBox, std::string node_name;);       // Add cropbox to splat node
             EVENT(AddCropEllipsoid, std::string node_name;); // Add ellipsoid to splat node
             EVENT(ResetCropBox, );                           // Reset selected cropbox
@@ -166,7 +182,7 @@ namespace lfs::core {
             EVENT(SequencerPlayPause, );
             // Empty path opens the save dialog; a path set by a script exports straight
             // to it, since a modal dialog cannot be answered from an automation client.
-            EVENT(SequencerExportVideo, int width; int height; int framerate; int crf; std::string path = {}; bool include_provenance = true; std::string reconstruction_backend_id = "native"; std::string reconstruction_preset_id = "native"; std::string reconstruction_fallback = "abort";);
+            EVENT(SequencerExportVideo, int width; int height; int framerate; int crf; std::string path = {}; bool include_provenance = true; std::string reconstruction_backend_id = "native"; std::string reconstruction_preset_id = "native"; std::string reconstruction_fallback = "abort"; std::string codec = "h264"; std::string image_sequence_format = {}; bool transparent_images = false; std::string filename_pattern = "frame_%06d"; int first_frame_number = 0; bool overwrite_images = false; int framerate_denominator = 1; int camera_width = 0; int camera_height = 0; int framing = 0; bool image_sequence_metadata_sidecars = false;);
             EVENT(SequencerGoToKeyframe, size_t keyframe_index;);
             EVENT(SequencerSelectKeyframe, size_t keyframe_index;);
             EVENT(SequencerDeleteKeyframe, size_t keyframe_index;);
@@ -199,7 +215,7 @@ namespace lfs::core {
             EVENT(TrainingPaused, int iteration;);
             EVENT(TrainingResumed, int iteration;);
             EVENT(TrainingStartRejected, std::string error; std::optional<core::WireError> error_info;);
-            EVENT(TrainingCompleted, int iteration; float final_loss; float elapsed_seconds; bool success; bool user_stopped; std::optional<std::string> error; bool resource_exhausted = false; std::optional<core::WireError> error_info; bool suppress_notification = false;);
+            EVENT(TrainingCompleted, int iteration; float final_loss; float elapsed_seconds; bool success; bool user_stopped; std::optional<std::string> error; bool resource_exhausted = false; std::optional<core::WireError> error_info; bool suppress_notification = false; std::string error_message_key;);
             EVENT(TrainingStopped, int iteration; bool user_requested;);
 
             // Scene state
@@ -213,7 +229,7 @@ namespace lfs::core {
             EVENT(SceneReplacing, const Scene* scene;);
             EVENT(CombinedModelBuildReady, const Scene* scene;);
             EVENT(ModelUpdated, int iteration; size_t num_gaussians;);
-            EVENT(SceneChanged, uint32_t mutation_flags = 0;);
+            EVENT(SceneChanged, uint32_t mutation_flags = 0; bool document_changed = true;);
             EVENT(SelectionChanged, bool has_selection; int count;);
             // node_type stores core::NodeType as int.
             EVENT(PLYAdded, std::string name; Uuid uuid; size_t node_gaussians; size_t total_gaussians; bool is_visible; std::string parent_name; bool is_group; int node_type; bool from_history = false;);
@@ -331,6 +347,8 @@ namespace lfs::core {
             EVENT(SplitPositionChanged, float position;);
             EVENT(FocusTrainingPanel, );
             EVENT(ToggleUI, );
+            EVENT(ToggleSideDock, SideDock side;);
+            EVENT(RevealPanel, std::string id;);
             EVENT(ToggleFullscreen, );
             EVENT(ToggleVramHud, );
             EVENT(TogglePerfHudExpanded, );

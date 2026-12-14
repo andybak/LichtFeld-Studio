@@ -3,8 +3,9 @@
 #include "core/camera.hpp"
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/event_bridge/localization_manager.hpp"
-#include "core/event_bus.hpp"
 #include "core/events.hpp"
+#include "core/image_io.hpp"
+#include "core/native_fs.hpp"
 #include "core/point_cloud.hpp"
 #include "core/services.hpp"
 #include "gui/bounds_gizmo.hpp"
@@ -16,6 +17,7 @@
 #include "gui/line_renderer.hpp"
 #include "gui/line_renderer_overlays.hpp"
 #include "gui/panel_input_utils.hpp"
+#include "gui/rml_menu_bar.hpp"
 #include "gui/rml_modal_overlay.hpp"
 #include "gui/rml_sequencer_overlay.hpp"
 #include "gui/rmlui/elements/python_editor_element.hpp"
@@ -29,18 +31,23 @@
 #include "gui/scale_gizmo.hpp"
 #include "gui/scene_panel_native.hpp"
 #include "gui/translation_gizmo.hpp"
+#include "gui/ui_texture.hpp"
+#include "gui/viewport_gizmo_geometry.hpp"
 #include "input/frame_input_buffer.hpp"
 #include "input/input_controller.hpp"
 #include "input/key_codes.hpp"
 #include "licht_test_support.hpp"
+#include "media/video_frame_extractor.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
 #include "rendering/coordinate_conventions.hpp"
+#include "rendering/render_constants.hpp"
 #include "rendering/viewport_frame_desc.hpp"
 #include "sequencer/sequencer_controller.hpp"
 #include "test_view_targets.hpp"
 #include "tools/unified_tool_registry.hpp"
 #include "visualizer/app_store.hpp"
+#include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer_impl.hpp"
 #include "window/window_manager.hpp"
 #include <RmlUi/Core.h>
@@ -48,14 +55,28 @@
 #include <RmlUi/Core/Elements/ElementFormControlSelect.h>
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <future>
 #include <glm/gtc/type_ptr.hpp>
 #include <gtest/gtest.h>
+#include <limits>
 #include <set>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <cstdlib>
+#endif
+
+#ifndef _WIN32
+namespace lfs_test_lsp {
+    std::filesystem::path write_mock_lsp_server();
+}
+#endif
 
 namespace lfs::vis {
     namespace {
@@ -132,6 +153,7 @@ namespace lfs::vis {
                 Rml::RemoveContext(context_->GetName());
             context_ = nullptr;
             document_ = nullptr;
+            gui::guiFocusState().reset();
         }
 
         static inline NullRenderInterface* render_interface_ = nullptr;
@@ -512,6 +534,74 @@ namespace lfs::vis {
         EXPECT_EQ(editor.getText(), "£x");
         view->setEditor(nullptr);
     }
+
+    TEST_F(OrderedPointerReplayTest, ShaderDocumentRendersEditsAndUndoesWithoutPythonAnalysis) {
+        static Rml::ElementInstancerGeneric<gui::PythonEditorElement> instancer;
+        Rml::Factory::RegisterElementInstancer("python-editor", &instancer);
+        editor::PythonEditor editor;
+        editor.setDocumentKind(editor::DocumentKind::Shader);
+        editor.setText("import lfs;\n");
+        auto element = document_->CreateElement("python-editor");
+        auto* view = dynamic_cast<gui::PythonEditorElement*>(element.get());
+        ASSERT_NE(view, nullptr);
+        view->setEditor(&editor);
+        document_->AppendChild(std::move(element));
+        context_->Update();
+        ASSERT_TRUE(view->Focus());
+        gui::rml_input::processKeyboardEvent(*context_, {.kind = FrameInputEventKind::Text, .text = "x"});
+        editor.renderRml(*view, 200.0f, 80.0f, 14.0f);
+        EXPECT_FALSE(editor.pythonAnalysisActive());
+        EXPECT_FALSE(editor.hasActiveCompletion());
+        EXPECT_TRUE(editor.syntaxSymbols().empty());
+        const auto edited = editor.getText();
+        editor.setDocumentKind(editor::DocumentKind::Python);
+        editor.setDocumentKind(editor::DocumentKind::Shader);
+        EXPECT_EQ(editor.getText(), edited);
+        gui::rml_input::processKeyboardEvent(*context_, {.scancode = SDL_SCANCODE_Z, .modifiers = SDL_KMOD_CTRL});
+        EXPECT_EQ(editor.getText(), "import lfs;\n");
+        gui::rml_input::processKeyboardEvent(*context_, {.scancode = SDL_SCANCODE_SPACE, .modifiers = SDL_KMOD_CTRL});
+        editor.refreshSyntaxDiagnostics();
+        editor.renderRml(*view, 200.0f, 80.0f, 14.0f);
+        EXPECT_FALSE(editor.pythonAnalysisActive());
+        EXPECT_FALSE(editor.hasActiveCompletion());
+        view->setEditor(nullptr);
+    }
+
+    TEST_F(OrderedPointerReplayTest, DotOffersCompletionAfterThePanelConsumesTheEdit) {
+#ifdef _WIN32
+        GTEST_SKIP() << "Mock language server fixture is POSIX-only.";
+#else
+        const auto script = lfs_test_lsp::write_mock_lsp_server();
+        setenv("LFS_PYTHON_LSP", script.c_str(), 1);
+        setenv("LFS_PYTHON_LSP_WORKSPACE", (script.parent_path() / "workspace").c_str(), 1);
+        static Rml::ElementInstancerGeneric<gui::PythonEditorElement> instancer;
+        Rml::Factory::RegisterElementInstancer("python-editor", &instancer);
+        editor::PythonEditor editor;
+        auto element = document_->CreateElement("python-editor");
+        auto* view = dynamic_cast<gui::PythonEditorElement*>(element.get());
+        ASSERT_NE(view, nullptr);
+        view->setEditor(&editor);
+        document_->AppendChild(std::move(element));
+        context_->Update();
+        ASSERT_TRUE(view->Focus());
+        for (const char* piece : {"l", "f", "."})
+            gui::rml_input::processKeyboardEvent(*context_, {.kind = FrameInputEventKind::Text, .text = piece});
+        EXPECT_EQ(editor.getText(), "lf.");
+        // The docked console consumes the edit before the deferred Rml render.
+        EXPECT_TRUE(editor.consumeTextChanged());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!editor.hasActiveCompletion() && std::chrono::steady_clock::now() < deadline) {
+            editor.renderRml(*view, 200.0f, 80.0f, 14.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(editor.hasActiveCompletion());
+        editor.renderRml(*view, 200.0f, 80.0f, 14.0f);
+        EXPECT_TRUE(gui::guiFocusState().want_text_input);
+        view->setEditor(nullptr);
+        unsetenv("LFS_PYTHON_LSP");
+        unsetenv("LFS_PYTHON_LSP_WORKSPACE");
+#endif
+    }
 } // namespace lfs::vis
 
 namespace lfs::vis {
@@ -528,7 +618,6 @@ namespace lfs::vis {
             gui_ = viewer_->getGuiManager();
             if (!keepSceneHandlers()) {
                 lfs::event::EventBridge::instance().clear_all();
-                lfs::core::event::bus().clear_all();
             }
             window_->window_ = SDL_CreateWindow("Input dispatch", 400, 300, SDL_WINDOW_HIDDEN);
             ASSERT_NE(window_->window_, nullptr);
@@ -569,7 +658,15 @@ namespace lfs::vis {
         }
         void TearDown() override {
             manager().ui_renderer_ = nullptr;
+            // These entries exercise desktop input/stacking with real SDL windows,
+            // without a GPU renderer. Remove them before normal context teardown.
+            for (auto* context : desktop_contexts_) {
+                manager().context_windows_.erase(context);
+                manager().native_windows_.erase(context);
+            }
             gui::PanelRegistry::instance().unregister_panel("test.input_float");
+            for (const char* id : kPropertiesTabs)
+                gui::PanelRegistry::instance().unregister_panel(id);
             gui::cancelTranslationGizmoDrag();
             gui::cancelRotationGizmoDrag();
             gui::cancelScaleGizmoDrag();
@@ -584,6 +681,47 @@ namespace lfs::vis {
             gui::guiFocusState().reset();
         }
         gui::RmlUIManager& manager() { return gui_->rmlui_manager_; }
+        void setEventWatchActive(bool active) { window_->watching_event_ = active; }
+        bool hasDesktopHost(const Rml::Context* context) { return manager().native_windows_.contains(context); }
+        void failExternalGraphics(int& attempts) {
+            manager().native_windows_enabled_ = true;
+            manager().create_native_graphics_ = [&attempts]() -> std::unique_ptr<GraphicsContext> {
+                ++attempts;
+                return nullptr;
+            };
+        }
+        void setKeyboardContext(Rml::Context* context, bool external_enabled) {
+            manager().keyboard_context_ = context;
+            manager().native_windows_enabled_ = external_enabled;
+        }
+        void mapContextWindow(Rml::Context* context, SDL_Window* window) {
+            manager().context_windows_[context] = window;
+        }
+        std::vector<Rml::Context*> desktop_contexts_;
+        bool applyPin(SDL_Window* window, bool pinned) {
+            return manager().applyNativeWindowPin(window, pinned);
+        }
+        std::pair<Rml::Context*, SDL_Window*> attachDesktopContext(const char* name, const char* panel_id) {
+            auto* context = manager().createContext(name, 200, 100);
+            if (!context)
+                return {nullptr, nullptr};
+            auto* window = SDL_CreateWindow("Desktop pin regression", 200, 100, SDL_WINDOW_HIDDEN);
+            if (!window)
+                return {context, nullptr};
+            auto native = std::make_unique<gui::RmlUIManager::NativeWindow>();
+            native->window = window;
+            native->name = name;
+            native->graphics = createGraphicsContext();
+            native->graphics->setAuxiliaryWindow(true);
+            manager().native_windows_[context] = std::move(native);
+            mapContextWindow(context, window);
+            SDL_SetStringProperty(SDL_GetWindowProperties(window), "lfs.panel_id", panel_id);
+            desktop_contexts_.push_back(context);
+            return {context, window};
+        }
+        GraphicsContext* desktopGraphics(Rml::Context* context) {
+            return manager().native_windows_.at(context)->graphics.get();
+        }
         void attachInputHost(gui::RmlPanelHost& host, int width, int height, const char* markup) {
             // Input uses the real host and null geometry renderer, without a GPU frame.
             manager().ui_renderer_ = &input_renderer_;
@@ -597,38 +735,145 @@ namespace lfs::vis {
             host.last_fbo_w_ = width;
             host.last_fbo_h_ = height;
         }
-        void forwardHost(gui::RmlPanelHost& host, float x, float y) {
-            gui::PanelInputState input;
+        void forwardHost(gui::RmlPanelHost& host, float x, float y, gui::PanelInputState input = {}) {
             host.setInput(&input);
             host.forwardInput(x, y);
             host.setInput(nullptr);
         }
-        void registerInputFloat() {
+        void registerInputFloat(float x = 100.f, std::function<void()> suspend = {}) {
             class Panel final : public gui::IPanel {
+            public:
+                explicit Panel(std::function<void()> suspend) : suspend_(std::move(suspend)) {}
+                void suspendInput() override {
+                    if (suspend_)
+                        suspend_();
+                }
                 void draw(const gui::PanelDrawContext&) override {}
                 gui::PanelRenderCapabilities renderCapabilities() const override { return {.direct = true}; }
+
+            private:
+                std::function<void()> suspend_;
             };
             gui::PanelInfo info;
             info.id = "test.input_float";
             info.label = "Input float";
             info.space = gui::PanelSpace::Floating;
-            info.panel = std::make_shared<Panel>();
+            info.panel = std::make_shared<Panel>(std::move(suspend));
             ASSERT_TRUE(gui::PanelRegistry::instance().register_panel(std::move(info)));
             gui::PanelRegistry::instance().apply_project_state({{
                 .id = "test.input_float",
                 .space = gui::PanelSpace::Floating,
                 .enabled = true,
-                .float_x = 100.f,
+                .float_x = x,
                 .float_y = 60.f,
                 .float_user_height = 100.f,
                 .float_last_bounds_valid = true,
-                .float_last_x = 100.f,
+                .float_last_x = x,
                 .float_last_y = 60.f,
                 .float_last_w = 180.f,
                 .float_last_h = 100.f,
                 .float_auto_center = false,
             }});
-            ASSERT_TRUE(gui::PanelRegistry::instance().isPositionOverFloatingPanel(140, 100));
+            ASSERT_TRUE(gui::PanelRegistry::instance().isPositionOverFloatingPanel(x + 40, 100));
+        }
+        static constexpr std::array kPropertiesTabs{"test.tab_first", "test.tab_second", "test.tab_third",
+                                                    "test.tab_fourth"};
+        // Draws the default screen with four properties tabs, more than its short properties
+        // area shows, and returns that area. The last one is a closeable plugin tab.
+        screen::AreaId drawOverflowingPropertiesTabs() {
+            class Panel final : public gui::IPanel {
+                void draw(const gui::PanelDrawContext&) override {}
+                gui::PanelRenderCapabilities renderCapabilities() const override { return {.direct = true}; }
+            };
+            for (const char* id : kPropertiesTabs) {
+                gui::PanelInfo info;
+                info.id = id;
+                info.label = id;
+                info.space = gui::PanelSpace::MainPanelTab;
+                info.tab_closeable = std::string_view(id) == kPropertiesTabs.back();
+                info.panel = std::make_shared<Panel>();
+                EXPECT_TRUE(gui::PanelRegistry::instance().register_panel(std::move(info)));
+            }
+            gui_->screenHost().init({.screens = &viewer_->screens(), .rml = &manager(), .scene_manager = viewer_->getSceneManager()});
+            gui_->screenHost().layout({0.0f, 0.0f, 1000.0f, 300.0f}, 1.0f);
+            drawScreen();
+            drawScreen();
+            for (const auto& area : gui_->screenHost().areas())
+                if (area.editor == screen::editors::kProperties)
+                    return area.id;
+            return {};
+        }
+        void drawScreen(const gui::PanelInputState& input = {}) {
+            manager().beginFrameCursorTracking();
+            const gui::UIContext ui{.viewer = viewer_.get(), .editor = &viewer_->getEditorContext()};
+            gui_->screenHost().draw(ui, {.ui = &ui}, input, false, {});
+        }
+        Rml::ElementDocument* screenChrome() {
+            auto* const context = Rml::GetContext("screen_chrome");
+            return context ? context->GetDocument(0) : nullptr;
+        }
+        Rml::Element* tabStrip(const screen::AreaId area) {
+            auto* const rail = screenChrome()->GetElementById("tab-rail-" + std::to_string(area.value));
+            return rail ? rail->QuerySelector(".tab-strip") : nullptr;
+        }
+        Rml::Element* railTab(const std::string& id) { return screenChrome()->GetElementById("tab-" + id); }
+        // The centre of the part of `element` the strip shows (the chrome covers the window here).
+        glm::vec2 shownCentre(Rml::Element* const element, Rml::Element* const strip) {
+            const auto position = element->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto size = element->GetBox().GetSize(Rml::BoxArea::Border);
+            const float strip_top = strip->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+            const float top = std::max(position.y, strip_top);
+            const float bottom = std::min(position.y + size.y, strip_top + strip->GetClientHeight());
+            return {position.x + size.x * 0.5f, (top + bottom) * 0.5f};
+        }
+        // Whole in the strip, or down to its bottom when the tab is taller than the strip.
+        bool railShows(const screen::AreaId area, const std::string& id) {
+            auto* const strip = tabStrip(area);
+            auto* const tab = railTab(id);
+            const float top = tab->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+            const float bottom = top + tab->GetBox().GetSize(Rml::BoxArea::Border).y;
+            const float strip_top = strip->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+            const float strip_bottom = strip_top + strip->GetClientHeight();
+            return bottom <= strip_bottom + 0.5f && (top >= strip_top - 0.5f || bottom >= strip_bottom - 0.5f);
+        }
+        // A screen frame with the pointer at `at`. Native events sent after it reach the input
+        // handlers it registered.
+        void screenFrame(const glm::vec2 at, const float wheel = 0.0f) {
+            gui::PanelInputState input;
+            input.mouse_x = at.x;
+            input.mouse_y = at.y;
+            input.mouse_wheel = wheel;
+            manager().beginFrameCursorTracking();
+            gui_->screenHost().processInput(input, true);
+            const gui::UIContext ui{.viewer = viewer_.get(), .editor = &viewer_->getEditorContext()};
+            gui_->screenHost().draw(ui, {.ui = &ui}, input, false, {});
+        }
+        void clickScreen(const glm::vec2 at) {
+            screenFrame(at);
+            SDL_Event event{};
+            event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+            event.button.windowID = SDL_GetWindowID(window_->getWindow());
+            event.button.button = SDL_BUTTON_LEFT;
+            event.button.down = true;
+            event.button.x = at.x;
+            event.button.y = at.y;
+            (void)manager().dispatchInputEvent(event);
+            event.type = SDL_EVENT_MOUSE_BUTTON_UP;
+            event.button.down = false;
+            (void)manager().dispatchInputEvent(event);
+            screenFrame(at);
+        }
+        // Scrolls the wheel at `at`; the frame after it carries the wheel to the editors.
+        void wheelScreen(const glm::vec2 at, const float wheel) {
+            screenFrame(at);
+            SDL_Event event{};
+            event.type = SDL_EVENT_MOUSE_WHEEL;
+            event.wheel.windowID = SDL_GetWindowID(window_->getWindow());
+            event.wheel.mouse_x = at.x;
+            event.wheel.mouse_y = at.y;
+            event.wheel.y = wheel;
+            (void)manager().dispatchInputEvent(event);
+            screenFrame(at, wheel);
         }
         RenderInterface_VK input_renderer_;
         // GuiManager keeps these listeners alive until their Rml context is shut down.
@@ -1031,6 +1276,291 @@ namespace lfs::vis {
             }
         }
 
+        void exerciseCropToolGizmoEscape(const bool ellipsoid, const bool crop_tool = true) {
+            auto& sm = *viewer_->getSceneManager();
+            auto& scene = sm.getScene();
+            auto& gizmo = gui_->gizmo();
+            auto& camera = viewer_->getViewport().camera;
+            camera.t = {0.0f, 0.0f, 12.0f};
+            camera.pivot = {0.0f, 0.0f, 0.0f};
+            camera.R = rendering::makeVisualizerLookAtRotation(camera.t, camera.pivot);
+
+            const auto shape = ellipsoid ? "ellipsoid" : "box";
+            const auto parent = scene.addSplat(std::string("Escape crop parent ") + shape,
+                                               lfs::test::licht::make_splat(3));
+            ASSERT_NE(parent, core::NULL_NODE);
+            const auto volume = ellipsoid ? scene.addEllipsoid(std::string("Escape crop ") + shape, parent)
+                                          : scene.addCropBox(std::string("Escape crop ") + shape, parent);
+            ASSERT_NE(volume, core::NULL_NODE);
+            sm.changeContentType(SceneManager::ContentType::SplatFiles);
+            sm.selectNode(volume);
+            viewer_->getEditorContext().update(&sm, viewer_->getTrainerManager());
+            if (crop_tool) {
+                UnifiedToolRegistry::instance().setActiveTool("builtin.cropbox");
+                gizmo.setCropToolShape(shape);
+            } else {
+                viewer_->getEditorContext().setActiveTool(ToolType::Translate);
+                UnifiedToolRegistry::instance().setActiveTool("builtin.translate");
+            }
+            gizmo.setOperation(gui::GizmoOperation::Translate);
+            gizmo.setTransformSpace(TransformSpace::World);
+            const gui::UIContext ui{.viewer = viewer_.get(), .editor = &viewer_->getEditorContext()};
+            gizmo.updateToolState(ui, false);
+            controller_->setViewer(viewer_.get());
+            controller_->updateViewportBounds(0.0f, 0.0f, 400.0f, 300.0f);
+
+            const gui::ViewportLayout layout{.view = viewer_->activeView().id,
+                                             .pos = {0.0f, 0.0f},
+                                             .size = {400.0f, 300.0f}};
+            gui_->ui_hidden_ = true;
+            gui_->viewport_layout_ = layout;
+            auto& frame = frameInput();
+            frame.mouse_down[0] = frame.mouse_clicked[0] = frame.mouse_released[0] = false;
+            const auto render = [&] {
+                if (ellipsoid)
+                    gizmo.renderEllipsoidGizmo(ui, layout);
+                else
+                    gizmo.renderCropBoxGizmo(ui, layout);
+            };
+            bool found = false;
+            for (int y = 45; y <= 255 && !found; y += 3) {
+                for (int x = 45; x <= 355 && !found; x += 3) {
+                    frame.mouse_x = static_cast<float>(x);
+                    frame.mouse_y = static_cast<float>(y);
+                    gui::guiFocusState().want_capture_mouse = false;
+                    render();
+                    found = gui::isTranslationGizmoHovered();
+                }
+            }
+            ASSERT_TRUE(found) << "no crop " << shape << " translation handle found";
+
+            const glm::mat4 before_transform = scene.getNodeTransform(volume);
+            const auto before_box = scene.getNodeById(volume)->cropbox
+                                        ? std::optional{*scene.getNodeById(volume)->cropbox}
+                                        : std::nullopt;
+            const auto before_ellipsoid = scene.getNodeById(volume)->ellipsoid
+                                              ? std::optional{*scene.getNodeById(volume)->ellipsoid}
+                                              : std::nullopt;
+            op::undoHistory().clear();
+            const size_t undo_before = op::undoHistory().undoCount();
+            const glm::vec2 start(frame.mouse_x, frame.mouse_y);
+            controller_->handleMouseButton(static_cast<int>(input::AppMouseButton::LEFT), input::ACTION_PRESS,
+                                           start.x, start.y);
+            frame.mouse_down[0] = true;
+            frame.mouse_clicked[0] = true;
+            frame.mouse_released[0] = false;
+            render();
+            frame.mouse_clicked[0] = false;
+            frame.mouse_x = start.x + 24.0f;
+            frame.mouse_y = start.y + 12.0f;
+            render();
+            ASSERT_TRUE(gui::isTranslationGizmoActive());
+
+            controller_->handleKey(input::KEY_ESCAPE, input::ACTION_PRESS, input::KEYMOD_NONE);
+            controller_->handleMouseButton(static_cast<int>(input::AppMouseButton::LEFT), input::ACTION_RELEASE,
+                                           frame.mouse_x, frame.mouse_y);
+            frame.mouse_down[0] = false;
+            frame.mouse_released[0] = true;
+            render();
+            frame.mouse_released[0] = false;
+
+            EXPECT_TRUE(sameMatrixBits(before_transform, scene.getNodeTransform(volume)));
+            ASSERT_NE(scene.getNodeById(volume), nullptr);
+            if (ellipsoid) {
+                ASSERT_NE(scene.getNodeById(volume)->ellipsoid, nullptr);
+                EXPECT_EQ(scene.getNodeById(volume)->ellipsoid->radii, before_ellipsoid->radii);
+            } else {
+                ASSERT_NE(scene.getNodeById(volume)->cropbox, nullptr);
+                EXPECT_EQ(scene.getNodeById(volume)->cropbox->min, before_box->min);
+                EXPECT_EQ(scene.getNodeById(volume)->cropbox->max, before_box->max);
+            }
+            EXPECT_EQ(op::undoHistory().undoCount(), undo_before);
+            gizmo.deactivateAllTools();
+            op::undoHistory().clear();
+        }
+
+        void exerciseViewportGizmoEscape() {
+            auto& gizmo = gui_->gizmo();
+            auto& camera = viewer_->getViewport().camera;
+            camera.t = {0.0f, 0.0f, 12.0f};
+            camera.pivot = {0.0f, 0.0f, 0.0f};
+            camera.R = rendering::makeVisualizerLookAtRotation(camera.t, camera.pivot);
+            const glm::vec3 before_position = camera.t;
+            const glm::vec3 before_pivot = camera.pivot;
+            const glm::mat4 before_rotation(camera.R);
+            const gui::ViewportLayout layout{.view = viewer_->activeView().id,
+                                             .pos = {0.0f, 0.0f},
+                                             .size = {400.0f, 300.0f}};
+            gui_->ui_hidden_ = true;
+            gui_->viewport_layout_ = layout;
+            controller_->setViewer(viewer_.get());
+            controller_->updateViewportBounds(0.0f, 0.0f, 400.0f, 300.0f);
+            auto& frame = frameInput();
+            frame.mouse_down[0] = frame.mouse_clicked[0] = frame.mouse_released[0] = false;
+            gui::guiFocusState().want_capture_mouse = false;
+
+            bool found = false;
+            for (int y = 12; y < 118 && !found; y += 2) {
+                for (int x = 280; x < 398 && !found; x += 2) {
+                    camera.t = before_position;
+                    camera.pivot = before_pivot;
+                    camera.R = glm::mat3(before_rotation);
+                    frame.mouse_x = static_cast<float>(x);
+                    frame.mouse_y = static_cast<float>(y);
+                    frame.mouse_down[0] = frame.mouse_clicked[0] = true;
+                    gizmo.renderViewportGizmo(layout);
+                    found = gizmo.viewportGizmoDragView() != lfs::vis::kNoView;
+                    frame.mouse_down[0] = frame.mouse_clicked[0] = false;
+                    if (!found)
+                        gizmo.renderViewportGizmo(layout);
+                }
+            }
+            ASSERT_TRUE(found) << "no empty area of the viewport orientation gizmo found";
+
+            op::undoHistory().clear();
+            const size_t undo_before = op::undoHistory().undoCount();
+            frame.mouse_x += 18.0f;
+            frame.mouse_y += 11.0f;
+            frame.mouse_dx = 18.0f;
+            frame.mouse_dy = 11.0f;
+            frame.mouse_down[0] = true;
+            gizmo.renderViewportGizmo(layout);
+            frame.mouse_dx = frame.mouse_dy = 0.0f;
+            EXPECT_FALSE(sameMatrixBits(before_rotation, glm::mat4(camera.R)));
+
+            controller_->handleKey(input::KEY_ESCAPE, input::ACTION_PRESS, input::KEYMOD_NONE);
+            controller_->handleMouseButton(static_cast<int>(input::AppMouseButton::LEFT), input::ACTION_RELEASE,
+                                           frame.mouse_x, frame.mouse_y);
+            frame.mouse_down[0] = false;
+            frame.mouse_released[0] = true;
+            gizmo.renderViewportGizmo(layout);
+            frame.mouse_released[0] = false;
+
+            EXPECT_TRUE(sameMatrixBits(before_rotation, glm::mat4(camera.R)));
+            EXPECT_EQ(camera.t, before_position);
+            EXPECT_EQ(camera.pivot, before_pivot);
+            EXPECT_EQ(op::undoHistory().undoCount(), undo_before);
+            EXPECT_EQ(gizmo.viewportGizmoDragView(), lfs::vis::kNoView);
+        }
+
+        // The axis widget as drawn for the 400x300 test viewport, looking down -Z.
+        gui::ViewportGizmoLayout prepareViewportGizmo() {
+            auto& camera = viewer_->getViewport().camera;
+            camera.t = {0.0f, 0.0f, 12.0f};
+            camera.pivot = {0.0f, 0.0f, 0.0f};
+            camera.R = rendering::makeVisualizerLookAtRotation(camera.t, camera.pivot);
+            setGizmoViewportLayout({.view = viewer_->activeView().id, .pos = {0.0f, 0.0f}, .size = {400.0f, 300.0f}});
+            controller_->setViewer(viewer_.get());
+            controller_->updateViewportBounds(0.0f, 0.0f, 400.0f, 300.0f);
+            auto& frame = frameInput();
+            frame.mouse_down[0] = frame.mouse_clicked[0] = frame.mouse_released[0] = false;
+            frame.mouse_dx = frame.mouse_dy = 0.0f;
+            gui::guiFocusState().want_capture_mouse = false;
+            return *gui::buildViewportGizmoLayout(viewer_->getViewport().getRotationMatrix(), {0.0f, 0.0f},
+                                                  {400.0f, 300.0f}, 1.0f);
+        }
+
+        void pressViewportGizmo(const gui::ViewportLayout& layout, const glm::vec2& point) {
+            auto& frame = frameInput();
+            frame.mouse_x = point.x;
+            frame.mouse_y = point.y;
+            frame.mouse_down[0] = frame.mouse_clicked[0] = true;
+            gui_->gizmo().renderViewportGizmo(layout);
+            frame.mouse_clicked[0] = false;
+        }
+
+        // A point on the sphere outside every marker.
+        static glm::vec2 viewportGizmoSpherePoint(const gui::ViewportGizmoLayout& gizmo_layout) {
+            for (float y = gizmo_layout.top_left.y; y < gizmo_layout.top_left.y + gizmo_layout.size; y += 2.0f)
+                for (float x = gizmo_layout.top_left.x; x < gizmo_layout.top_left.x + gizmo_layout.size; x += 2.0f)
+                    if (gizmo_layout.discContains({x, y}) && gui::hitTestViewportGizmoMarkers(gizmo_layout.markers, {x, y}) < 0)
+                        return {x, y};
+            ADD_FAILURE() << "no free point on the axis widget sphere";
+            return gizmo_layout.center;
+        }
+
+        void exerciseViewportGizmoEdgeDrag() {
+            auto& gizmo = gui_->gizmo();
+            auto& camera = viewer_->getViewport().camera;
+            const auto gizmo_layout = prepareViewportGizmo();
+            const gui::ViewportLayout layout{.view = viewer_->activeView().id, .pos = {0.0f, 0.0f}, .size = {400.0f, 300.0f}};
+            auto& frame = frameInput();
+            pressViewportGizmo(layout, viewportGizmoSpherePoint(gizmo_layout));
+            ASSERT_TRUE(gizmo.isViewportGizmoDragging());
+
+            // At the window edge SDL clamps the position, so only relative motion moves on.
+            // Panels claiming the pointer must not stall the drag either.
+            for (const bool ui_wants_mouse : {false, true}) {
+                gui::guiFocusState().want_capture_mouse = ui_wants_mouse;
+                const glm::mat4 before(camera.R);
+                frame.mouse_dx = 25.0f;
+                gizmo.renderViewportGizmo(layout);
+                EXPECT_FALSE(sameMatrixBits(before, glm::mat4(camera.R))) << ui_wants_mouse;
+            }
+            frame.mouse_dx = 0.0f;
+            frame.mouse_down[0] = false;
+            gizmo.renderViewportGizmo(layout);
+            EXPECT_FALSE(gizmo.isViewportGizmoDragging());
+            gui::guiFocusState().want_capture_mouse = false;
+        }
+
+        void exerciseViewportGizmoMarkerPress() {
+            auto& gizmo = gui_->gizmo();
+            auto& camera = viewer_->getViewport().camera;
+            const auto gizmo_layout = prepareViewportGizmo();
+            const glm::vec2 x_marker = gizmo_layout.markers[0].screen_pos;
+            ASSERT_EQ(gui::hitTestViewportGizmoMarkers(gizmo_layout.markers, x_marker), 0);
+            const glm::mat4 before(camera.R);
+            auto x_view = camera;
+            x_view.setAxisAlignedView(0, false);
+            const gui::ViewportLayout layout{.view = viewer_->activeView().id, .pos = {0.0f, 0.0f}, .size = {400.0f, 300.0f}};
+            auto& frame = frameInput();
+
+            // A click views along the axis on release.
+            pressViewportGizmo(layout, x_marker);
+            EXPECT_TRUE(sameMatrixBits(before, glm::mat4(camera.R)));
+            frame.mouse_down[0] = false;
+            gizmo.renderViewportGizmo(layout);
+            EXPECT_TRUE(sameMatrixBits(glm::mat4(x_view.R), glm::mat4(camera.R)));
+
+            // Pressing a marker and moving orbits like the sphere.
+            prepareViewportGizmo();
+            pressViewportGizmo(layout, x_marker);
+            frame.mouse_x += 12.0f;
+            frame.mouse_dx = 12.0f;
+            gizmo.renderViewportGizmo(layout);
+            frame.mouse_dx = 0.0f;
+            EXPECT_TRUE(gizmo.isViewportGizmoDragging());
+            EXPECT_FALSE(sameMatrixBits(before, glm::mat4(camera.R)));
+            EXPECT_FALSE(sameMatrixBits(glm::mat4(x_view.R), glm::mat4(camera.R)));
+            frame.mouse_down[0] = false;
+            gizmo.renderViewportGizmo(layout);
+            EXPECT_FALSE(gizmo.isViewportGizmoDragging());
+        }
+
+        // Each change of what the widget shows under the pointer wakes one frame.
+        void exerciseViewportGizmoHoverDemand() {
+            prepareViewportGizmo();
+            // Hover wakes frames only with the UI shown, where the view's rect comes from the area layout.
+            setGizmoViewportLayout({.view = viewer_->activeView().id, .pos = {0.0f, 0.0f}, .size = {400.0f, 300.0f}}, false);
+            gui_->screenHost().init({.screens = &viewer_->screens(), .rml = &manager(), .scene_manager = viewer_->getSceneManager()});
+            gui_->screenHost().layout({0.0f, 0.0f, 400.0f, 300.0f}, 1.0f);
+            const auto view = viewer_->activeView();
+            ASSERT_TRUE(view.valid());
+            const auto gizmo_layout = *gui::buildViewportGizmoLayout(view.viewport->getRotationMatrix(), view.pos, view.size, 1.0f);
+            auto& gizmo = gui_->gizmo();
+            const glm::vec2 away(200.0f, 200.0f);
+            context_->ProcessMouseMove(static_cast<int>(away.x), static_cast<int>(away.y), 0);
+            gui_->drawn_viewport_gizmo_hover_ = gizmo.viewportGizmoHover(away.x, away.y);
+            ASSERT_FALSE(gui_->passiveMouseMoveNeedsRender(away.x, away.y));
+            for (const glm::vec2 point : {viewportGizmoSpherePoint(gizmo_layout), gizmo_layout.markers[0].screen_pos, away}) {
+                context_->ProcessMouseMove(static_cast<int>(point.x), static_cast<int>(point.y), 0);
+                EXPECT_TRUE(gui_->passiveMouseMoveNeedsRender(point.x, point.y)) << point.x << "," << point.y;
+                gui_->drawn_viewport_gizmo_hover_ = gizmo.viewportGizmoHover(point.x, point.y);
+                EXPECT_FALSE(gui_->passiveMouseMoveNeedsRender(point.x, point.y)) << point.x << "," << point.y;
+            }
+        }
+
         Viewport viewport_{400, 300};
         TestViewTargets view_targets_{viewport_};
         std::unique_ptr<VisualizerImpl> viewer_;
@@ -1043,6 +1573,430 @@ namespace lfs::vis {
         uint64_t timestamp_ = 0;
         gui::rml_input::TextInputEscapeRevertController revert_;
     };
+
+    TEST_F(WindowInputDispatchTest, GamepadDiscoveryLifetimeFollowsVisibleDiagnostics) {
+        window_->setInputController(nullptr);
+        EXPECT_FALSE(window_->gamepads().snapshot().available);
+        window_->setGamepadDiagnosticsActive(true);
+        ASSERT_TRUE(window_->gamepads().snapshot().available);
+        window_->pollEvents();
+        EXPECT_TRUE(window_->gamepads().snapshot().available);
+        window_->setGamepadDiagnosticsActive(false);
+        EXPECT_FALSE(window_->gamepads().snapshot().available);
+        window_->pollEvents();
+        EXPECT_FALSE(window_->gamepads().snapshot().available);
+    }
+
+    TEST_F(WindowInputDispatchTest, GamepadHandleChangesWaitUntilTheEventWatchReturns) {
+        window_->setInputController(nullptr);
+        setEventWatchActive(true);
+        window_->setGamepadDiagnosticsActive(true);
+        EXPECT_FALSE(window_->gamepads().snapshot().available);
+        setEventWatchActive(false);
+        window_->pollEvents();
+        ASSERT_TRUE(window_->gamepads().snapshot().available);
+        setEventWatchActive(true);
+        window_->setGamepadDiagnosticsActive(false);
+        EXPECT_TRUE(window_->gamepads().snapshot().available);
+        setEventWatchActive(false);
+        window_->pollEvents();
+        EXPECT_FALSE(window_->gamepads().snapshot().available);
+    }
+
+    TEST_F(WindowInputDispatchTest, WindowPumpPreservesShortTriggerCrossingsAcrossDiagnosticReads) {
+        window_->setInputController(nullptr);
+        window_->setGamepadDiagnosticsActive(true);
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
+        desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1;
+        desc.name = "LichtFeld trigger dispatch test";
+        const auto id = SDL_AttachVirtualJoystick(&desc);
+        ASSERT_NE(id, 0u);
+        window_->pollEvents();
+        ASSERT_TRUE(window_->gamepads().selectNavigation(id));
+        ASSERT_TRUE(window_->gamepads().select(id));
+        SDL_Event event{};
+        event.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event.gaxis.which = id;
+        event.gaxis.axis = SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        event.gaxis.value = 24000;
+        ASSERT_TRUE(SDL_PushEvent(&event));
+        event.gaxis.value = 0;
+        ASSERT_TRUE(SDL_PushEvent(&event));
+        window_->pollEvents();
+        window_->pollEvents();
+        EXPECT_FLOAT_EQ(window_->gamepads().navigationSample().axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER], 0.f);
+        EXPECT_TRUE(window_->gamepads().navigationSample().trigger_pressed[1]);
+        EXPECT_FLOAT_EQ(window_->gamepads().takeDiagnosticSnapshot().sample.axes[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER], 0.f);
+        (void)window_->gamepads().takeDiagnosticSnapshot();
+        EXPECT_TRUE(window_->gamepads().navigationSample().trigger_pressed[1]);
+        EXPECT_TRUE(SDL_DetachVirtualJoystick(id));
+        window_->setGamepadDiagnosticsActive(false);
+    }
+
+    TEST_F(WindowInputDispatchTest, MainWindowFocusLossPreservesFocusedFieldWithExternalWindowsOnOrOff) {
+        for (const bool enabled : {false, true}) {
+            SCOPED_TRACE(enabled);
+            ASSERT_TRUE(field_->Focus());
+            field_->SetValue("half-typed");
+            setKeyboardContext(context_, enabled);
+            SDL_Event event{};
+            event.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+            event.window.windowID = SDL_GetWindowID(window_->getWindow());
+            manager().dispatchInputEvent(event);
+            EXPECT_EQ(context_->GetFocusElement(), field_);
+            EXPECT_EQ(field_->GetValue(), "half-typed");
+        }
+    }
+
+    TEST_F(WindowInputDispatchTest, UnvalidatedPanelsStayInternalIncludingExplicitDesktopRequests) {
+        int attempts = 0;
+        failExternalGraphics(attempts);
+        for (const auto* name : {"lfs.asset_manager", "lfs.histogram", "plugin.custom", "modal"}) {
+            auto* context = manager().createContext(name, 400, 300, true);
+            ASSERT_NE(context, nullptr);
+            EXPECT_FALSE(hasDesktopHost(context));
+            EXPECT_TRUE(manager().externalWindowsAllowed());
+            manager().destroyContext(name);
+        }
+        EXPECT_EQ(attempts, 0);
+    }
+
+    TEST_F(WindowInputDispatchTest, ValidatedBuiltinWindowsUseTheSharedDesktopFallback) {
+        for (const auto* name : {"native.mesh2splat", "lfs.collision", "lfs.splat_simplify", "lfs.camera_selection",
+                                 "lfs.logging", "lfs.about", "lfs.scripts", "lfs.bug_report", "lfs.getting_started",
+                                 "lfs.export", "lfs.new_project", "lfs.resume_checkpoint", "lfs.gallery_file", "lfs.image_preview"}) {
+            SCOPED_TRACE(name);
+            int attempts = 0;
+            failExternalGraphics(attempts);
+            auto* context = manager().createContext(name, 420, 300, true);
+            ASSERT_NE(context, nullptr);
+            EXPECT_EQ(attempts, 1);
+            EXPECT_FALSE(hasDesktopHost(context));
+            EXPECT_FALSE(manager().externalWindowsAllowed());
+            manager().destroyContext(name);
+        }
+    }
+
+    TEST_F(WindowInputDispatchTest, OnlyFloatingHostsAcceptDesktopGeometryAndFallbackKeepsRequestedSize) {
+        int attempts = 0;
+        failExternalGraphics(attempts);
+        gui::RmlPanelHost host(&manager(), "lfs.collision", "rmlui/collision.rml");
+        EXPECT_FALSE(host.configureExternal(10, 20, 780, 440, true));
+        host.setFloating(true);
+        ASSERT_TRUE(host.configureExternal(10, 20, 780, 440, true));
+        ASSERT_TRUE(host.ensureContext());
+        ASSERT_NE(host.getContext(), nullptr);
+        EXPECT_EQ(host.getContext()->GetDimensions(), Rml::Vector2i(780, 440));
+        EXPECT_EQ(attempts, 1);
+        EXPECT_EQ(host.nativeWindow(), nullptr);
+        EXPECT_FALSE(host.configureExternal(30, 40, 800, 600, true));
+    }
+
+    TEST_F(WindowInputDispatchTest, DesktopPinChangesOnlyTopmostState) {
+        std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
+            SDL_CreateWindow("Pin state regression", 200, 100, SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE),
+            SDL_DestroyWindow);
+        ASSERT_NE(window, nullptr);
+        const auto flags = SDL_GetWindowFlags(window.get());
+        const bool pinned = applyPin(window.get(), true);
+        EXPECT_EQ(pinned, bool(SDL_GetWindowFlags(window.get()) & SDL_WINDOW_ALWAYS_ON_TOP));
+        EXPECT_EQ(SDL_GetWindowFlags(window.get()) & ~SDL_WINDOW_ALWAYS_ON_TOP, flags);
+        EXPECT_EQ(applyPin(window.get(), true), pinned);
+        ASSERT_TRUE(applyPin(window.get(), false));
+        EXPECT_EQ(SDL_GetWindowFlags(window.get()), flags);
+        int width = 0, height = 0;
+        ASSERT_TRUE(SDL_GetWindowSize(window.get(), &width, &height));
+        EXPECT_EQ(width, 200);
+        EXPECT_EQ(height, 100);
+    }
+
+    TEST_F(WindowInputDispatchTest, MainExclusiveInputBlocksDesktopPanelUntilDismissed) {
+        auto* external_window = SDL_CreateWindow("Modal input regression", 200, 100, SDL_WINDOW_HIDDEN);
+        ASSERT_NE(external_window, nullptr);
+        auto* external_context = manager().createContext("external-modal-input", 200, 100);
+        ASSERT_NE(external_context, nullptr);
+        mapContextWindow(external_context, external_window);
+        auto* document = external_context->LoadDocumentFromMemory(
+            "<rml><head><style>body {width:200px;height:100px;} input {width:180px;height:80px;}</style></head>"
+            "<body><input id='external-field' type='text'/></body></rml>");
+        ASSERT_NE(document, nullptr);
+        document->Show();
+        external_context->Update();
+        auto* field = document->GetElementById("external-field");
+        ASSERT_NE(field, nullptr);
+        int external_events = 0;
+        int passive_updates = 0;
+        const auto handler = [&](const gui::PanelInputState& input) {
+            external_events += static_cast<int>(input.input_events.size()) + (input.mouse_wheel != 0.0f ? 1 : 0);
+            ++passive_updates;
+        };
+        manager().activateInput(external_context, handler, false);
+        manager().trackContextFrame(external_context, 0, 0);
+        const auto send = [&](Uint32 type) {
+            SDL_Event event{};
+            event.type = type;
+            if (type == SDL_EVENT_KEY_DOWN) {
+                event.key.windowID = SDL_GetWindowID(external_window);
+                event.key.scancode = SDL_SCANCODE_A;
+            } else if (type == SDL_EVENT_MOUSE_WHEEL) {
+                event.wheel.windowID = SDL_GetWindowID(external_window);
+                event.wheel.y = 1;
+                event.wheel.mouse_x = 20;
+                event.wheel.mouse_y = 20;
+            } else {
+                event.button.windowID = SDL_GetWindowID(external_window);
+                event.button.button = SDL_BUTTON_LEFT;
+                event.button.x = 20;
+                event.button.y = 20;
+            }
+            manager().dispatchInputEvent(event);
+        };
+        const auto send_all = [&] {
+            send(SDL_EVENT_MOUSE_BUTTON_DOWN);
+            send(SDL_EVENT_MOUSE_BUTTON_UP);
+            send(SDL_EVENT_MOUSE_WHEEL);
+            send(SDL_EVENT_KEY_DOWN);
+        };
+        EXPECT_TRUE(field->Focus());
+        setKeyboardContext(external_context, true);
+        send_all();
+        EXPECT_GE(external_events, 4);
+        manager().activateInput(context_, [](const gui::PanelInputState&) {});
+        EXPECT_TRUE(field->Focus());
+        setKeyboardContext(external_context, true);
+        const int before_popup = external_events;
+        send_all();
+        EXPECT_GE(external_events - before_popup, 4);
+        manager().activateInput(context_, [](const gui::PanelInputState&) {}, true, {}, true);
+        const int before_modal = external_events;
+        const int before_passive = passive_updates;
+        send_all();
+        manager().routeInput(external_context, {}, handler);
+        EXPECT_EQ(external_events, before_modal);
+        EXPECT_EQ(passive_updates, before_passive);
+        manager().deactivateInput(context_);
+        manager().routeInput(external_context, {}, handler);
+        EXPECT_TRUE(field->Focus());
+        setKeyboardContext(external_context, true);
+        send_all();
+        EXPECT_GE(external_events - before_modal, 4);
+        manager().destroyContext("external-modal-input");
+        SDL_DestroyWindow(external_window);
+    }
+
+    TEST_F(WindowInputDispatchTest, DesktopPinSuspensionRestoresChoiceAndRejectsUnsupportedBackends) {
+        auto main_textures = createGraphicsContext();
+        main_textures->setAuxiliaryWindow(true);
+        const gui::ScopedUiTextureGraphics main_texture_scope(main_textures.get());
+        auto suspensions = std::make_shared<int>(0);
+        registerInputFloat(100.f, [this, suspensions] {
+            ++*suspensions;
+            auto* context = manager().getContext("pin-state");
+            ASSERT_NE(context, nullptr);
+            EXPECT_EQ(gui::uiTextureGraphics(), desktopGraphics(context));
+            manager().deactivateInput(context);
+        });
+        const auto [context, window] = attachDesktopContext("pin-state", "test.input_float");
+        ASSERT_NE(context, nullptr);
+        ASSERT_NE(window, nullptr);
+        const auto topmost = [&] { return bool(SDL_GetWindowFlags(window) & SDL_WINDOW_ALWAYS_ON_TOP); };
+        manager().activateInput(context, [](const gui::PanelInputState&) {}, false);
+        const auto generation = lfs::python::redraw_request_generation();
+        const bool supported = manager().setNativeWindowPinned("test.input_float", true);
+        if (!manager().nativeWindowPinned("test.input_float").has_value()) {
+            EXPECT_FALSE(supported);
+            EXPECT_FALSE(topmost());
+            EXPECT_EQ(lfs::python::redraw_request_generation(), generation);
+            return;
+        }
+        EXPECT_EQ(supported, topmost());
+        EXPECT_EQ(manager().nativeWindowPinned("test.input_float"), supported);
+        EXPECT_EQ(lfs::python::redraw_request_generation() > generation, supported);
+        const auto unchanged = lfs::python::redraw_request_generation();
+        EXPECT_EQ(manager().setNativeWindowPinned("test.input_float", true), supported);
+        EXPECT_EQ(lfs::python::redraw_request_generation(), unchanged);
+        manager().activateInput(context_, [](const gui::PanelInputState&) {}, true, {}, true);
+        EXPECT_FALSE(topmost());
+        EXPECT_EQ(*suspensions, 1);
+        ASSERT_TRUE(manager().setNativeWindowPinned("test.input_float", false));
+        ASSERT_TRUE(manager().setNativeWindowPinned("test.input_float", true));
+        EXPECT_EQ(manager().nativeWindowPinned("test.input_float"), true);
+        EXPECT_FALSE(topmost());
+        auto* second_modal = manager().createContext("second-pin-modal", 200, 100);
+        ASSERT_NE(second_modal, nullptr);
+        manager().activateInput(second_modal, [](const gui::PanelInputState&) {}, true, {}, true);
+        manager().deactivateInput(context_);
+        EXPECT_FALSE(topmost());
+        manager().destroyContext("second-pin-modal");
+        EXPECT_EQ(topmost(), supported);
+        EXPECT_EQ(*suspensions, 1);
+        EXPECT_EQ(manager().nativeWindowPinned("test.input_float"), supported);
+        manager().deactivateInput(context);
+        manager().activateInput(context_, [](const gui::PanelInputState&) {}, true, {}, true);
+        EXPECT_EQ(*suspensions, 2);
+        EXPECT_EQ(gui::uiTextureGraphics(), main_textures.get());
+        manager().deactivateInput(context_);
+        EXPECT_EQ(topmost(), supported);
+        EXPECT_TRUE(manager().setNativeWindowPinned("test.input_float", false));
+        EXPECT_FALSE(topmost());
+    }
+
+    TEST_F(WindowInputDispatchTest, InternalPanelsCannotBePinned) {
+        registerInputFloat();
+        ASSERT_TRUE(gui::PanelRegistry::instance().get_panel("test.input_float").has_value());
+        const auto [context, window] = attachDesktopContext("other-desktop", "test.other_desktop");
+        ASSERT_NE(context, nullptr);
+        ASSERT_NE(window, nullptr);
+        EXPECT_FALSE(manager().nativeWindowPinned("test.input_float").has_value());
+        EXPECT_FALSE(manager().setNativeWindowPinned("test.input_float", true));
+        EXPECT_FALSE(manager().nativeWindowPinned("unknown").has_value());
+        EXPECT_FALSE(manager().setNativeWindowPinned("unknown", true));
+    }
+
+    TEST_F(WindowInputDispatchTest, NativeWaylandDoesNotExposeDesktopPin) {
+        const char* const driver = SDL_GetCurrentVideoDriver();
+        if (!driver || std::string_view(driver) != "wayland")
+            GTEST_SKIP() << "Requires the native Wayland video driver";
+
+        registerInputFloat();
+        const auto [context, window] = attachDesktopContext("wayland-pin", "test.input_float");
+        ASSERT_NE(context, nullptr);
+        ASSERT_NE(window, nullptr);
+        EXPECT_FALSE(manager().nativeWindowPinned("test.input_float").has_value());
+        EXPECT_FALSE(manager().setNativeWindowPinned("test.input_float", true));
+        EXPECT_FALSE(gui::PanelRegistry::instance().native_window_pinned("test.input_float"));
+
+        manager().activateInput(context_, [](const gui::PanelInputState&) {}, true, {}, true);
+        EXPECT_FALSE(manager().setNativeWindowPinned("test.input_float", true));
+        EXPECT_FALSE(manager().nativeWindowPinned("test.input_float").has_value());
+        EXPECT_FALSE(gui::PanelRegistry::instance().native_window_pinned("test.input_float"));
+        manager().deactivateInput(context_);
+    }
+
+    TEST_F(WindowInputDispatchTest, UnvalidatedPanelsCannotCreateExternalHosts) {
+        int attempts = 0;
+        failExternalGraphics(attempts);
+        for (const auto* name : {"lfs.asset_manager", "lfs.histogram", "plugin.custom", "modal"}) {
+            auto* context = manager().createContext(name, 400, 300, true);
+            ASSERT_NE(context, nullptr);
+            EXPECT_FALSE(hasDesktopHost(context));
+            EXPECT_TRUE(manager().externalWindowsAllowed());
+            manager().destroyContext(name);
+        }
+        EXPECT_EQ(attempts, 0);
+        EXPECT_TRUE(gui::RmlUIManager::validatedExternalPanel("lfs.preferences"));
+        EXPECT_TRUE(gui::RmlUIManager::validatedExternalPanel("lfs.plugin_marketplace"));
+        EXPECT_TRUE(gui::RmlUIManager::validatedExternalPanel("video_extractor"));
+    }
+
+    TEST_F(WindowInputDispatchTest, FailedExternalHostDisablesFurtherAttemptsForTheSession) {
+        int attempts = 0;
+        failExternalGraphics(attempts);
+        auto* first = manager().createContext("video_extractor", 400, 300, true);
+        ASSERT_NE(first, nullptr);
+        EXPECT_FALSE(hasDesktopHost(first));
+        EXPECT_FALSE(manager().externalWindowsAllowed());
+        for (int frame = 0; frame < 10; ++frame) {
+            const std::string name = "lfs.preferences";
+            auto* fallback = manager().createContext(name, 400, 300, true);
+            ASSERT_NE(fallback, nullptr);
+            EXPECT_FALSE(hasDesktopHost(fallback));
+            EXPECT_FALSE(manager().externalWindowsAllowed());
+            manager().destroyContext(name);
+        }
+        EXPECT_EQ(attempts, 1);
+        manager().destroyContext("video_extractor");
+    }
+
+    TEST_F(WindowInputDispatchTest, SecondaryWindowMouseDoesNotReachMainWindowContext) {
+        auto* secondary = SDL_CreateWindow("Secondary input", 400, 300, SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        ASSERT_NE(secondary, nullptr);
+        auto* context = manager().createContext("secondary-input", 400, 300);
+        ASSERT_NE(context, nullptr);
+        mapContextWindow(context, secondary);
+        int main_presses = 0;
+        int secondary_presses = 0;
+        float secondary_x = 0.0f;
+        float press_x = 0.0f;
+        manager().routeInput(context_, {}, [&](const gui::PanelInputState& input) {
+            main_presses += static_cast<int>(input.mouse_button_events.size());
+        });
+        manager().routeInput(context, {}, [&](const gui::PanelInputState& input) {
+            secondary_presses += static_cast<int>(input.mouse_button_events.size());
+            if (!input.mouse_button_events.empty()) {
+                secondary_x = input.mouse_x;
+                press_x = input.mouse_button_events.front().x;
+            }
+        });
+        SDL_Event event{};
+        event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        event.button.windowID = SDL_GetWindowID(secondary);
+        event.button.button = SDL_BUTTON_LEFT;
+        event.button.x = event.button.y = 20;
+        manager().dispatchInputEvent(event);
+        EXPECT_EQ(main_presses, 0);
+        EXPECT_EQ(secondary_presses, 1);
+        const auto scale = input::windowPixelScale(secondary);
+        EXPECT_FLOAT_EQ(secondary_x, 20 * scale.x);
+        EXPECT_FLOAT_EQ(press_x, 20 * scale.x);
+        manager().destroyContext("secondary-input");
+        SDL_DestroyWindow(secondary);
+    }
+
+    TEST_F(WindowInputDispatchTest, MainWindowTextCannotReachSecondaryExclusiveContext) {
+        auto* secondary = SDL_CreateWindow("Secondary keyboard", 400, 300, SDL_WINDOW_HIDDEN);
+        ASSERT_NE(secondary, nullptr);
+        auto* context = manager().createContext("secondary-keyboard", 400, 300);
+        ASSERT_NE(context, nullptr);
+        mapContextWindow(context, secondary);
+        int text_events = 0;
+        manager().activateInput(context, [&](const gui::PanelInputState& input) {
+            text_events += static_cast<int>(input.input_events.size());
+        });
+        SDL_Event event{};
+        event.type = SDL_EVENT_TEXT_INPUT;
+        event.text.windowID = SDL_GetWindowID(window_->getWindow());
+        event.text.text = "main only";
+        manager().dispatchInputEvent(event);
+        EXPECT_EQ(text_events, 0);
+        event.text.windowID = SDL_GetWindowID(secondary);
+        manager().dispatchInputEvent(event);
+        EXPECT_EQ(text_events, 1);
+        manager().destroyContext("secondary-keyboard");
+        SDL_DestroyWindow(secondary);
+    }
+
+    TEST_F(WindowInputDispatchTest, EmbeddedPointerCoordinatesConvertToPixelsOnlyOnce) {
+        context_->SetDensityIndependentPixelRatio(2.0f);
+        float move_x = -1, press_x = -1;
+        manager().routeInput(context_, {}, [&](const gui::PanelInputState& input) {
+            move_x = input.mouse_x;
+            if (!input.mouse_button_events.empty())
+                press_x = input.mouse_button_events.front().x;
+        });
+        SDL_Event event{};
+        event.type = SDL_EVENT_MOUSE_MOTION;
+        event.motion.windowID = SDL_GetWindowID(window_->getWindow());
+        event.motion.x = 37;
+        event.motion.y = 23;
+        manager().dispatchInputEvent(event);
+        const auto scale = input::windowPixelScale(window_->getWindow());
+        EXPECT_FLOAT_EQ(move_x, 37 * scale.x);
+        event = {};
+        event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        event.button.windowID = SDL_GetWindowID(window_->getWindow());
+        event.button.button = SDL_BUTTON_LEFT;
+        event.button.x = 37;
+        event.button.y = 23;
+        manager().dispatchInputEvent(event);
+        EXPECT_FLOAT_EQ(move_x, 37 * scale.x);
+        EXPECT_FLOAT_EQ(press_x, 37 * scale.x);
+    }
 
     TEST_F(WindowInputDispatchTest, NodeDeletionPreservesTransformToolThroughReselectionAndHistory) {
         auto& sm = *viewer_->getSceneManager();
@@ -1158,6 +2112,196 @@ namespace lfs::vis {
     TRANSFORM_DRAG_CANCEL_TEST(RightClickCancelsBoundsScaleAndAddsNoUndo, BoundsScale, RightClick)
     TRANSFORM_DRAG_CANCEL_TEST(LeftReleaseCommitsBoundsScaleAndAddsOneUndo, BoundsScale, LeftRelease)
 
+    TEST_F(WindowInputDispatchTest, EscapeCancelsCropBoxGizmoDragAndAddsNoUndo) {
+        exerciseCropToolGizmoEscape(false);
+    }
+
+    TEST_F(WindowInputDispatchTest, EscapeCancelsCropEllipsoidGizmoDragAndAddsNoUndo) {
+        exerciseCropToolGizmoEscape(true);
+    }
+
+    TEST_F(WindowInputDispatchTest, EscapeCancelsPassiveCropBoxGizmoDragAndAddsNoUndo) {
+        exerciseCropToolGizmoEscape(false, false);
+    }
+
+    TEST_F(WindowInputDispatchTest, EscapeCancelsPassiveEllipsoidGizmoDragAndAddsNoUndo) {
+        exerciseCropToolGizmoEscape(true, false);
+    }
+
+    // The polygon crop tool edits its outline from vertex handles on the cap facing the
+    // camera: a primary drag moves a vertex, winning over the bounds corner under it, and
+    // the key map's insert and remove clicks add a vertex on an edge and delete one. Each
+    // is one undo step, and the other vertices keep their world positions.
+    TEST_F(WindowInputDispatchTest, CropPolygonVertexHandlesMoveInsertAndRemoveVertices) {
+        auto& sm = *viewer_->getSceneManager();
+        auto& scene = sm.getScene();
+        auto& gizmo = gui_->gizmo();
+        auto& camera = viewer_->getViewport().camera;
+        camera.t = {0.0f, 0.0f, 12.0f};
+        camera.pivot = {0.0f, 0.0f, 0.0f};
+        camera.R = rendering::makeVisualizerLookAtRotation(camera.t, camera.pivot);
+
+        const auto parent = scene.addSplat("Polygon parent", lfs::test::licht::make_splat(3));
+        core::CropPolygonData data;
+        data.vertices = {{-3.0f, -2.0f}, {3.0f, -2.0f}, {3.0f, 2.0f}, {-3.0f, 2.0f}};
+        data.half_depth = 0.5f;
+        const auto polygon = scene.addCropPolygon("Polygon", parent, data);
+        ASSERT_NE(polygon, core::NULL_NODE);
+        sm.changeContentType(SceneManager::ContentType::SplatFiles);
+        sm.selectNode(polygon);
+        viewer_->getEditorContext().update(&sm, viewer_->getTrainerManager());
+        UnifiedToolRegistry::instance().setActiveTool("builtin.cropbox");
+        gizmo.setCropToolShape("polygon");
+        gizmo.setOperation(gui::GizmoOperation::Scale);
+        const gui::UIContext ui{.viewer = viewer_.get(), .editor = &viewer_->getEditorContext()};
+        gizmo.updateToolState(ui, false);
+        controller_->setViewer(viewer_.get());
+        controller_->updateViewportBounds(0.0f, 0.0f, 400.0f, 300.0f);
+        const gui::ViewportLayout layout{.view = viewer_->activeView().id, .pos = {0.0f, 0.0f}, .size = {400.0f, 300.0f}};
+        setGizmoViewportLayout(layout);
+
+        auto& frame = frameInput();
+        frame.mouse_down[0] = frame.mouse_clicked[0] = frame.mouse_released[0] = false;
+        frame.mouse_button_events.clear();
+        frame.key_mods = SDL_KMOD_NONE;
+        const auto render = [&] {
+            gui::guiFocusState().want_capture_mouse = false;
+            gui::beginScaleGizmoFrame();
+            gui::beginBoundsGizmoFrame();
+            gizmo.renderEllipsoidGizmo(ui, layout);
+        };
+        // The handles as the tool projects them, on the cap facing the camera.
+        const auto handles = [&] {
+            const auto settings = viewer_->getRenderingManager()->getSettings();
+            const auto& viewport = viewer_->getViewport();
+            const glm::mat4 view = viewport.getViewMatrix();
+            const glm::mat4 view_projection =
+                rendering::createProjectionMatrixFromFocal(
+                    glm::ivec2(400, 300), settings.focal_length_mm, settings.orthographic, settings.ortho_scale) *
+                view;
+            const glm::mat4 to_world = scene_coords::nodeVisualizerWorldTransform(scene, polygon);
+            const glm::vec3 eye(glm::inverse(view)[3]);
+            const auto* const outline = scene.getCropPolygonData(polygon);
+            const float z = glm::dot(glm::vec3(to_world[2]), eye - glm::vec3(to_world[3])) >= 0.0f
+                                ? outline->half_depth
+                                : -outline->half_depth;
+            std::vector<glm::vec2> points;
+            for (const glm::vec2& vertex : outline->vertices) {
+                const glm::vec4 clip = view_projection * to_world * glm::vec4(vertex, z, 1.0f);
+                points.emplace_back((clip.x / clip.w * 0.5f + 0.5f) * 400.0f, (0.5f - clip.y / clip.w * 0.5f) * 300.0f);
+            }
+            return points;
+        };
+        const auto world = [&] {
+            std::vector<glm::vec3> points;
+            for (const glm::vec2& vertex : scene.getCropPolygonData(polygon)->vertices)
+                points.emplace_back(scene.getWorldTransform(polygon) * glm::vec4(vertex, 0.0f, 1.0f));
+            return points;
+        };
+        const auto expectSamePoint = [](const glm::vec3& actual, const glm::vec3& expected) {
+            EXPECT_NEAR(glm::distance(actual, expected), 0.0f, 1e-4f);
+        };
+        // Hover first, as a pointer does, then press with the given modifiers.
+        const auto press = [&](const glm::vec2 point, const SDL_Keymod mods) {
+            frame.mouse_x = point.x;
+            frame.mouse_y = point.y;
+            frame.key_mods = mods;
+            render();
+            frame.mouse_down[0] = frame.mouse_clicked[0] = true;
+            frame.mouse_button_events = {{.button = 0, .down = true, .x = point.x, .y = point.y}};
+            render();
+            frame.mouse_clicked[0] = false;
+            frame.mouse_button_events.clear();
+        };
+        const auto release = [&] {
+            frame.mouse_down[0] = false;
+            frame.mouse_released[0] = true;
+            frame.mouse_button_events = {{.button = 0, .down = false, .x = frame.mouse_x, .y = frame.mouse_y}};
+            render();
+            frame.mouse_released[0] = false;
+            frame.mouse_button_events.clear();
+            frame.key_mods = SDL_KMOD_NONE;
+        };
+
+        render();
+        op::undoHistory().clear();
+        const auto start = handles();
+        ASSERT_EQ(start.size(), 4u);
+        for (const glm::vec2& point : start) {
+            ASSERT_GT(point.x, 20.0f);
+            ASSERT_LT(point.x, 380.0f);
+            ASSERT_GT(point.y, 20.0f);
+            ASSERT_LT(point.y, 280.0f);
+        }
+        const auto drawn = world();
+
+        // A primary drag on vertex 0 moves it with the pointer, not the bounds corner.
+        press(start[0], SDL_KMOD_NONE);
+        EXPECT_FALSE(gui::isBoundsGizmoActive());
+        frame.mouse_x = start[0].x - 30.0f;
+        frame.mouse_y = start[0].y + 20.0f;
+        render();
+        release();
+        const auto moved = handles();
+        ASSERT_EQ(moved.size(), 4u);
+        EXPECT_NEAR(moved[0].x, start[0].x - 30.0f, 0.5f);
+        EXPECT_NEAR(moved[0].y, start[0].y + 20.0f, 0.5f);
+        const auto after_move = world();
+        for (size_t i = 1; i < 4; ++i)
+            expectSamePoint(after_move[i], drawn[i]);
+        const glm::mat4 transform = scene.getNodeById(polygon)->local_transform.get();
+        for (int axis = 0; axis < 3; ++axis)
+            EXPECT_NEAR(glm::length(glm::vec3(transform[axis])), 1.0f, 1e-5f);
+        EXPECT_EQ(op::undoHistory().undoCount(), 1u);
+
+        // The insert click puts a vertex on the edge from vertex 1 to vertex 2, under the pointer.
+        const glm::vec2 on_edge = glm::mix(moved[1], moved[2], 0.25f);
+        press(on_edge, SDL_KMOD_SHIFT);
+        release();
+        const auto inserted = handles();
+        ASSERT_EQ(inserted.size(), 5u);
+        EXPECT_NEAR(inserted[2].x, on_edge.x, 0.5f);
+        EXPECT_NEAR(inserted[2].y, on_edge.y, 0.5f);
+        const auto after_insert = world();
+        for (size_t i = 0; i < 5; ++i) {
+            if (i != 2)
+                expectSamePoint(after_insert[i], after_move[i < 2 ? i : i - 1]);
+        }
+        EXPECT_EQ(op::undoHistory().undoCount(), 2u);
+
+        // The remove click deletes it again.
+        press(inserted[2], SDL_KMOD_CTRL);
+        release();
+        ASSERT_EQ(handles().size(), 4u);
+        const auto after_remove = world();
+        for (size_t i = 0; i < 4; ++i)
+            expectSamePoint(after_remove[i], after_move[i]);
+        EXPECT_EQ(op::undoHistory().undoCount(), 3u);
+
+        for (int step = 0; step < 3; ++step)
+            ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getCropPolygonData(polygon)->vertices, data.vertices);
+        EXPECT_EQ(scene.getNodeById(polygon)->local_transform.get(), glm::mat4(1.0f));
+        gizmo.deactivateAllTools();
+        op::undoHistory().clear();
+    }
+
+    TEST_F(WindowInputDispatchTest, EscapeCancelsViewportGizmoDragAndRestoresCamera) {
+        exerciseViewportGizmoEscape();
+    }
+
+    TEST_F(WindowInputDispatchTest, ViewportGizmoOrbitKeepsTurningAtTheWindowEdgeAndOverUi) {
+        exerciseViewportGizmoEdgeDrag();
+    }
+
+    TEST_F(WindowInputDispatchTest, ViewportGizmoMarkerClickSnapsAndMarkerDragOrbits) {
+        exerciseViewportGizmoMarkerPress();
+    }
+
+    TEST_F(WindowInputDispatchTest, ViewportGizmoHoverChangesRequestAFrame) {
+        exerciseViewportGizmoHoverDemand();
+    }
+
     TEST_F(WindowInputDispatchTest, SameFrameReleaseAppliesFinalTranslatePosition) {
         exerciseTransformDrag(TransformDragMode::Translate, TransformDragFinish::ReleaseAtStart);
     }
@@ -1184,7 +2328,7 @@ namespace lfs::vis {
 
 #undef TRANSFORM_DRAG_CANCEL_TEST
 
-    TEST_F(WindowInputDispatchTest, CropScaleHandleKeepsLocalMinimumUnderNestedParents) {
+    TEST_F(WindowInputDispatchTest, CropScaleHandleChangesTransformAndPreservesExtentsUnderNestedParents) {
         auto& sm = *viewer_->getSceneManager();
         auto& scene = sm.getScene();
         auto& gizmo = gui_->gizmo();
@@ -1229,59 +2373,217 @@ namespace lfs::vis {
             gizmo.setOperation(gui::GizmoOperation::Scale);
             gizmo.setTransformSpace(TransformSpace::World);
             gizmo.updateToolState(ui, false);
-            for (int drag = 0; drag < 3; ++drag) {
-                frame.mouse_down[0] = frame.mouse_clicked[0] = frame.mouse_released[0] = false;
-                bool found = false;
-                for (int y = 105; y <= 195 && !found; ++y) {
-                    frame.mouse_x = 290.0f;
-                    frame.mouse_y = static_cast<float>(y);
-                    render_frame();
-                    found = gui::isScaleGizmoHovered();
-                }
-                ASSERT_TRUE(found);
-                const glm::vec2 start(frame.mouse_x, frame.mouse_y);
-                const auto drag_to = [&](const glm::vec2 end, const bool reverse = false) {
-                    frame.mouse_x = start.x;
-                    frame.mouse_y = start.y;
-                    frame.mouse_down[0] = frame.mouse_clicked[0] = true;
-                    render_frame();
-                    EXPECT_TRUE(gui::isScaleGizmoActive());
-                    frame.mouse_clicked[0] = false;
-                    if (reverse) {
-                        frame.mouse_x = start.x - 200.0f;
-                        render_frame();
-                    }
-                    frame.mouse_x = end.x;
-                    frame.mouse_y = end.y;
-                    render_frame();
-                    frame.mouse_down[0] = false;
-                    frame.mouse_released[0] = true;
-                    render_frame();
-                    frame.mouse_released[0] = false;
-                };
-                if (drag == 0 && !nested) {
-                    op::undoHistory().clear();
-                    drag_to(start + glm::vec2(24.0f, 0.0f), true);
-                    const auto grown = *scene.getNodeById(volume)->cropbox;
-                    EXPECT_EQ(grown.min, glm::vec3(-0.05f * 1.25f, data.min.y, data.min.z));
-                    EXPECT_EQ(grown.max, glm::vec3(0.05f * 1.25f, data.max.y, data.max.z));
-                    ASSERT_TRUE(op::undoHistory().undo().success);
-                    EXPECT_EQ(scene.getNodeById(volume)->cropbox->min, data.min);
-                    ASSERT_TRUE(op::undoHistory().redo().success);
-                    EXPECT_EQ(scene.getNodeById(volume)->cropbox->min, grown.min);
-                    ASSERT_TRUE(op::undoHistory().undo().success);
-                }
-                drag_to(start - glm::normalize(start - glm::vec2(200.0f, 150.0f)) * 200.0f);
-                const auto* node = scene.getNodeById(volume);
-                ASSERT_NE(node, nullptr);
-                const glm::vec3 half = (node->cropbox->max - node->cropbox->min) * 0.5f;
-                EXPECT_NEAR(half.x, 0.0005f, 1e-8f);
-                EXPECT_NEAR(half.y, nested ? 0.0005f : data.max.y, 1e-8f);
-                EXPECT_EQ(half.z, 0.05f);
+            frame.mouse_down[0] = frame.mouse_clicked[0] = frame.mouse_released[0] = false;
+            bool found = false;
+            for (int y = 105; y <= 195 && !found; ++y) {
+                frame.mouse_x = 290.0f;
+                frame.mouse_y = static_cast<float>(y);
+                render_frame();
+                found = gui::isScaleGizmoHovered();
             }
+            ASSERT_TRUE(found);
+            const glm::vec2 start(frame.mouse_x, frame.mouse_y);
+            const auto drag_to = [&](const glm::vec2 end, const bool reverse = false) {
+                frame.mouse_x = start.x;
+                frame.mouse_y = start.y;
+                frame.mouse_down[0] = frame.mouse_clicked[0] = true;
+                render_frame();
+                EXPECT_TRUE(gui::isScaleGizmoActive());
+                frame.mouse_clicked[0] = false;
+                if (reverse) {
+                    frame.mouse_x = start.x - 200.0f;
+                    render_frame();
+                }
+                frame.mouse_x = end.x;
+                frame.mouse_y = end.y;
+                render_frame();
+                frame.mouse_down[0] = false;
+                frame.mouse_released[0] = true;
+                render_frame();
+                frame.mouse_released[0] = false;
+            };
+            if (!nested) {
+                op::undoHistory().clear();
+                drag_to(start + glm::vec2(24.0f, 0.0f), true);
+                const auto grown = *scene.getNodeById(volume)->cropbox;
+                EXPECT_EQ(grown.min, data.min);
+                EXPECT_EQ(grown.max, data.max);
+                // The numeric scale field multiplies these same basis columns.
+                const auto scaled_transform = sm.getNodeTransform(scene.getNodeById(volume)->name);
+                EXPECT_NEAR(glm::length(glm::vec3(scaled_transform[0])), 1.25f, 1e-5f);
+                EXPECT_NEAR(glm::length(glm::vec3(scaled_transform[1])), 1.0f, 1e-5f);
+                ASSERT_TRUE(op::undoHistory().undo().success);
+                EXPECT_EQ(scene.getNodeById(volume)->cropbox->min, data.min);
+                EXPECT_NEAR(glm::length(glm::vec3(sm.getNodeTransform(scene.getNodeById(volume)->name)[0])), 1.0f, 1e-5f);
+                ASSERT_TRUE(op::undoHistory().redo().success);
+                EXPECT_EQ(scene.getNodeById(volume)->cropbox->min, grown.min);
+                EXPECT_EQ(sm.getNodeTransform(scene.getNodeById(volume)->name), scaled_transform);
+                ASSERT_TRUE(op::undoHistory().undo().success);
+            }
+            const auto world_scale = [&] {
+                const glm::mat4 world = scene.getWorldTransform(volume);
+                return glm::vec3(glm::length(glm::vec3(world[0])), glm::length(glm::vec3(world[1])),
+                                 glm::length(glm::vec3(world[2])));
+            };
+            const glm::vec3 scale_before = world_scale();
+            // Each drag can shrink to 1 %, so three drags fall far below the floor without the clamp.
+            for (int drag = 0; drag < 3; ++drag)
+                drag_to(start - glm::normalize(start - glm::vec2(200.0f, 150.0f)) * 200.0f);
+            const auto* node = scene.getNodeById(volume);
+            ASSERT_NE(node, nullptr);
+            EXPECT_EQ(node->cropbox->min, data.min);
+            EXPECT_EQ(node->cropbox->max, data.max);
+            const glm::vec3 scale = world_scale();
+            EXPECT_NEAR(scale.x, gui::gizmo_ops::MIN_VOLUME_AXIS_SCALE, 1e-6f);
+            EXPECT_NEAR(scale.y, nested ? gui::gizmo_ops::MIN_VOLUME_AXIS_SCALE : scale_before.y, 1e-5f);
+            EXPECT_NEAR(scale.z, scale_before.z, 1e-5f);
             gizmo.deactivateAllTools();
             op::undoHistory().clear();
         }
+    }
+
+    TEST_F(WindowInputDispatchTest, CropScaleHandleFloorIsReversibleWithinOneDrag) {
+        auto& sm = *viewer_->getSceneManager();
+        auto& scene = sm.getScene();
+        auto& gizmo = gui_->gizmo();
+        auto& camera = viewer_->getViewport().camera;
+        camera.t = {0.0f, 0.0f, 12.0f};
+        camera.pivot = {0.0f, 0.0f, 0.0f};
+        camera.R = rendering::makeVisualizerLookAtRotation(camera.t, camera.pivot);
+        const auto model = scene.addSplat("Floor model", lfs::test::licht::make_splat(3));
+        const auto volume = scene.addCropBox("Floor box", model);
+        core::CropBoxData data;
+        data.min = glm::vec3(-0.5f);
+        data.max = glm::vec3(0.5f);
+        scene.setCropBoxData(volume, data);
+        scene.setNodeTransform(volume, glm::scale(glm::mat4(1.0f), glm::vec3(0.05f, 1.0f, 1.0f)));
+        sm.changeContentType(SceneManager::ContentType::SplatFiles);
+        sm.selectNode(volume);
+        viewer_->getEditorContext().update(&sm, viewer_->getTrainerManager());
+        UnifiedToolRegistry::instance().setActiveTool("builtin.cropbox");
+        gizmo.setCropToolShape("box");
+        gizmo.setOperation(gui::GizmoOperation::Scale);
+        gizmo.setTransformSpace(TransformSpace::World);
+        gui::UIContext ui{.viewer = viewer_.get(), .editor = &viewer_->getEditorContext()};
+        const gui::ViewportLayout layout{.view = viewer_->activeView().id, .pos = {0.0f, 0.0f}, .size = {400.0f, 300.0f}};
+        setGizmoViewportLayout(layout);
+        const auto render_frame = [&] {
+            gui::beginScaleGizmoFrame();
+            gui::beginBoundsGizmoFrame();
+            gizmo.renderCropBoxGizmo(ui, layout);
+        };
+        gizmo.updateToolState(ui, false);
+        auto& frame = frameInput();
+        bool found = false;
+        for (int y = 105; y <= 195 && !found; ++y) {
+            frame.mouse_x = 290.0f;
+            frame.mouse_y = static_cast<float>(y);
+            render_frame();
+            found = gui::isScaleGizmoHovered();
+        }
+        ASSERT_TRUE(found);
+        const glm::vec2 start(frame.mouse_x, frame.mouse_y);
+        const auto x_scale = [&] { return glm::length(glm::vec3(scene.getWorldTransform(volume)[0])); };
+        frame.mouse_down[0] = frame.mouse_clicked[0] = true;
+        render_frame();
+        ASSERT_TRUE(gui::isScaleGizmoActive());
+        frame.mouse_clicked[0] = false;
+        // Past the centre the gizmo factor bottoms out at 1 %, far below the 0.001 floor here.
+        const glm::vec2 past_center = start - glm::normalize(start - glm::vec2(200.0f, 150.0f)) * 200.0f;
+        frame.mouse_x = past_center.x;
+        frame.mouse_y = past_center.y;
+        render_frame();
+        frame.mouse_x = start.x;
+        frame.mouse_y = start.y;
+        render_frame();
+        frame.mouse_down[0] = false;
+        frame.mouse_released[0] = true;
+        render_frame();
+        frame.mouse_released[0] = false;
+        // Chaining per-frame deltas onto the clamped transform would end at 0.1 instead.
+        EXPECT_NEAR(x_scale(), 0.05f, 1e-5f);
+        gizmo.deactivateAllTools();
+        op::undoHistory().clear();
+    }
+
+    TEST_F(WindowInputDispatchTest, EllipsoidScaleHandleMatchesNumericTransformScale) {
+        auto& sm = *viewer_->getSceneManager();
+        auto& scene = sm.getScene();
+        auto& gizmo = gui_->gizmo();
+        auto& camera = viewer_->getViewport().camera;
+        camera.t = {0.0f, 0.0f, 12.0f};
+        camera.pivot = {0.0f, 0.0f, 0.0f};
+        camera.R = rendering::makeVisualizerLookAtRotation(camera.t, camera.pivot);
+        const auto model = scene.addSplat("Scale model", lfs::test::licht::make_splat(3));
+        const auto volume = scene.addEllipsoid("Scale ellipsoid", model);
+        core::EllipsoidData data;
+        data.radii = glm::vec3(0.05f);
+        scene.setEllipsoidData(volume, data);
+        sm.changeContentType(SceneManager::ContentType::SplatFiles);
+        sm.selectNode(volume);
+        viewer_->getEditorContext().update(&sm, viewer_->getTrainerManager());
+        UnifiedToolRegistry::instance().setActiveTool("builtin.cropbox");
+        gizmo.setCropToolShape("ellipsoid");
+        gizmo.setOperation(gui::GizmoOperation::Scale);
+        gui::UIContext ui{.viewer = viewer_.get(), .editor = &viewer_->getEditorContext()};
+        const gui::ViewportLayout layout{.view = viewer_->activeView().id, .pos = {0.0f, 0.0f}, .size = {400.0f, 300.0f}};
+        setGizmoViewportLayout(layout);
+        const auto render_frame = [&] {
+            gui::beginScaleGizmoFrame();
+            gui::beginBoundsGizmoFrame();
+            gizmo.renderEllipsoidGizmo(ui, layout);
+        };
+        gizmo.updateToolState(ui, false);
+        const auto original = sm.getNodeTransform(scene.getNodeById(volume)->name);
+        auto& frame = frameInput();
+        bool found = false;
+        for (int y = 105; y <= 195 && !found; ++y) {
+            frame.mouse_x = 290.0f;
+            frame.mouse_y = static_cast<float>(y);
+            render_frame();
+            found = gui::isScaleGizmoHovered();
+        }
+        ASSERT_TRUE(found);
+        frame.mouse_down[0] = frame.mouse_clicked[0] = true;
+        render_frame();
+        ASSERT_TRUE(gui::isScaleGizmoActive());
+        frame.mouse_clicked[0] = false;
+        frame.mouse_x += 24.0f;
+        render_frame();
+        frame.mouse_down[0] = false;
+        frame.mouse_released[0] = true;
+        render_frame();
+        frame.mouse_released[0] = false;
+        const auto* node = scene.getNodeById(volume);
+        EXPECT_EQ(node->ellipsoid->radii, data.radii);
+        const auto expected = glm::scale(original, glm::vec3(1.25f, 1.0f, 1.0f));
+        const auto actual = sm.getNodeTransform(node->name);
+        for (int column = 0; column < 4; ++column)
+            for (int row = 0; row < 4; ++row)
+                EXPECT_NEAR(actual[column][row], expected[column][row], 1e-5f);
+
+        const glm::vec2 start(290.0f, frame.mouse_y);
+        const glm::vec2 end = start - glm::normalize(start - glm::vec2(200.0f, 150.0f)) * 200.0f;
+        for (int drag = 0; drag < 3; ++drag) {
+            frame.mouse_x = start.x;
+            frame.mouse_y = start.y;
+            frame.mouse_down[0] = frame.mouse_clicked[0] = true;
+            render_frame();
+            ASSERT_TRUE(gui::isScaleGizmoActive());
+            frame.mouse_clicked[0] = false;
+            frame.mouse_x = end.x;
+            frame.mouse_y = end.y;
+            render_frame();
+            frame.mouse_down[0] = false;
+            frame.mouse_released[0] = true;
+            render_frame();
+            frame.mouse_released[0] = false;
+        }
+        const glm::mat4 world = scene.getWorldTransform(volume);
+        EXPECT_NEAR(glm::length(glm::vec3(world[0])), gui::gizmo_ops::MIN_VOLUME_AXIS_SCALE, 1e-6f);
+        EXPECT_EQ(scene.getNodeById(volume)->ellipsoid->radii, data.radii);
+        gizmo.deactivateAllTools();
+        op::undoHistory().clear();
     }
 
     TEST_F(WindowInputDispatchTest, CropToolGizmoDrawsInEveryIndependentSplitPanel) {
@@ -1570,6 +2872,77 @@ namespace lfs::vis {
         EXPECT_EQ(shortcuts, 1);
     }
 
+    TEST_F(WindowInputDispatchTest, ProductionMenubarPopupOwnsShortcutUntilEscape) {
+        gui::RmlMenuBar bar;
+        bar.init(&manager());
+        struct ShutdownMenuBar {
+            gui::RmlMenuBar& bar;
+            ~ShutdownMenuBar() { bar.shutdown(); }
+        } shutdown{bar};
+        bar.updateLabels({"File"}, {"file"});
+        auto* const context = manager().getContext("menu_bar");
+        ASSERT_NE(context, nullptr);
+        gui::PanelInputState layout_input;
+        layout_input.screen_w = 400;
+        layout_input.screen_h = 300;
+        bar.processInput(layout_input);
+        context->Update();
+        auto* const items = context->GetDocument(0)->GetElementById("menu-items");
+        ASSERT_NE(items, nullptr);
+        ASSERT_GT(items->GetNumChildren(), 0);
+        auto* const first = items->GetChild(0);
+        const auto offset = first->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const auto size = first->GetBox().GetSize(Rml::BoxArea::Border);
+
+        click(static_cast<int>(offset.x + size.x * 0.5f), static_cast<int>(offset.y + size.y * 0.5f));
+        ASSERT_TRUE(bar.isOpen());
+        manager().syncTextInput();
+        ASSERT_TRUE(manager().wantsModalKeyboardCapture());
+
+        int shortcuts = 0;
+        lfs::event::ScopedHandler handlers;
+        handlers.subscribe<core::events::cmd::ToggleSplitView>([&](const auto&) { ++shortcuts; });
+        key(SDL_SCANCODE_V);
+        EXPECT_EQ(shortcuts, 0);
+        key(SDL_SCANCODE_ESCAPE);
+        EXPECT_FALSE(bar.isOpen());
+        EXPECT_FALSE(manager().wantsModalKeyboardCapture());
+        key(SDL_SCANCODE_V);
+        EXPECT_EQ(shortcuts, 1);
+
+        ASSERT_TRUE(field_->Focus());
+        field_->Blur();
+        manager().syncTextInput();
+        for (const bool unload_document : {true, false}) {
+            SCOPED_TRACE(unload_document ? "document unload" : "window focus loss");
+            auto* popup_document = context_->LoadDocumentFromMemory(
+                "<rml><head><style>body { width:400px; height:300px; }</style></head>"
+                "<body><div id='popup' class='dropdown-popup'/></body></rml>");
+            ASSERT_NE(popup_document, nullptr);
+            popup_document->Show();
+            context_->Update();
+            manager().syncTextInput();
+            ASSERT_TRUE(manager().wantsModalKeyboardCapture());
+
+            if (unload_document) {
+                popup_document->DispatchEvent("unload", {});
+                auto* popup = popup_document->GetElementById("popup");
+                popup->GetParentNode()->RemoveChild(popup);
+            } else {
+                auto* popup = popup_document->GetElementById("popup");
+                popup->GetParentNode()->RemoveChild(popup);
+                SDL_Event focus_lost{};
+                focus_lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+                dispatch(focus_lost);
+            }
+            manager().syncTextInput();
+            EXPECT_FALSE(manager().wantsModalKeyboardCapture());
+            const int previous_shortcuts = shortcuts;
+            key(SDL_SCANCODE_V);
+            EXPECT_EQ(shortcuts, previous_shortcuts + 1);
+        }
+    }
+
     TEST_F(WindowInputDispatchTest, SaveAndBindingCapturePrecedeTextConsumption) {
         click();
         int saves = 0;
@@ -1658,6 +3031,7 @@ namespace lfs::vis {
 
         click(140, 95);
         EXPECT_TRUE(select->IsSelectBoxVisible());
+        EXPECT_TRUE(gui::rml_input::hasOpenKeyboardPopup(floating.getContext()));
         EXPECT_EQ(recorder.countOf("chart:mousedown"), 0) << recorder.joined();
         EXPECT_EQ(recorder.countOf("chart:mouseup"), 0) << recorder.joined();
         EXPECT_EQ(recorder.countOf("chart:click"), 0) << recorder.joined();
@@ -1675,6 +3049,7 @@ namespace lfs::vis {
         click(option_x, option_y);
         EXPECT_EQ(select->GetValue(), "150");
         EXPECT_FALSE(select->IsSelectBoxVisible());
+        EXPECT_FALSE(gui::rml_input::hasOpenKeyboardPopup(floating.getContext()));
         EXPECT_EQ(recorder.countOf("chart:mousedown"), 0) << recorder.joined();
         EXPECT_EQ(recorder.countOf("chart:mouseup"), 0) << recorder.joined();
         frame();
@@ -1695,6 +3070,32 @@ namespace lfs::vis {
         chart->RemoveEventListener("mousedown", &recorder);
         chart->RemoveEventListener("mouseup", &recorder);
         chart->RemoveEventListener("click", &recorder);
+    }
+
+    TEST_F(WindowInputDispatchTest, FloatingCloseButtonDisablesItsPanel) {
+        gui::RmlPanelHost host(&manager(), "test.input_float", "");
+        attachInputHost(host, 180, 100,
+                        "<rml><head><style>body { width:180px; height:100px; }</style></head>"
+                        "<body id='window-frame'><div id='title-bar'><span id='close-btn'>x</span></div>"
+                        "<div id='body'>log</div></body></rml>");
+        host.setFloating(true);
+        host.getContext()->Update();
+        registerInputFloat();
+        forwardHost(host, 100, 60);
+        ASSERT_TRUE(gui::PanelRegistry::instance().is_panel_enabled("test.input_float"));
+
+        click(120, 140);
+        EXPECT_TRUE(gui::PanelRegistry::instance().is_panel_enabled("test.input_float"));
+
+        auto* button = host.getDocument()->GetElementById("close-btn");
+        ASSERT_NE(button, nullptr);
+        const auto origin = button->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const auto size = button->GetBox().GetSize(Rml::BoxArea::Border);
+        ASSERT_GT(size.x, 0.f);
+        ASSERT_GT(size.y, 0.f);
+        click(100 + static_cast<int>(origin.x + size.x * 0.5f),
+              60 + static_cast<int>(origin.y + size.y * 0.5f));
+        EXPECT_FALSE(gui::PanelRegistry::instance().is_panel_enabled("test.input_float"));
     }
 
     TEST_F(WindowInputDispatchTest, FloatingOcclusionPreservesDockedGestureOwnership) {
@@ -1740,6 +3141,110 @@ namespace lfs::vis {
         EXPECT_EQ(docked.getContext()->GetHoverElement(), chart);
         chart->RemoveEventListener("mousedown", &recorder);
         chart->RemoveEventListener("mouseup", &recorder);
+    }
+
+    TEST_F(WindowInputDispatchTest, EnterThatOpensATextInputLeavesItFocused) {
+        // ScrubFieldController opens its text input from the field's Enter key-down.
+        struct OpenEditor final : Rml::EventListener {
+            Rml::Element* editor = nullptr;
+            void ProcessEvent(Rml::Event& event) override {
+                if (event.GetParameter<int>("key_identifier", 0) == Rml::Input::KI_RETURN)
+                    editor->Focus();
+            }
+        } open_editor;
+        gui::RmlPanelHost host(&manager(), "test-input-enter", "");
+        attachInputHost(host, 200, 100,
+                        "<rml><head><style>body { width:200px; height:100px; }</style></head>"
+                        "<body><div id='field' class='scrub-field'>1</div>"
+                        "<input id='editor' type='text'/></body></rml>");
+        auto* const field = host.getDocument()->GetElementById("field");
+        auto* const editor = host.getDocument()->GetElementById("editor");
+        open_editor.editor = editor;
+        field->AddEventListener(Rml::EventId::Keydown, &open_editor);
+        setKeyboardContext(host.getContext(), false);
+        const auto press_enter = [&] {
+            forwardHost(host, 0, 0);
+            key(SDL_SCANCODE_RETURN);
+        };
+        ASSERT_TRUE(field->Focus());
+        press_enter();
+        EXPECT_EQ(host.getContext()->GetFocusElement(), editor);
+        // Enter in an input that already had focus still ends the edit.
+        press_enter();
+        EXPECT_NE(host.getContext()->GetFocusElement(), editor);
+        field->RemoveEventListener(Rml::EventId::Keydown, &open_editor);
+    }
+
+    TEST_F(WindowInputDispatchTest, CapturedReleaseOutsidePanelEndsScrubDrag) {
+        // Body listeners match ScrubFieldController: press the field, move and release on the body.
+        struct Scrub final : Rml::EventListener {
+            bool active = false;
+            float value = 1.f, x = 0.f;
+            int ups = 0, clicks = 0;
+            void ProcessEvent(Rml::Event& event) override {
+                const float mx = event.GetParameter("mouse_x", 0.f);
+                if (event.GetId() == Rml::EventId::Mousedown) {
+                    active = true;
+                    x = mx;
+                } else if (event.GetId() == Rml::EventId::Mousemove && active) {
+                    value += (mx - x) * 0.01f;
+                    x = mx;
+                } else if (event.GetId() == Rml::EventId::Mouseup && active) {
+                    active = false;
+                    ++ups;
+                } else if (event.GetId() == Rml::EventId::Click) {
+                    ++clicks;
+                }
+            }
+        } scrub;
+        gui::RmlPanelHost host(&manager(), "test-scrub-release", "");
+        attachInputHost(host, 200, 160,
+                        "<rml><head><style>body{width:200px;height:160px;}"
+                        "#field{position:absolute;left:20px;top:40px;width:100px;height:28px;}"
+                        "</style></head><body id='body'><div id='field'/></body></rml>");
+        forwardHost(host, 0, 0);
+        auto* field = host.getDocument()->GetElementById("field");
+        auto* body = host.getDocument()->GetElementById("body");
+        ASSERT_NE(field, nullptr);
+        ASSERT_NE(body, nullptr);
+        field->AddEventListener(Rml::EventId::Mousedown, &scrub);
+        field->AddEventListener(Rml::EventId::Click, &scrub);
+        body->AddEventListener(Rml::EventId::Mousemove, &scrub);
+        body->AddEventListener(Rml::EventId::Mouseup, &scrub);
+        const auto at = [&](uint32_t type, float x, float y) {
+            SDL_Event event{};
+            event.type = type;
+            if (type == SDL_EVENT_MOUSE_MOTION) {
+                event.motion.x = x;
+                event.motion.y = y;
+            } else {
+                event.button.button = SDL_BUTTON_LEFT;
+                event.button.x = x;
+                event.button.y = y;
+            }
+            dispatch(event);
+        };
+        at(SDL_EVENT_MOUSE_BUTTON_DOWN, 70, 54);
+        at(SDL_EVENT_MOUSE_MOTION, 150, 54);
+        const float dragged = scrub.value;
+        ASSERT_GT(dragged, 1.f);
+        ASSERT_TRUE(scrub.active);
+        at(SDL_EVENT_MOUSE_MOTION, 320, 200);
+        ASSERT_FLOAT_EQ(scrub.value, dragged);
+        at(SDL_EVENT_MOUSE_BUTTON_UP, 320, 200);
+        at(SDL_EVENT_MOUSE_MOTION, 70, 54);
+        EXPECT_FALSE(scrub.active);
+        EXPECT_EQ(scrub.ups, 1);
+        EXPECT_FLOAT_EQ(scrub.value, dragged);
+        EXPECT_EQ(scrub.clicks, 0);
+        at(SDL_EVENT_MOUSE_BUTTON_DOWN, 70, 54);
+        at(SDL_EVENT_MOUSE_BUTTON_UP, 70, 54);
+        EXPECT_EQ(scrub.clicks, 1);
+        EXPECT_FALSE(scrub.active);
+        field->RemoveEventListener(Rml::EventId::Mousedown, &scrub);
+        field->RemoveEventListener(Rml::EventId::Click, &scrub);
+        body->RemoveEventListener(Rml::EventId::Mousemove, &scrub);
+        body->RemoveEventListener(Rml::EventId::Mouseup, &scrub);
     }
 
     TEST_F(WindowInputDispatchTest, DispatchReusesEventStorage) {
@@ -1933,6 +3438,225 @@ namespace lfs::vis {
         EXPECT_EQ(listener.events.size(), 2);
         field->RemoveEventListener("mousedown", &listener);
         field->RemoveEventListener("mouseup", &listener);
+    }
+
+    TEST_F(WindowInputDispatchTest, ViewportClickDismissesOpenDropdown) {
+        gui::RmlPanelHost panel(&manager(), "test-dropdown-panel", "");
+        attachInputHost(panel, 200, 300,
+                        "<rml><head><style>body { width:200px; height:300px; font-family:Inter; font-size:14px; }"
+                        "select { position:absolute; left:20px; top:20px; width:140px; height:30px; }"
+                        "</style></head><body><select id='tone'><option value='none'>None</option>"
+                        "<option value='aces'>ACES</option></select></body></rml>");
+        auto* panel_select = dynamic_cast<Rml::ElementFormControlSelect*>(
+            panel.getDocument()->GetElementById("tone"));
+        ASSERT_NE(panel_select, nullptr);
+
+        auto& overlay = viewportOverlay();
+        overlay.init(&manager());
+        overlay.setViewportBounds({0, 0}, {400, 300}, {0, 0});
+        auto* overlay_context = Rml::GetContext("viewport_overlay");
+        ASSERT_NE(overlay_context, nullptr);
+        auto* overlay_document = overlay_context->LoadDocumentFromMemory(
+            "<rml><head><style>body { width:400px; height:300px; font-family:Inter; font-size:14px; }"
+            "select { position:absolute; left:10px; top:10px; width:80px; height:24px; }"
+            "</style></head><body><select id='depth'><option value='palette'>Color</option>"
+            "<option value='gray'>Gray</option></select></body></rml>");
+        ASSERT_NE(overlay_document, nullptr);
+        overlay_document->Show();
+        overlay_context->Update();
+        struct DocumentGuard {
+            Rml::Context* context = nullptr;
+            Rml::ElementDocument* document = nullptr;
+            ~DocumentGuard() {
+                if (context && document)
+                    context->UnloadDocument(document);
+            }
+        } guard{overlay_context, overlay_document};
+        auto* overlay_select = dynamic_cast<Rml::ElementFormControlSelect*>(
+            overlay_document->GetElementById("depth"));
+        ASSERT_NE(overlay_select, nullptr);
+
+        const auto pump = [&] {
+            manager().beginFrameCursorTracking();
+            forwardHost(panel, 200, 0);
+            overlay.processInput({});
+        };
+
+        pump();
+        click(230, 35);
+        EXPECT_TRUE(panel_select->IsSelectBoxVisible());
+        panel.getContext()->Update();
+        panel.getContext()->Render();
+        click(230, 35);
+        EXPECT_FALSE(panel_select->IsSelectBoxVisible());
+
+        ASSERT_TRUE(panel.getDocument()->Focus());
+        panel_select->ShowSelectBox();
+        panel.getContext()->Update();
+        panel.getContext()->Render();
+        ASSERT_TRUE(panel_select->IsSelectBoxVisible());
+        EXPECT_NE(panel.getContext()->GetFocusElement(), panel_select);
+        click(60, 180);
+        EXPECT_FALSE(panel_select->IsSelectBoxVisible());
+
+        pump();
+        click(30, 18);
+        EXPECT_TRUE(overlay_select->IsSelectBoxVisible());
+        overlay_context->Update();
+        overlay_context->Render();
+        click(30, 18);
+        EXPECT_FALSE(overlay_select->IsSelectBoxVisible());
+
+        ASSERT_TRUE(overlay_document->Focus());
+        overlay_select->ShowSelectBox();
+        overlay_context->Update();
+        overlay_context->Render();
+        ASSERT_TRUE(overlay_select->IsSelectBoxVisible());
+        EXPECT_NE(overlay_context->GetFocusElement(), overlay_select);
+        click(60, 180);
+        EXPECT_FALSE(overlay_select->IsSelectBoxVisible());
+    }
+
+    // Fails if Ctrl+Tab over a properties area stops cycling its tabs through the key map, or
+    // cycles them while the pointer is over another area.
+    TEST_F(WindowInputDispatchTest, SidebarCategoryKeysCycleThePropertiesTabsUnderThePointer) {
+        // The screen reads the key map through the application's input controller.
+        controller_->initialize();
+        ASSERT_EQ(InputController::instance(), controller_.get());
+        const auto properties = drawOverflowingPropertiesTabs();
+        ASSERT_TRUE(properties.valid());
+        const auto* const area = gui_->screenHost().area(properties);
+        ASSERT_NE(area, nullptr);
+        const auto tabs = gui::PanelRegistry::instance().get_panels_for_space(gui::PanelSpace::MainPanelTab);
+        ASSERT_GE(tabs.size(), 2u);
+        const auto stepped = [&](const std::string& from, const int direction) {
+            const int count = static_cast<int>(tabs.size());
+            const int index = static_cast<int>(std::ranges::find(tabs, from, &gui::PanelSummary::id) - tabs.begin());
+            return tabs[static_cast<size_t>(((index + direction) % count + count) % count)].id;
+        };
+        const auto hover = [&](const float x, const float y) {
+            gui::PanelInputState input;
+            input.mouse_x = x;
+            input.mouse_y = y;
+            manager().beginFrameCursorTracking();
+            gui_->screenHost().processInput(input, true);
+            const gui::UIContext ui{.viewer = viewer_.get(), .editor = &viewer_->getEditorContext()};
+            gui_->screenHost().draw(ui, {.ui = &ui}, input, false, {});
+        };
+        const auto category_key = [&](const SDL_Keymod mods) {
+            SDL_Event event{};
+            event.type = SDL_EVENT_KEY_DOWN;
+            event.key.windowID = SDL_GetWindowID(window_->getWindow());
+            event.key.scancode = SDL_SCANCODE_TAB;
+            event.key.key = SDLK_TAB;
+            event.key.mod = mods;
+            const bool consumed = manager().dispatchInputEvent(event).consumed;
+            event.type = SDL_EVENT_KEY_UP;
+            (void)manager().dispatchInputEvent(event);
+            return consumed;
+        };
+        auto& editor = gui_->screenHost().properties();
+        const std::string first = tabs.front().id;
+        editor.setActiveTab(first);
+        hover(area->content.x + area->content.w * 0.5f, area->content.y + area->content.h * 0.5f);
+        EXPECT_TRUE(category_key(SDL_KMOD_LCTRL));
+        EXPECT_EQ(editor.activeTab(), stepped(first, 1));
+        EXPECT_TRUE(category_key(static_cast<SDL_Keymod>(SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT)));
+        EXPECT_EQ(editor.activeTab(), first);
+        EXPECT_TRUE(category_key(static_cast<SDL_Keymod>(SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT)));
+        EXPECT_EQ(editor.activeTab(), stepped(first, -1));
+        // The tab the key wrapped to scrolls into the rail.
+        hover(area->content.x + area->content.w * 0.5f, area->content.y + area->content.h * 0.5f);
+        EXPECT_TRUE(railShows(properties, editor.activeTab()));
+
+        const auto other = std::ranges::find_if(gui_->screenHost().areas(), [](const gui::AreaFrame& frame) {
+            return frame.editor != screen::editors::kProperties && !frame.content.empty();
+        });
+        ASSERT_NE(other, gui_->screenHost().areas().end());
+        const auto before = editor.activeTab();
+        hover(other->content.x + other->content.w * 0.5f, other->content.y + other->content.h * 0.5f);
+        EXPECT_FALSE(category_key(SDL_KMOD_LCTRL));
+        EXPECT_EQ(editor.activeTab(), before);
+    }
+
+    // Fails if a tab selected elsewhere stays scrolled out of the overflowing rail.
+    TEST_F(WindowInputDispatchTest, ActiveTabScrollsIntoTheOverflowingRail) {
+        const auto properties = drawOverflowingPropertiesTabs();
+        ASSERT_TRUE(properties.valid());
+        auto* const strip = tabStrip(properties);
+        ASSERT_NE(strip, nullptr);
+        for (const char* active : {"test.tab_first", "test.tab_fourth", "test.tab_second"}) {
+            SCOPED_TRACE(active);
+            gui_->screenHost().properties().setActiveTab(active);
+            drawScreen();
+            EXPECT_TRUE(railTab(active)->IsClassSet("active"));
+            EXPECT_GT(strip->GetScrollHeight(), strip->GetClientHeight());
+            EXPECT_TRUE(railShows(properties, active));
+        }
+    }
+
+    // Fails if a click on a rail tab stops selecting it, the wheel over the rail scrolls the panels
+    // or the selection instead of the tabs, the scroll buttons stop paging, or a plugin tab's
+    // close button selects the tab instead of handing it to the owner to unload.
+    TEST_F(WindowInputDispatchTest, PropertiesTabRailTakesClicksWheelAndCloseButtons) {
+        const auto properties = drawOverflowingPropertiesTabs();
+        ASSERT_TRUE(properties.valid());
+        auto& editor = gui_->screenHost().properties();
+        editor.setActiveTab(kPropertiesTabs[0]);
+        drawScreen();
+        auto* const strip = tabStrip(properties);
+        ASSERT_NE(strip, nullptr);
+        auto* const rail = strip->GetParentNode();
+        ASSERT_TRUE(rail->IsClassSet("overflow"));
+        EXPECT_EQ(strip->GetScrollTop(), 0.0f);
+
+        wheelScreen(shownCentre(strip, strip), -1.0f);
+        const float wheeled = strip->GetScrollTop();
+        EXPECT_GT(wheeled, 0.0f);
+        EXPECT_EQ(editor.activeTab(), kPropertiesTabs[0]);
+        EXPECT_EQ(editor.scroll(), 0.0f);
+
+        auto* const down = rail->QuerySelector(".tab-scroll-down");
+        clickScreen(shownCentre(down, down));
+        EXPECT_GT(strip->GetScrollTop(), wheeled);
+        EXPECT_EQ(editor.activeTab(), kPropertiesTabs[0]);
+        for (int i = 0; i < 8 && !down->HasAttribute("disabled"); ++i)
+            clickScreen(shownCentre(down, down));
+        EXPECT_TRUE(down->HasAttribute("disabled"));
+
+        // Tabs sort by label, so the third one ends the rail scrolled to its end.
+        clickScreen(shownCentre(railTab(kPropertiesTabs[2]), strip));
+        EXPECT_EQ(editor.activeTab(), kPropertiesTabs[2]);
+
+        auto* const close = railTab(kPropertiesTabs[3])->QuerySelector(".tab-close");
+        ASSERT_NE(close, nullptr);
+        strip->SetScrollTop(strip->GetScrollTop() + close->GetAbsoluteTop() - strip->GetAbsoluteTop() - 8.0f);
+        clickScreen(shownCentre(close, strip));
+        EXPECT_EQ(editor.takeClosedTab(), kPropertiesTabs[3]);
+        EXPECT_EQ(editor.activeTab(), kPropertiesTabs[2]);
+    }
+
+    // Fails if an idle frame lays the rail out again, which a pointer-free redraw does not need.
+    TEST_F(WindowInputDispatchTest, IdleFramesLeaveThePropertiesTabRailAlone) {
+        const auto properties = drawOverflowingPropertiesTabs();
+        ASSERT_TRUE(properties.valid());
+        gui::PanelInputState idle;
+        idle.mouse_x = idle.mouse_y = -1.0e9f;
+        drawScreen(idle);
+        gui_->screenHost().queueOverlay();
+        auto* const tab = railTab(kPropertiesTabs[0]);
+        // A stale height that only a new layout pass would replace.
+        tab->SetProperty("height", "3px");
+        for (int frame = 0; frame < 3; ++frame) {
+            drawScreen(idle);
+            gui_->screenHost().queueOverlay();
+        }
+        EXPECT_EQ(tab->GetLocalProperty("height")->Get<float>(), 3.0f);
+        EXPECT_FALSE(gui_->screenHost().needsAnimationFrame());
+        gui_->screenHost().properties().setActiveTab(kPropertiesTabs[1]);
+        drawScreen(idle);
+        EXPECT_NEAR(tab->GetBox().GetSize(Rml::BoxArea::Border).y,
+                    tab->GetFirstChild()->GetBox().GetSize().x + 18.0f, 1.0f);
     }
 
     TEST_F(WindowInputDispatchTest, SequencerEditShortcutsRespectTextFocusAndVisibility) {
@@ -2535,6 +4259,56 @@ namespace lfs::vis {
     protected:
         bool keepSceneHandlers() const override { return true; }
 
+        core::NodeId addCamera(core::Scene& scene, const std::string& name,
+                               const core::NodeId parent, const std::filesystem::path& image_path,
+                               const int uid) {
+            return scene.addCamera(name, parent, std::make_shared<core::Camera>(core::Tensor::eye(3, core::Device::CPU), core::Tensor::zeros({3}, core::Device::CPU), 100.f, 110.f, 32.f, 24.f, core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE, name, image_path, std::filesystem::path{}, 64, 48, uid));
+        }
+
+        Rml::ElementDocument* openCameraMenu(gui::NativeScenePanel& panel,
+                                             gui::PanelDrawContext& ctx, const core::NodeId id) {
+            menu().request({}, 0, 0);
+            ctx.scene_generation = python::get_scene_generation();
+            ++ctx.frame_serial;
+            panel.preload(ctx);
+            panel.renderDirect({.mode = gui::PanelDirectRenderMode::Preload, .width = 400, .height = 600}, ctx);
+            auto* const context = manager().getContext("scene_panel_native");
+            if (!context) {
+                ADD_FAILURE() << "Missing Scene panel";
+                return nullptr;
+            }
+            auto* const document = context->GetDocument(0);
+            if (!document) {
+                ADD_FAILURE() << "Missing Scene panel document";
+                return nullptr;
+            }
+            document->Show();
+            auto* const tree = dynamic_cast<gui::SceneGraphElement*>(document->GetElementById("tree-container"));
+            if (!tree) {
+                ADD_FAILURE() << "Missing Scene tree";
+                return nullptr;
+            }
+            tree->SetProperty("height", "500px");
+            context->SetDimensions({400, 600});
+            context->Update();
+            static_cast<void>(tree->syncFromScene(ctx));
+            context->Update();
+            auto* const row = document->QuerySelector("[data-node-id='" + std::to_string(id) + "']");
+            if (!row) {
+                ADD_FAILURE() << "Missing Scene row " << id << " height=" << tree->GetClientHeight();
+                return nullptr;
+            }
+            row->DispatchEvent("mousedown", {{"button", Rml::Variant(1)},
+                                             {"mouse_x", Rml::Variant(10.f)},
+                                             {"mouse_y", Rml::Variant(10.f)}});
+            auto* const menu_context = manager().getContext("global_context_menu");
+            if (!menu_context || !menu_context->GetDocument(0)) {
+                ADD_FAILURE() << "Missing context menu";
+                return nullptr;
+            }
+            return menu_context->GetDocument(0);
+        }
+
         void checkMutation(const bool cached, const bool add_group, const bool from_menu = false,
                            const bool point_cloud = false) {
             auto& scene_manager = *viewer_->getSceneManager();
@@ -2604,6 +4378,208 @@ namespace lfs::vis {
         }
     };
 
+    TEST_F(ScenePanelRefreshTest, KeyframeTrashDeletesTimelineEntryAndSupportsUndoRedo) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        auto& sequencer = gui_->sequencer();
+        std::array<sequencer::KeyframeId, 3> ids;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            sequencer::Keyframe keyframe;
+            keyframe.time = static_cast<float>(i);
+            ids[i] = sequencer.addKeyframe(keyframe);
+        }
+        core::events::state::KeyframeListChanged{.count = ids.size()}.emit();
+        gui::NativeScenePanel panel(&manager());
+        gui::PanelDrawContext ctx;
+        ctx.scene = &scene;
+        panel.preload(ctx);
+        panel.renderDirect({.mode = gui::PanelDirectRenderMode::Preload, .width = 400, .height = 600}, ctx);
+        auto* context = manager().getContext("scene_panel_native");
+        ASSERT_NE(context, nullptr);
+        auto* document = context->GetDocument(0);
+        auto* tree = dynamic_cast<gui::SceneGraphElement*>(document->GetElementById("tree-container"));
+        ASSERT_NE(tree, nullptr);
+        document->Show();
+        tree->SetProperty("height", "500px");
+        context->SetDimensions({400, 600});
+        context->Update();
+        const auto* group = scene.getNode("Keyframes");
+        ASSERT_NE(group, nullptr);
+        auto* group_trash = document->QuerySelector(".trash-icon[data-node-id='" + std::to_string(group->id) + "']");
+        ASSERT_NE(group_trash, nullptr);
+        EXPECT_EQ(group_trash->GetProperty<Rml::Style::Display>("display"), Rml::Style::Display::None);
+        auto& history = op::undoHistory();
+        for (const size_t index : {1u, 0u, 2u}) {
+            history.clear();
+            ctx.scene_generation = python::get_scene_generation();
+            ++ctx.frame_serial;
+            static_cast<void>(tree->syncFromScene(ctx));
+            context->Update();
+            const auto* node = scene.getNode(std::format("Keyframe {}", index + 1));
+            ASSERT_NE(node, nullptr);
+            if (index == 0) {
+                auto* menu_document = openCameraMenu(panel, ctx, node->id);
+                ASSERT_NE(menu_document, nullptr);
+                EXPECT_NE(menu_document->QuerySelector("[data-ctx-action='scene_panel:delete:" + std::to_string(node->id) + "']"), nullptr);
+                menu().request({}, 0, 0);
+            }
+            auto* icon = document->QuerySelector(".trash-icon[data-node-id='" + std::to_string(node->id) + "']");
+            ASSERT_NE(icon, nullptr);
+            EXPECT_EQ(icon->GetProperty<Rml::Style::Display>("display"), Rml::Style::Display::Inline);
+            icon->DispatchEvent("click", {});
+            EXPECT_EQ(sequencer.timeline().getKeyframeById(ids[index]), nullptr);
+            EXPECT_EQ(sequencer.timeline().realKeyframeCount(), 2u);
+            EXPECT_EQ(scene.getNodes().size(), 3u); // Group and two remaining keyframes.
+            ASSERT_EQ(history.undoCount(), 1u);
+            ASSERT_TRUE(history.undo().success);
+            EXPECT_NE(sequencer.timeline().getKeyframeById(ids[index]), nullptr);
+            EXPECT_EQ(scene.getNodes().size(), 4u);
+            ASSERT_TRUE(history.redo().success);
+            EXPECT_EQ(sequencer.timeline().getKeyframeById(ids[index]), nullptr);
+            ASSERT_TRUE(history.undo().success);
+        }
+        history.clear();
+    }
+
+    TEST_F(ScenePanelRefreshTest, KeyframeContextDeleteRespectsLocksAndPreservesOtherSelection) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        auto& sequencer = gui_->sequencer();
+        std::array<sequencer::KeyframeId, 3> ids;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            sequencer::Keyframe keyframe;
+            keyframe.time = static_cast<float>(i);
+            ids[i] = sequencer.addKeyframe(keyframe);
+        }
+        core::events::state::KeyframeListChanged{.count = ids.size()}.emit();
+        gui::NativeScenePanel panel(&manager());
+        gui::PanelDrawContext ctx;
+        ctx.scene = &scene;
+        auto& history = op::undoHistory();
+        for (const size_t index : {0u, 1u, 2u}) {
+            for (const auto [locked_at_open, locked] : {std::pair{true, true}, {false, true}, {false, false}}) {
+                SCOPED_TRACE(std::format("index={} locked_at_open={} locked_at_click={}", index, locked_at_open, locked));
+                history.clear();
+                const auto name = std::format("Keyframe {}", index + 1);
+                scene.setNodeLocked(name, locked_at_open);
+                const auto* node = scene.getNode(name);
+                ASSERT_NE(node, nullptr);
+                auto* menu_document = openCameraMenu(panel, ctx, node->id);
+                ASSERT_NE(menu_document, nullptr);
+                auto* remove = menu_document->QuerySelector("[data-ctx-action^='scene_panel:delete']");
+                ASSERT_NE(remove, nullptr);
+                EXPECT_EQ(remove->HasAttribute("disabled"), locked_at_open);
+                const auto other = ids[(index + 1) % ids.size()];
+                ASSERT_TRUE(sequencer.selectKeyframeById(other));
+                // Validate the live lock even when it changes after opening the menu.
+                scene.setNodeLocked(name, locked);
+                remove->DispatchEvent("click", {});
+                panel.preload(ctx);
+                EXPECT_EQ(sequencer.selectedKeyframeId(), other);
+                if (locked) {
+                    ASSERT_EQ(sequencer.timeline().realKeyframeCount(), ids.size());
+                    EXPECT_NE(sequencer.timeline().getKeyframeById(ids[index]), nullptr);
+                    EXPECT_EQ(history.undoCount(), 0u);
+                    continue;
+                }
+                EXPECT_EQ(sequencer.timeline().realKeyframeCount(), 2u);
+                for (size_t i = 0; i < ids.size(); ++i)
+                    EXPECT_EQ(sequencer.timeline().getKeyframeById(ids[i]) == nullptr, i == index);
+                ASSERT_EQ(history.undoCount(), 1u);
+                ASSERT_TRUE(history.undo().success);
+                for (const auto id : ids)
+                    EXPECT_NE(sequencer.timeline().getKeyframeById(id), nullptr);
+                ASSERT_TRUE(history.redo().success);
+                for (size_t i = 0; i < ids.size(); ++i)
+                    EXPECT_EQ(sequencer.timeline().getKeyframeById(ids[i]) == nullptr, i == index);
+                ASSERT_TRUE(history.undo().success);
+            }
+        }
+        history.clear();
+    }
+
+    TEST_F(ScenePanelRefreshTest, SelectionBarDeletesKeyframesAsOneUndoableOperation) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto& sequencer = gui_->sequencer();
+        std::array<sequencer::KeyframeId, 3> ids;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            sequencer::Keyframe keyframe;
+            keyframe.time = static_cast<float>(i);
+            ids[i] = sequencer.addKeyframe(keyframe);
+        }
+        core::events::state::KeyframeListChanged{.count = ids.size()}.emit();
+        const auto other = scene.addGroup("Other");
+        gui::NativeScenePanel panel(&manager());
+        gui::PanelDrawContext ctx;
+        ctx.scene = &scene;
+        panel.preload(ctx);
+        auto* context = manager().getContext("scene_panel_native");
+        ASSERT_NE(context, nullptr);
+        auto* document = context->GetDocument(0);
+        document->Show();
+        auto* tree = dynamic_cast<gui::SceneGraphElement*>(document->GetElementById("tree-container"));
+        ASSERT_NE(tree, nullptr);
+        tree->SetProperty("height", "500px");
+        auto* remove = document->GetElementById("selection-delete");
+        ASSERT_NE(remove, nullptr);
+        auto refresh = [&] {
+            ctx.scene_generation = python::get_scene_generation();
+            ++ctx.frame_serial;
+            panel.preload(ctx);
+            panel.renderDirect({.mode = gui::PanelDirectRenderMode::Preload, .width = 400, .height = 600}, ctx);
+            context->Update();
+        };
+        auto& history = op::undoHistory();
+        for (const auto& indices : {std::vector<size_t>{0}, {0, 2}, {0, 1, 2}}) {
+            history.clear();
+            std::vector<core::NodeId> selected;
+            for (const auto index : indices)
+                selected.push_back(scene.getNode(std::format("Keyframe {}", index + 1))->id);
+            scene_manager.selectNodesById(selected);
+            refresh();
+            EXPECT_FALSE(remove->IsClassSet("disabled"));
+            remove->DispatchEvent("click", {});
+            EXPECT_EQ(sequencer.timeline().realKeyframeCount(), ids.size() - indices.size());
+            for (size_t i = 0; i < ids.size(); ++i)
+                EXPECT_EQ(sequencer.timeline().getKeyframeById(ids[i]) == nullptr,
+                          std::ranges::find(indices, i) != indices.end());
+            EXPECT_NE(scene.getNodeById(other), nullptr);
+            refresh();
+            EXPECT_TRUE(scene_manager.getSelectedNodeIds().empty());
+            ASSERT_EQ(history.undoCount(), 1u);
+            ASSERT_TRUE(history.undo().success);
+            for (const auto id : ids)
+                EXPECT_NE(sequencer.timeline().getKeyframeById(id), nullptr);
+            ASSERT_TRUE(history.redo().success);
+            EXPECT_EQ(sequencer.timeline().realKeyframeCount(), ids.size() - indices.size());
+            for (size_t i = 0; i < ids.size(); ++i)
+                EXPECT_EQ(sequencer.timeline().getKeyframeById(ids[i]) == nullptr,
+                          std::ranges::find(indices, i) != indices.end());
+            ASSERT_TRUE(history.undo().success);
+        }
+        history.clear();
+        scene_manager.selectNode(scene.getNode("Keyframe 1")->id);
+        refresh();
+        tree->Blur();
+        EXPECT_FALSE(tree->IsPseudoClassSet("focus"));
+        ASSERT_TRUE(panel.requestDeleteSelectionIfAvailable());
+        EXPECT_EQ(sequencer.timeline().getKeyframeById(ids[0]), nullptr);
+        ASSERT_EQ(history.undoCount(), 1u);
+        ASSERT_TRUE(history.undo().success);
+        history.clear();
+        const auto first = scene.getNode("Keyframe 1")->id;
+        const auto group = scene.getNode("Keyframes")->id;
+        for (const auto& selected : {std::vector<core::NodeId>{first, other}, {group}, {first}}) {
+            scene.setNodeLocked("Keyframe 1", selected.size() == 1 && selected.front() == first);
+            scene_manager.selectNodesById(selected);
+            refresh();
+            EXPECT_TRUE(remove->IsClassSet("disabled"));
+            remove->DispatchEvent("click", {});
+            EXPECT_EQ(sequencer.timeline().realKeyframeCount(), ids.size());
+            EXPECT_NE(scene.getNodeById(other), nullptr);
+            EXPECT_EQ(history.undoCount(), 0u);
+        }
+    }
+
     TEST_F(ScenePanelRefreshTest, UnchangedPanelStaysIdle) {
         auto& scene = viewer_->getSceneManager()->getScene();
         scene.addGroup("Existing");
@@ -2642,54 +4618,16 @@ namespace lfs::vis {
         const auto empty_nested = scene.addCameraGroup("Empty nested", core::NULL_NODE, 0);
         scene.addGroup("Not a camera", empty_nested);
         const auto full = scene.addCameraGroup("Full", core::NULL_NODE, 0);
-        const auto add_camera = [&](const std::string& name, const core::NodeId parent,
-                                    const std::filesystem::path& image_path, const int uid) {
-            return scene.addCamera(name, parent, std::make_shared<core::Camera>(core::Tensor::eye(3, core::Device::CPU), core::Tensor::zeros({3}, core::Device::CPU), 100.f, 110.f, 32.f, 24.f, core::Tensor{}, core::Tensor{}, core::CameraModelType::PINHOLE, name, image_path, std::filesystem::path{}, 64, 48, uid));
-        };
-        const auto no_image = add_camera("No image", core::NULL_NODE, {}, 41);
-        const auto with_image = add_camera("With image", core::NULL_NODE, "image.png", 42);
-        const auto child = add_camera("Child", full, {}, 43);
+        const auto no_image = addCamera(scene, "No image", core::NULL_NODE, {}, 41);
+        const auto with_image = addCamera(scene, "With image", core::NULL_NODE, "image.png", 42);
+        const auto child = addCamera(scene, "Child", full, {}, 43);
         gui::NativeScenePanel panel(&manager());
         gui::PanelDrawContext ctx;
         ctx.scene = &scene;
         const auto open_menu = [&](const core::NodeId id) {
-            menu().request({}, 0, 0);
-            ctx.scene_generation = python::get_scene_generation();
-            ++ctx.frame_serial;
-            panel.preload(ctx);
-            panel.renderDirect({.mode = gui::PanelDirectRenderMode::Preload,
-                                .width = 400,
-                                .height = 600},
-                               ctx);
-            auto* context = manager().getContext("scene_panel_native");
-            if (!context) {
-                ADD_FAILURE() << "Missing Scene panel";
-                return std::string{};
-            }
-            auto* document = context->GetDocument(0);
-            document->Show();
-            auto* tree = dynamic_cast<gui::SceneGraphElement*>(document->GetElementById("tree-container"));
-            if (!tree) {
-                ADD_FAILURE() << "Missing scene tree";
-                return std::string{};
-            }
-            tree->SetProperty("height", "500px");
-            context->SetDimensions({400, 600});
-            context->Update();
-            static_cast<void>(tree->syncFromScene(ctx));
-            context->Update();
-            auto* row = document->QuerySelector("[data-node-id='" + std::to_string(id) + "']");
-            if (!row) {
-                ADD_FAILURE() << "Missing Scene row " << id << " height=" << tree->GetClientHeight();
-                return std::string{};
-            }
-            row->DispatchEvent("mousedown", {{"button", Rml::Variant(1)}, {"mouse_x", Rml::Variant(10.f)}, {"mouse_y", Rml::Variant(10.f)}});
-            auto* menu_context = manager().getContext("global_context_menu");
-            if (!menu_context || !menu_context->GetDocument(0)) {
-                ADD_FAILURE() << "Missing context menu";
-                return std::string{};
-            }
-            return menu_context->GetDocument(0)->GetInnerRML();
+            if (auto* const document = openCameraMenu(panel, ctx, id))
+                return document->GetInnerRML();
+            return std::string{};
         };
         auto html = open_menu(no_image);
         EXPECT_EQ(html.find("scene_panel:go_to_image:"), std::string::npos);
@@ -2699,29 +4637,18 @@ namespace lfs::vis {
         EXPECT_NE(html.find("scene_panel:go_to_camera:42"), std::string::npos);
         for (const auto id : {empty, empty_nested}) {
             html = open_menu(id);
-            EXPECT_EQ(html.find("scene_panel:enable_all_train:"), std::string::npos);
-            EXPECT_EQ(html.find("scene_panel:disable_all_train:"), std::string::npos);
+            EXPECT_EQ(html.find("scene_panel:enable_group_train:"), std::string::npos);
+            EXPECT_EQ(html.find("scene_panel:disable_group_train:"), std::string::npos);
+            EXPECT_EQ(html.find("scene_panel:camera_selection:blurry:"), std::string::npos);
             EXPECT_EQ(html.find("scene_panel:duplicate:"), std::string::npos);
         }
         html = open_menu(full);
-        EXPECT_NE(html.find("scene_panel:enable_all_train:"), std::string::npos);
-        EXPECT_NE(html.find("scene_panel:disable_all_train:"), std::string::npos);
+        EXPECT_NE(html.find("scene_panel:enable_group_train:"), std::string::npos);
+        EXPECT_NE(html.find("scene_panel:disable_group_train:"), std::string::npos);
+        EXPECT_NE(html.find("scene_panel:camera_selection:blurry:" + std::to_string(full)), std::string::npos);
+        EXPECT_EQ(html.find("scene_panel:enable_all_selected_train"), std::string::npos);
+        EXPECT_EQ(html.find("scene_panel:disable_all_selected_train"), std::string::npos);
         EXPECT_EQ(html.find("scene_panel:duplicate:"), std::string::npos);
-        auto* menu_context = manager().getContext("global_context_menu");
-        ASSERT_NE(menu_context, nullptr);
-        auto* doc = menu_context->GetDocument(0);
-        ASSERT_NE(doc, nullptr);
-        auto* disable = doc->QuerySelector("[data-ctx-action='scene_panel:disable_all_train:" + std::to_string(full) + "']");
-        ASSERT_NE(disable, nullptr);
-        disable->DispatchEvent("click", {});
-        panel.preload(ctx);
-        EXPECT_FALSE(scene.getNodeById(child)->training_enabled);
-        open_menu(full);
-        auto* enable = doc->QuerySelector("[data-ctx-action='scene_panel:enable_all_train:" + std::to_string(full) + "']");
-        ASSERT_NE(enable, nullptr);
-        enable->DispatchEvent("click", {});
-        panel.preload(ctx);
-        EXPECT_TRUE(scene.getNodeById(child)->training_enabled);
 
         scene_manager.selectNodesById({empty, empty_nested});
         html = open_menu(empty);
@@ -2731,6 +4658,312 @@ namespace lfs::vis {
         html = open_menu(empty);
         EXPECT_NE(html.find("scene_panel:enable_all_selected_train"), std::string::npos);
         EXPECT_NE(html.find("scene_panel:disable_all_selected_train"), std::string::npos);
+        EXPECT_TRUE(scene.getNodeById(child)->training_enabled);
+    }
+
+    TEST_F(ScenePanelRefreshTest, CameraGroupMenuPreservesChildSelectionAndTrainingTargets) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        const auto group = scene.addCameraGroup("Cameras", core::NULL_NODE, 0);
+        const auto first = addCamera(scene, "First", group, {}, 61);
+        const auto second = addCamera(scene, "Second", group, {}, 62);
+        const auto untouched = addCamera(scene, "Untouched", group, {}, 63);
+        const auto other_group = scene.addCameraGroup("Other cameras", core::NULL_NODE, 0);
+        const auto other_camera = addCamera(scene, "Other", other_group, {}, 64);
+        gui::NativeScenePanel panel(&manager());
+        gui::PanelDrawContext ctx;
+        ctx.scene = &scene;
+
+        scene_manager.clearSelection();
+        auto* group_menu = openCameraMenu(panel, ctx, group);
+        ASSERT_NE(group_menu, nullptr);
+        EXPECT_EQ(scene_manager.getSelectedNodeIds(), std::vector<core::NodeId>{group});
+        EXPECT_EQ(group_menu->GetInnerRML().find("scene_panel:disable_all_selected_train"), std::string::npos);
+        EXPECT_NE(group_menu->GetInnerRML().find("scene_panel:disable_group_train:" + std::to_string(group)), std::string::npos);
+        EXPECT_TRUE(scene.getNodeById(first)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(second)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(untouched)->training_enabled);
+
+        for (const auto& selection : {std::vector<core::NodeId>{first},
+                                      std::vector<core::NodeId>{first, second}}) {
+            scene_manager.selectNodesById(selection);
+            const auto selected_before = scene_manager.getSelectedNodeIds();
+            auto* document = openCameraMenu(panel, ctx, group);
+            ASSERT_NE(document, nullptr);
+            EXPECT_EQ(scene_manager.getSelectedNodeIds(), selected_before);
+            EXPECT_NE(document->GetInnerRML().find("scene_panel:disable_group_train:" + std::to_string(group)), std::string::npos);
+            for (const bool enabled : {false, true}) {
+                const auto action = enabled ? "enable_all_selected_train" : "disable_all_selected_train";
+                auto* item = document->QuerySelector("[data-ctx-action='scene_panel:" + std::string(action) + "']");
+                ASSERT_NE(item, nullptr);
+                item->DispatchEvent("click", {});
+                panel.preload(ctx);
+                EXPECT_EQ(scene.getNodeById(first)->training_enabled, enabled);
+                EXPECT_EQ(scene.getNodeById(second)->training_enabled, selection.size() == 1 || enabled);
+                EXPECT_TRUE(scene.getNodeById(untouched)->training_enabled);
+                EXPECT_TRUE(scene.getNodeById(other_camera)->training_enabled);
+                EXPECT_EQ(scene_manager.getSelectedNodeIds(), selected_before);
+                document = openCameraMenu(panel, ctx, group);
+                ASSERT_NE(document, nullptr);
+            }
+
+            auto* hierarchy = document->QuerySelector("[data-ctx-action='scene_panel:select_hierarchy']");
+            ASSERT_NE(hierarchy, nullptr);
+            hierarchy->DispatchEvent("click", {});
+            panel.preload(ctx);
+            const auto selected = scene_manager.getSelectedNodeIds();
+            EXPECT_EQ(std::set<core::NodeId>(selected.begin(), selected.end()),
+                      (std::set<core::NodeId>{group, first, second, untouched}));
+        }
+
+        // A different group's menu must retain normal right-click selection semantics.
+        auto* document = openCameraMenu(panel, ctx, other_group);
+        ASSERT_NE(document, nullptr);
+        EXPECT_EQ(scene_manager.getSelectedNodeIds(), std::vector<core::NodeId>{other_group});
+        EXPECT_EQ(document->GetInnerRML().find("scene_panel:disable_all_selected_train"), std::string::npos);
+        EXPECT_TRUE(scene.getNodeById(first)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(second)->training_enabled);
+
+        scene_manager.selectNodesById({first, other_camera});
+        document = openCameraMenu(panel, ctx, group);
+        ASSERT_NE(document, nullptr);
+        EXPECT_EQ(scene_manager.getSelectedNodeIds(), std::vector<core::NodeId>{group});
+        EXPECT_EQ(document->GetInnerRML().find("scene_panel:disable_all_selected_train"), std::string::npos);
+
+        // Group-wide actions remain available and operate independently of tree selection.
+        scene_manager.selectNodesById({first, second});
+        for (const bool enabled : {false, true}) {
+            document = openCameraMenu(panel, ctx, group);
+            ASSERT_NE(document, nullptr);
+            const auto action = enabled ? "enable_group_train:" : "disable_group_train:";
+            auto* item = document->QuerySelector("[data-ctx-action='scene_panel:" + std::string(action) + std::to_string(group) + "']");
+            ASSERT_NE(item, nullptr);
+            item->DispatchEvent("click", {});
+            panel.preload(ctx);
+            auto& tasks = viewer_->getGuiManager()->asyncTasks();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            auto status = tasks.cameraSelectionStatus();
+            ASSERT_TRUE(status.has_value());
+            while (status->running() && std::chrono::steady_clock::now() < deadline) {
+                tasks.pollCameraSelectionCompletion();
+                std::this_thread::yield();
+                status = tasks.cameraSelectionStatus();
+                ASSERT_TRUE(status.has_value());
+            }
+            ASSERT_EQ(status->status, JobStatus::Completed) << status->error;
+            EXPECT_EQ(scene.getNodeById(first)->training_enabled, enabled);
+            EXPECT_EQ(scene.getNodeById(second)->training_enabled, enabled);
+            EXPECT_EQ(scene.getNodeById(untouched)->training_enabled, enabled);
+            EXPECT_TRUE(scene.getNodeById(other_camera)->training_enabled);
+            const auto selected = scene_manager.getSelectedNodeIds();
+            EXPECT_EQ(std::set<core::NodeId>(selected.begin(), selected.end()), (std::set<core::NodeId>{first, second}));
+        }
+    }
+
+    TEST_F(ScenePanelRefreshTest, BlurryCameraSelectionOnlySelectsEnabledImagesAndCommitsOnSuccess) {
+        lfs::test::licht::TemporaryDirectory temp("blurry-cameras");
+        std::filesystem::create_directories(temp.path / "sharp");
+        std::filesystem::create_directories(temp.path / "blurred");
+        const auto sharp_path = temp.path / "sharp" / "image.png";
+        const auto blurred_path = temp.path / "blurred" / "image.png";
+        std::vector<uint8_t> pixels(64 * 48 * 3, 128);
+        ASSERT_TRUE(core::save_png(blurred_path, pixels.data(), 64, 48, 3, 8, 1));
+        for (int y = 0; y < 48; ++y)
+            for (int x = 0; x < 64; ++x)
+                for (int channel = 0; channel < 3; ++channel)
+                    pixels[(y * 64 + x) * 3 + channel] = (x / 4 + y / 4) % 2 ? 255 : 0;
+        ASSERT_TRUE(core::save_png(sharp_path, pixels.data(), 64, 48, 3, 8, 1));
+        const auto sharp_score = io::computeSharpnessScore(pixels.data(), 64, 48, io::SharpnessAlgorithm::COMBINED);
+        ASSERT_GT(sharp_score, 10.0);
+        auto& manager = *viewer_->getSceneManager();
+        auto& scene = manager.getScene();
+        const auto group = scene.addCameraGroup("Cameras", core::NULL_NODE, 0);
+        const auto sharp = addCamera(scene, "Sharp", group, sharp_path, 71);
+        const auto blurred = addCamera(scene, "Blurred", group, blurred_path, 72);
+        const auto disabled = addCamera(scene, "Disabled", group, temp.path / "missing.png", 73);
+        const auto other = addCamera(scene, "Other", core::NULL_NODE, {}, 74);
+        const auto unavailable = addCamera(scene, "Unavailable image", group, {}, 76);
+        scene.getNodeById(unavailable)->camera->set_has_image(false);
+        scene.setCameraTrainingEnabled(disabled, false);
+        auto& tasks = viewer_->getGuiManager()->asyncTasks();
+        const auto start = [&](double threshold) {
+            return tasks.startCameraSelection({.operation = gui::AsyncTaskManager::CameraSelectionOperation::Blurry,
+                                               .sharpness_threshold = threshold,
+                                               .camera_group_id = group});
+        };
+        const auto finish = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            auto state = tasks.cameraSelectionStatus();
+            while (state && state->running() && std::chrono::steady_clock::now() < deadline) {
+                tasks.pollCameraSelectionCompletion();
+                std::this_thread::yield();
+                state = tasks.cameraSelectionStatus();
+            }
+            return state;
+        };
+        manager.selectNodesById({other});
+        const auto generation = scene.renderGeneration();
+        ASSERT_TRUE(start(sharp_score));
+        scene.syncTrainingModelTopology(42);
+        const auto refined_generation = scene.renderGeneration();
+        ASSERT_NE(refined_generation, generation);
+        auto state = finish();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+        EXPECT_EQ(manager.getSelectedNodeIds(), (std::vector<core::NodeId>{blurred}));
+        EXPECT_EQ(scene.renderGeneration(), refined_generation);
+        EXPECT_TRUE(scene.getNodeById(sharp)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(blurred)->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(disabled)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(other)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(unavailable)->training_enabled);
+
+        ASSERT_TRUE(start(0.0));
+        state = finish();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+        EXPECT_TRUE(manager.getSelectedNodeIds().empty());
+        manager.selectNodesById({sharp});
+        scene.setCameraTrainingEnabled(disabled, true);
+        ASSERT_TRUE(start(10.0));
+        state = finish();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+        EXPECT_FALSE(state->stage.empty());
+        EXPECT_EQ(manager.getSelectedNodeIds(), (std::vector<core::NodeId>{blurred}));
+        scene.setCameraTrainingEnabled(disabled, false);
+
+        manager.selectNodesById({sharp});
+        scene.setCameraTrainingEnabled(sharp, false);
+        scene.setCameraTrainingEnabled(blurred, false);
+        scene.setCameraTrainingEnabled(unavailable, false);
+        ASSERT_TRUE(start(10.0));
+        state = finish();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+        EXPECT_TRUE(state->stage.empty());
+        EXPECT_EQ(manager.getSelectedNodeIds(), (std::vector<core::NodeId>{sharp}));
+        scene.setCameraTrainingEnabled(sharp, true);
+        scene.setCameraTrainingEnabled(blurred, true);
+        scene.setCameraTrainingEnabled(unavailable, true);
+
+        ASSERT_TRUE(start(10.0));
+        tasks.cancelCameraSelection();
+        state = finish();
+        ASSERT_TRUE(state);
+        EXPECT_EQ(state->status, JobStatus::Canceled);
+        EXPECT_EQ(manager.getSelectedNodeIds(), (std::vector<core::NodeId>{sharp}));
+        ASSERT_TRUE(start(10.0));
+        scene.setCameraTrainingEnabled(blurred, false);
+        state = finish();
+        ASSERT_TRUE(state);
+        EXPECT_EQ(state->status, JobStatus::Failed);
+        EXPECT_EQ(manager.getSelectedNodeIds(), (std::vector<core::NodeId>{sharp}));
+        scene.setCameraTrainingEnabled(blurred, true);
+
+        auto& blurred_camera = *scene.getNodeById(blurred)->camera;
+        ASSERT_TRUE(start(10.0));
+        blurred_camera.set_has_image(false);
+        state = finish();
+        ASSERT_TRUE(state);
+        EXPECT_EQ(state->status, JobStatus::Failed);
+        EXPECT_EQ(manager.getSelectedNodeIds(), (std::vector<core::NodeId>{sharp}));
+        blurred_camera.set_has_image(true);
+
+        ASSERT_TRUE(start(10.0));
+        blurred_camera.rebase_asset_paths(temp.path, temp.path / "relocated");
+        ASSERT_NE(blurred_camera.image_path(), blurred_path);
+        state = finish();
+        ASSERT_TRUE(state);
+        EXPECT_EQ(state->status, JobStatus::Failed);
+        EXPECT_EQ(manager.getSelectedNodeIds(), (std::vector<core::NodeId>{sharp}));
+        blurred_camera.rebase_asset_paths(temp.path / "relocated", temp.path);
+
+        ASSERT_TRUE(start(10.0));
+        addCamera(scene, "New camera", group, sharp_path, 75);
+        state = finish();
+        ASSERT_TRUE(state);
+        EXPECT_EQ(state->status, JobStatus::Failed);
+        EXPECT_EQ(manager.getSelectedNodeIds(), (std::vector<core::NodeId>{sharp}));
+        EXPECT_FALSE(start(-1.0));
+        EXPECT_FALSE(start(101.0));
+        EXPECT_FALSE(start(std::numeric_limits<double>::quiet_NaN()));
+
+#ifdef _WIN32
+        // Deny payload reads while leaving the path and its metadata untouched.
+        {
+            const auto native_path = core::native_fs::native_path(blurred_path);
+            const HANDLE handle = CreateFileW(native_path.c_str(), GENERIC_READ, FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+            const std::unique_ptr<void, decltype(&CloseHandle)> held(handle, &CloseHandle);
+            EXPECT_THROW(static_cast<void>(core::load_image(blurred_path)), std::runtime_error);
+            ASSERT_TRUE(start(10.0));
+            state = finish();
+            ASSERT_TRUE(state);
+            ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+            EXPECT_EQ(manager.getSelectedNodeIds(), (std::vector<core::NodeId>{blurred}));
+        }
+#endif
+
+        // A replacement with a preserved timestamp must still invalidate a different file size.
+        const auto old_write_time = std::filesystem::last_write_time(blurred_path);
+        const auto old_size = std::filesystem::file_size(blurred_path);
+        ASSERT_TRUE(core::save_png(blurred_path, pixels.data(), 64, 48, 3, 8, 1));
+        ASSERT_NE(std::filesystem::file_size(blurred_path), old_size);
+        std::filesystem::last_write_time(blurred_path, old_write_time);
+        ASSERT_TRUE(start(10.0));
+        state = finish();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::Completed) << state->error;
+        EXPECT_TRUE(manager.getSelectedNodeIds().empty());
+    }
+
+    TEST_F(ScenePanelRefreshTest, CameraMenuRemovesDisabledCameras) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        const auto group = scene.addCameraGroup("Cameras", core::NULL_NODE, 0);
+        const auto enabled_camera = addCamera(scene, "Enabled", group, {}, 51);
+        const auto disabled_camera = addCamera(scene, "Disabled", group, {}, 52);
+        const auto disabled_uuid = scene.getNodeUuid(disabled_camera);
+        ASSERT_NE(group, core::NULL_NODE);
+        ASSERT_NE(enabled_camera, core::NULL_NODE);
+        ASSERT_NE(disabled_camera, core::NULL_NODE);
+
+        gui::NativeScenePanel panel(&manager());
+        gui::PanelDrawContext ctx;
+        ctx.scene = &scene;
+        const auto action = "scene_panel:remove_disabled_cameras:" + std::to_string(group);
+
+        auto* menu_document = openCameraMenu(panel, ctx, group);
+        ASSERT_NE(menu_document, nullptr);
+        auto* remove_disabled = menu_document->QuerySelector("[data-ctx-action='" + action + "']");
+        ASSERT_NE(remove_disabled, nullptr);
+        EXPECT_TRUE(remove_disabled->HasAttribute("disabled"));
+        remove_disabled->DispatchEvent("click", {});
+        panel.preload(ctx);
+        EXPECT_NE(scene.getNodeById(enabled_camera), nullptr);
+        EXPECT_NE(scene.getNodeById(disabled_camera), nullptr);
+
+        scene.setCameraTrainingEnabled(disabled_camera, false);
+        scene_manager.selectNodesById({disabled_camera});
+        menu_document = openCameraMenu(panel, ctx, group);
+        ASSERT_NE(menu_document, nullptr);
+        EXPECT_EQ(scene_manager.getSelectedNodeIds(), std::vector<core::NodeId>{disabled_camera});
+        remove_disabled = menu_document->QuerySelector("[data-ctx-action='" + action + "']");
+        ASSERT_NE(remove_disabled, nullptr);
+        EXPECT_FALSE(remove_disabled->HasAttribute("disabled"));
+        remove_disabled->DispatchEvent("click", {});
+        panel.preload(ctx);
+        EXPECT_NE(scene.getNodeById(enabled_camera), nullptr);
+        EXPECT_EQ(scene.getNodeById(disabled_camera), nullptr);
+        EXPECT_TRUE(scene_manager.getSelectedNodeIds().empty());
+
+        const auto undo = op::undoHistory().undo();
+        ASSERT_TRUE(undo.success) << undo.error;
+        const auto* restored = scene.getNodeByUuid(disabled_uuid);
+        ASSERT_NE(restored, nullptr);
+        EXPECT_FALSE(restored->training_enabled);
     }
 
     TEST_F(ScenePanelRefreshTest, ContextMenuDuplicateRefreshesLiveTree) {

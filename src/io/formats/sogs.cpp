@@ -13,6 +13,7 @@
 #include "core/error_reporter.hpp"
 #include "core/file_extensions.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
 #include "core/sh_value_quant_kernels.hpp"
@@ -22,7 +23,8 @@
 #include "core/tensor_completion.hpp"
 #include "core/tensor_export.hpp"
 #include "core/tensor_sh.hpp"
-#include "cuda/kmeans.hpp"
+#include "cuda/emeans.hpp"
+#include "formats/archive_member_names.hpp"
 #include "io/atomic_output.hpp"
 #include "io/error.hpp"
 #include <algorithm>
@@ -985,7 +987,7 @@ namespace lfs::io {
                 LOG_TIMER_DEBUG("SOG load: archive read");
 
                 std::error_code file_error;
-                const uintmax_t archive_size = std::filesystem::file_size(path, file_error);
+                const uintmax_t archive_size = lfs::core::native_fs::file_size(path, file_error);
                 if (file_error) {
                     return std::unexpected(std::format(
                         "Failed to inspect SOG archive: {}", file_error.message()));
@@ -1047,7 +1049,7 @@ namespace lfs::io {
                         return std::unexpected(std::format(
                             "SOG archive contains more than {} entries", MAX_ARCHIVE_ENTRIES));
                     }
-                    const char* const pathname = archive_entry_pathname(entry);
+                    const char* const pathname = archive_member_name(entry);
                     if (!pathname) {
                         return std::unexpected("SOG archive entry has no valid pathname");
                     }
@@ -1249,18 +1251,18 @@ namespace lfs::io {
         std::optional<std::vector<uint8_t>>* license_bytes) {
         if (license_bytes) {
             std::vector<std::filesystem::path> candidates;
-            for (const auto& entry : std::filesystem::directory_iterator(path)) {
+            for (const auto& entry : lfs::core::native_fs::directory_iterator(path)) {
                 if (is_sog_license_member(core::path_to_utf8(entry.path().filename())) &&
-                    std::filesystem::is_regular_file(entry.symlink_status()))
-                    candidates.push_back(entry.path());
+                    lfs::core::native_fs::is_regular_file(lfs::core::native_fs::entry_symlink_status(path, entry)))
+                    candidates.push_back(lfs::core::native_fs::entry_path(path, entry.path()));
             }
             std::sort(candidates.begin(), candidates.end());
             for (const auto& candidate : candidates) {
-                const auto size = std::filesystem::file_size(candidate);
+                const auto size = lfs::core::native_fs::file_size(candidate);
                 if (size > 64 * 1024)
                     continue;
                 std::vector<uint8_t> bytes(static_cast<size_t>(size));
-                std::ifstream file(candidate, std::ios::binary);
+                std::ifstream file(lfs::core::native_fs::native_path(candidate), std::ios::binary);
                 if (size && !file.read(reinterpret_cast<char*>(bytes.data()),
                                        static_cast<std::streamsize>(size)))
                     return make_error(ErrorCode::READ_FAILURE, "Cannot read complete SOG license", candidate);
@@ -1271,12 +1273,12 @@ namespace lfs::io {
         auto ready = prepare_sog_entries([&](const std::string& name, size_t limit) -> Result<std::vector<uint8_t>> {
             const auto file_path = path / core::utf8_to_path(name);
             std::error_code ec;
-            const auto size = std::filesystem::file_size(file_path, ec);
+            const auto size = lfs::core::native_fs::file_size(file_path, ec);
             if (ec)
                 return make_error(ErrorCode::READ_FAILURE, ec.message(), file_path);
             if (!size || size > limit)
                 return make_error(ErrorCode::CORRUPTED_DATA, "Invalid SOG entry size", file_path);
-            std::ifstream file(file_path, std::ios::binary);
+            std::ifstream file(lfs::core::native_fs::native_path(file_path), std::ios::binary);
             std::vector<uint8_t> bytes(static_cast<size_t>(size));
             if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)))
                 return make_error(ErrorCode::READ_FAILURE, "Cannot read complete SOG entry", file_path);
@@ -1293,9 +1295,9 @@ namespace lfs::io {
         try {
             if (license_bytes)
                 license_bytes->reset();
-            if (!std::filesystem::exists(path))
+            if (!lfs::core::native_fs::exists(path))
                 return make_error(ErrorCode::PATH_NOT_FOUND, "SOG file/directory does not exist", path);
-            if (core::has_extension(path, ".sog") && !std::filesystem::is_directory(path)) {
+            if (core::has_extension(path, ".sog") && !lfs::core::native_fs::is_directory(path)) {
                 auto result = read_sog_bundle(path, license_bytes);
                 if (!result)
                     return make_error(ErrorCode::DECODING_FAILED, result.error(), path);
@@ -1303,7 +1305,7 @@ namespace lfs::io {
             }
             if (path.filename() == "meta.json")
                 return read_sog_directory(path.parent_path(), license_bytes);
-            if (std::filesystem::is_directory(path))
+            if (lfs::core::native_fs::is_directory(path))
                 return read_sog_directory(path, license_bytes);
             return make_error(ErrorCode::UNSUPPORTED_FORMAT, "Unknown SOG format", path);
         } catch (const std::bad_alloc&) {
@@ -1351,7 +1353,8 @@ namespace lfs::io {
                     return make_error(ErrorCode::ARCHIVE_CREATION_FAILED, "Failed to allocate archive structure", output_path_);
                 }
 
-                if (archive_write_set_format_zip(a_) != ARCHIVE_OK) {
+                if (archive_write_set_format_zip(a_) != ARCHIVE_OK ||
+                    !use_utf8_zip_member_names(a_)) {
                     return make_error(ErrorCode::ARCHIVE_CREATION_FAILED,
                                       std::format("Failed to set ZIP format: {}", archive_error_string(a_) ? archive_error_string(a_) : "unknown error"), output_path_);
                 }
@@ -1359,7 +1362,7 @@ namespace lfs::io {
                 // Use wide-character API on Windows for proper Unicode path handling
                 int result;
 #ifdef _WIN32
-                result = archive_write_open_filename_w(a_, output_path_.wstring().c_str());
+                result = archive_write_open_filename_w(a_, lfs::core::native_fs::native_path(output_path_).c_str());
 #else
                 result = archive_write_open_filename(a_, output_path_.c_str());
 #endif
@@ -1416,7 +1419,7 @@ namespace lfs::io {
                 const auto now = std::chrono::system_clock::now();
                 const auto time_t = std::chrono::system_clock::to_time_t(now);
 
-                archive_entry_set_pathname(entry, filename.c_str());
+                set_archive_member_name(entry, filename.c_str());
                 archive_entry_set_size(entry, static_cast<la_int64_t>(size));
                 archive_entry_set_filetype(entry, AE_IFREG);
                 archive_entry_set_perm(entry, 0644);
@@ -1469,15 +1472,23 @@ namespace lfs::io {
     } // anonymous namespace
 
     Result<void> encode_sog(const SplatData& splat_data, const SogEncodeOptions& options_in, SogSink& archive) {
+        // The SOG reader refuses more splats than MAX_SOG_SPLATS, so the export refuses them before writing anything.
+        const auto export_count = splat_data.has_deleted_mask() ? static_cast<size_t>(splat_data.visible_count())
+                                                                : splat_data.size();
+        if (export_count > MAX_SOG_SPLATS) {
+            return make_error(ErrorCode::INVALID_DATASET,
+                              std::format("SOG export supports at most {} visible splats (got {})", MAX_SOG_SPLATS,
+                                          export_count),
+                              options_in.output_path);
+        }
         if (splat_data.has_deleted_mask()) {
-            const auto visible_count = static_cast<size_t>(splat_data.visible_count());
-            if (visible_count == 0) {
+            if (export_count == 0) {
                 return make_error(ErrorCode::EMPTY_DATASET, "No visible splats to write", options_in.output_path);
             }
-            if (visible_count < splat_data.size()) {
+            if (export_count < splat_data.size()) {
                 auto compacted = splat_data.clone();
                 compacted.apply_deleted();
-                if (compacted.size() != visible_count) {
+                if (compacted.size() != export_count) {
                     return make_error(ErrorCode::INVALID_DATASET,
                                       "Failed to prepare visible splats for SOG export",
                                       options_in.output_path);
@@ -1550,7 +1561,7 @@ namespace lfs::io {
             double t_archive_done_ms = 0.0;
 
             const auto join_sh_kmeans_if_started = [&]() {
-                // The k-means kernel has no cancellation token, so cancellation checkpoints must join it.
+                // The e-means kernel has no cancellation token, so cancellation checkpoints must join it.
                 if (sh_kmeans_future.valid() && !sh_kmeans_result) {
                     sh_kmeans_result.emplace(sh_kmeans_future.get());
                 }
@@ -1589,7 +1600,7 @@ namespace lfs::io {
                                1024;
                 palette_size = std::clamp(palette_size, 1, num_rows_int);
 
-                // k-means expects 1D float32 swizzled layout. Resident shN may be:
+                // e-means expects 1D float32 swizzled layout. Resident shN may be:
                 //  - Float32 swizzled
                 //  - Float16 pad-dropped q16 — must dequant+reswizzle first
                 //  - any other dtype/layout is rejected
@@ -1652,13 +1663,13 @@ namespace lfs::io {
                 sh_kmeans_future = std::async(
                     std::launch::async,
                     [shN_float_swizzled, num_rows, sh_coeffs, palette_size,
-                     iterations = options.kmeans_iterations, fast = options.fast_webp, export_started]() mutable {
+                     fast = options.fast_webp, export_started]() mutable {
                         const lfs::core::GpuBackendScope backend_scope(
                             *lfs::core::gpu_backend_of(shN_float_swizzled));
                         const auto started = std::chrono::steady_clock::now();
-                        auto [centroids, labels] = lfs::io::kmeans_sh_swizzled(
+                        auto [centroids, labels] = lfs::io::emeans_sh_swizzled(
                             shN_float_swizzled, static_cast<int>(num_rows), sh_coeffs,
-                            palette_size, iterations, fast);
+                            palette_size);
                         if (fast) {
                             // Deliver CPU inputs with the future so packing can
                             // proceed without a later default-stream readback.
@@ -1959,16 +1970,25 @@ namespace lfs::io {
                 }
             });
             pack_ms += milliseconds(means_pack_started, std::chrono::steady_clock::now());
-            constexpr int OVERLAPPED_WEBP_METHOD = 4;
-            constexpr float OVERLAPPED_WEBP_QUALITY = 100.0f;
-            constexpr int CRITICAL_WEBP_METHOD = 1;
-            constexpr float CRITICAL_CENTROIDS_WEBP_QUALITY = 100.0f;
-            constexpr float CRITICAL_LABELS_WEBP_QUALITY = 90.0f;
+            constexpr int MEANS_L_WEBP_METHOD = 2;
+            constexpr float MEANS_L_WEBP_QUALITY = 25.0f;
+            constexpr int MEANS_U_WEBP_METHOD = 2;
+            constexpr float MEANS_U_WEBP_QUALITY = 25.0f;
+            constexpr int QUATS_WEBP_METHOD = 4;
+            constexpr float QUATS_WEBP_QUALITY = 75.0f;
+            constexpr int SCALES_WEBP_METHOD = 5;
+            constexpr float SCALES_WEBP_QUALITY = 75.0f;
+            constexpr int SH0_WEBP_METHOD = 4;
+            constexpr float SH0_WEBP_QUALITY = 0.0f;
+            constexpr int CRITICAL_CENTROIDS_WEBP_METHOD = 4;
+            constexpr float CRITICAL_CENTROIDS_WEBP_QUALITY = 50.0f;
+            constexpr int CRITICAL_LABELS_WEBP_METHOD = 1;
+            constexpr float CRITICAL_LABELS_WEBP_QUALITY = 0.0f;
 
             queue_webp("means_l.webp", means_l, width, height,
-                       OVERLAPPED_WEBP_METHOD, OVERLAPPED_WEBP_QUALITY);
+                       MEANS_L_WEBP_METHOD, MEANS_L_WEBP_QUALITY);
             queue_webp("means_u.webp", means_u, width, height,
-                       OVERLAPPED_WEBP_METHOD, OVERLAPPED_WEBP_QUALITY);
+                       MEANS_U_WEBP_METHOD, MEANS_U_WEBP_QUALITY);
 
             if (!report_progress(0.20f, "Rotations")) {
                 join_sh_kmeans_and_wait_for_webp_encodes();
@@ -2015,7 +2035,7 @@ namespace lfs::io {
             });
             pack_ms += milliseconds(quats_pack_started, std::chrono::steady_clock::now());
             queue_webp("quats.webp", quats, width, height,
-                       OVERLAPPED_WEBP_METHOD, OVERLAPPED_WEBP_QUALITY);
+                       QUATS_WEBP_METHOD, QUATS_WEBP_QUALITY);
 
             if (!report_progress(0.30f, "Scales k-means")) {
                 join_sh_kmeans_and_wait_for_webp_encodes();
@@ -2041,7 +2061,7 @@ namespace lfs::io {
             });
             pack_ms += milliseconds(scales_pack_started, std::chrono::steady_clock::now());
             queue_webp("scales.webp", scales_data, width, height,
-                       OVERLAPPED_WEBP_METHOD, OVERLAPPED_WEBP_QUALITY);
+                       SCALES_WEBP_METHOD, SCALES_WEBP_QUALITY);
 
             if (!report_progress(0.45f, "Colors k-means")) {
                 join_sh_kmeans_and_wait_for_webp_encodes();
@@ -2069,7 +2089,7 @@ namespace lfs::io {
             });
             pack_ms += milliseconds(sh0_pack_started, std::chrono::steady_clock::now());
             queue_webp("sh0.webp", sh0_data, width, height,
-                       OVERLAPPED_WEBP_METHOD, OVERLAPPED_WEBP_QUALITY);
+                       SH0_WEBP_METHOD, SH0_WEBP_QUALITY);
 
             if (auto result = archive_ready_webps(); !result) {
                 return std::unexpected(result.error());
@@ -2080,7 +2100,7 @@ namespace lfs::io {
             std::vector<uint8_t> sh_labels_buf;
 
             if (sh_degree > 0) {
-                if (!report_progress(0.60f, "SH k-means")) {
+                if (!report_progress(0.60f, "SH e-means")) {
                     join_sh_kmeans_and_wait_for_webp_encodes();
                     return make_error(ErrorCode::CANCELLED, "Export cancelled by user");
                 }
@@ -2113,7 +2133,7 @@ namespace lfs::io {
                 const auto* sh_centroids_ptr = static_cast<const float*>(sh_centroids_cpu.data_ptr());
                 const int actual_palette_size = static_cast<int>(sh_centroids.size(0));
 
-                // Keep the full SH tensor in source layout for k-means, then regroup only
+                // Keep the full SH tensor in source layout for e-means, then regroup only
                 // the much smaller centroid table into the SOG texture/codebook layout.
                 std::vector<float> sh_centroids_grouped(actual_palette_size * sh_dims);
                 for (int i = 0; i < actual_palette_size; ++i) {
@@ -2148,7 +2168,7 @@ namespace lfs::io {
                 }
 
                 queue_webp("shN_centroids.webp", sh_centroids_buf, centroids_width, centroids_height,
-                           CRITICAL_WEBP_METHOD, CRITICAL_CENTROIDS_WEBP_QUALITY);
+                           CRITICAL_CENTROIDS_WEBP_METHOD, CRITICAL_CENTROIDS_WEBP_QUALITY);
 
                 auto sh_labels_cpu = sh_labels.to_pageable_host();
                 const auto* sh_labels_ptr = static_cast<const int32_t*>(sh_labels_cpu.data_ptr());
@@ -2171,7 +2191,7 @@ namespace lfs::io {
                 pack_ms += milliseconds(sh_labels_pack_started, std::chrono::steady_clock::now());
 
                 queue_webp("shN_labels.webp", sh_labels_buf, width, height,
-                           CRITICAL_WEBP_METHOD, CRITICAL_LABELS_WEBP_QUALITY);
+                           CRITICAL_LABELS_WEBP_METHOD, CRITICAL_LABELS_WEBP_QUALITY);
 
                 sh_n_meta["count"] = actual_palette_size;
                 sh_n_meta["bands"] = sh_degree;
@@ -2333,7 +2353,7 @@ namespace lfs::io {
         public:
             explicit DirectorySink(std::filesystem::path directory) : directory_(std::move(directory)) {}
             Result<void> add_file(const std::string& name, const void* bytes, size_t size) override {
-                std::ofstream file(directory_ / name, std::ios::binary | std::ios::trunc);
+                std::ofstream file(lfs::core::native_fs::native_path(directory_ / name), std::ios::binary | std::ios::trunc);
                 file.write(static_cast<const char*>(bytes), static_cast<std::streamsize>(size));
                 file.close();
                 if (!file)
@@ -2342,7 +2362,7 @@ namespace lfs::io {
             }
         };
         try {
-            std::filesystem::create_directories(options.output_path);
+            lfs::core::native_fs::create_directories(options.output_path);
             DirectorySink sink(options.output_path);
             return encode_sog(data, options, sink);
         } catch (const std::exception& e) {

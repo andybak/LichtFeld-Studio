@@ -38,6 +38,7 @@ namespace lfs::vis {
         std::shared_ptr<const lfs::core::Tensor> image, depth;
         float start_position = 0, end_position = 1;
         bool normalize_x_to_panel = false, flip_y = false, spatial_filter = false;
+        ViewportEnvironment environment{};
         glm::ivec2 image_size{0}, allocation_size{0};
         glm::vec2 uv_scale{1}, uv_clamp_max{1}, texcoord_scale{1}, texcoord_offset{0};
     };
@@ -82,6 +83,7 @@ namespace lfs::vis {
         glm::mat4 grid_projection{1.0f};
         glm::mat4 grid_view_projection{1.0f};
         glm::vec3 grid_view_position{0.0f, 0.0f, 0.0f};
+        glm::vec3 grid_pivot{0.0f, 0.0f, 0.0f};
         int grid_plane = 2;
         float grid_opacity = 1.0f;
         bool grid_orthographic = false;
@@ -112,7 +114,14 @@ namespace lfs::vis {
         // viewport pass.
         glm::mat4 mesh_view_projection{1.0f};
         glm::vec3 mesh_camera_position{0.0f};
+        glm::vec3 mesh_camera_backward{0.0f, 0.0f, 1.0f};
+        bool mesh_depth_view = false;
+        float mesh_depth_view_min = 0.0f;
+        float mesh_depth_view_max = 1.0f;
+        bool mesh_depth_grayscale = false;
         std::vector<ViewportMeshDrawItem> mesh_items;
+        // A mesh capture is pending: keep the scene composite before overlays.
+        bool capture_scene = false;
         std::vector<ViewportMeshPanel> mesh_panels;
 
         // GPU-rendered equirect environment background. Replaces the old CPU

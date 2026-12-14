@@ -7,6 +7,8 @@
 #include "core/tensor_fwd.hpp"
 #include "rendering/scene_temporal_resolve.hpp"
 #include "rendering/temporal_frame_tracker.hpp"
+#include "vulkan_depth_blit_pass.hpp"
+#include "vulkan_environment_pass.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -44,6 +46,7 @@ namespace lfs::vis {
         std::optional<TemporalFrameInput> temporal_input;
         SceneTemporalResolveSettings temporal_settings;
         SceneTemporalQuality temporal_quality = SceneTemporalQuality::Balanced;
+        VulkanDepthBlitParams depth_blit{};
         // Valid-region UV for padded panel textures (default identity).
         glm::vec2 uv_scale{1.0f, 1.0f};
         glm::vec2 uv_clamp_max{1.0f, 1.0f};
@@ -53,6 +56,8 @@ namespace lfs::vis {
         // Set only for a panel rendered at the reconstruction input resolution.
         // Reference and ground-truth panels must remain unfiltered.
         bool spatial_filter = false;
+        // Scene-panel sky camera, shared by presentation and lazy capture.
+        VulkanEnvironmentParams environment{};
     };
 
     struct VulkanSplitViewParams {
@@ -65,6 +70,17 @@ namespace lfs::vis {
         glm::ivec2 coordinate_extent{0, 0};
         glm::vec3 background{0.0f};
         bool exact_texel_sampling = false;
+
+        [[nodiscard]] glm::ivec4 contentRectAt(glm::ivec2 viewport_size) const {
+            if (coordinate_extent.x <= 0 || coordinate_extent.y <= 0)
+                return content_rect;
+            const glm::vec2 scale = glm::vec2(viewport_size) / glm::vec2(coordinate_extent);
+            const glm::ivec2 origin(content_rect.x, content_rect.y);
+            const glm::ivec2 size(content_rect.z, content_rect.w);
+            const glm::ivec2 first(glm::round(glm::vec2(origin) * scale));
+            const glm::ivec2 last(glm::round(glm::vec2(origin + size) * scale));
+            return {first, glm::max(last - first, glm::ivec2(1))};
+        }
     };
 
     // GPU split-view composite. Replaces the CPU compositeSplitImages scanline loop

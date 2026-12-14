@@ -4,6 +4,7 @@
 #include "core/error.hpp"
 #include "core/export.hpp"
 #include "core/splat_data.hpp"
+#include "dirty_flags.hpp"
 #include "lod_page_cache.hpp"
 #include "render_target_id.hpp"
 #include "rendering/rendering.hpp"
@@ -11,11 +12,13 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace lfs::vis {
     class SceneTrainingInterop;
+    class SceneCustomEffects;
     // Scene APIs are selected once per platform. Opaque output handles describe
     // compositor transport, independent of the API that rasterizes the scene.
     class LFS_VIS_API SceneRenderer {
@@ -37,6 +40,11 @@ namespace lfs::vis {
             std::uint64_t lod_page_generation = 0;
             // True while page decodes/uploads are still in flight.
             bool lod_streaming_active = false;
+            bool stochastic_accumulation_active = false;
+            // The host a requested custom effect draw runs; it drew with the
+            // built-in programs while no published program set holds it.
+            bool custom_active = false;
+            bool custom_pending = false;
             rendering::ViewerBackend viewer_backend = rendering::ViewerBackend::Vulkan;
         };
         enum class SelectionMaskShape : std::uint32_t {
@@ -63,6 +71,7 @@ namespace lfs::vis {
             // sample into the actual output image size for the selected slot.
             glm::ivec2 source_size{0, 0};
             RenderTargetId target{};
+            bool require_exact_depth = false;
         };
         enum class ReadbackTicketStatus : std::uint8_t {
             NotReady = 0,
@@ -95,6 +104,9 @@ namespace lfs::vis {
             core::Tensor& destination;
             glm::ivec2 offset{0, 0};
             Kind kind = Kind::Color;
+            // Color only: copy source rows [source_y, source_y + source_height); 0 height means all rows.
+            int source_y = 0;
+            int source_height = 0;
         };
         struct ReadbackStats {
             size_t outstanding = 0;
@@ -130,8 +142,9 @@ namespace lfs::vis {
         virtual std::expected<void, std::string> readOutputImageIntoCpuHwc(RenderTargetId, core::Tensor&, int, int) const = 0;
         virtual std::expected<float, std::string> sampleDepthAtPixel(const DepthSampleRequest&) const = 0;
         virtual std::expected<uint64_t, std::string> submitReadbackTicket(const ReadbackRequest&) const = 0;
-        std::expected<uint64_t, std::string> submitReadOutputImageIntoCpuHwcTicket(RenderTargetId target, core::Tensor& destination, int x, int y) const {
-            return submitReadbackTicket({target, destination, {x, y}, ReadbackRequest::Kind::Color});
+        std::expected<uint64_t, std::string> submitReadOutputImageIntoCpuHwcTicket(RenderTargetId target, core::Tensor& destination, int x, int y,
+                                                                                   int source_y = 0, int source_height = 0) const {
+            return submitReadbackTicket({target, destination, {x, y}, ReadbackRequest::Kind::Color, source_y, source_height});
         }
         std::expected<uint64_t, std::string> submitReadOutputDepthImageTicket(RenderTargetId target, core::Tensor& destination) const {
             return submitReadbackTicket({target, destination, {}, ReadbackRequest::Kind::Depth});
@@ -157,10 +170,13 @@ namespace lfs::vis {
         virtual void configureLod(const LodSettings&) = 0;
         virtual GpuLodSelectionStatus gpuLodSelectionStatus(RenderTargetId) const = 0;
         virtual std::optional<LodPageCache::Snapshot> ensureLodPageCacheSnapshot(const core::SplatData&) { return std::nullopt; }
+        virtual void invalidateStochasticHistory(DirtyMask) {}
         virtual void setCameraNavigating(bool) {}
         virtual bool takeRefinementRequest() { return false; }
         // Optional capability; its trainer protocol is defined separately.
         virtual SceneTrainingInterop* trainingInterop() { return nullptr; }
+        // Optional capability: user shader programs (scene_custom_effects.hpp).
+        virtual SceneCustomEffects* customEffects() { return nullptr; }
     };
     class LFS_VIS_API PointSceneRenderer {
     public:
@@ -202,6 +218,16 @@ namespace lfs::vis {
             bool desaturate = false;
         };
 
+        // Extruded polygon: the outline in local XY over |z| <= half_depth.
+        // The vertices must outlive the render call.
+        struct CropPolygon {
+            glm::mat4 to_local{1.0f};
+            std::span<const glm::vec2> vertices;
+            float half_depth = 1.0f;
+            bool inverse = false;
+            bool desaturate = false;
+        };
+
         struct RenderRequest {
             // Positions/colors are float [N, 3] tensors in resident GPU or CPU
             // storage. Uploads cache ownership and caller-provided content
@@ -236,6 +262,7 @@ namespace lfs::vis {
             // dropped (default) or rendered desaturated.
             std::optional<CropBox> crop;
             std::optional<CropEllipsoid> crop_ellipsoid;
+            std::optional<CropPolygon> crop_polygon;
 
             glm::mat4 view{1.0f};
             glm::mat4 view_projection{1.0f};
@@ -246,6 +273,7 @@ namespace lfs::vis {
             // expose their dependency and leave the wait on the GPU.
             bool synchronize_output = false;
             bool orthographic = false;
+            bool equirectangular = false;
             float ortho_scale = 1.0f;
             float focal_y = 1.0f;
             float voxel_size = 0.01f;
@@ -261,7 +289,8 @@ namespace lfs::vis {
         virtual lfs::Result<float> sampleDepthAtPixel(const DepthSampleRequest&) = 0;
         virtual bool takeRefinementRequest() { return false; }
         virtual std::expected<RenderResult, std::string> render(const RenderRequest&, RenderTargetId) = 0;
-        virtual std::expected<std::shared_ptr<core::Tensor>, std::string> readOutputImage(RenderTargetId) = 0;
+        // rgba8 reads CPU UInt8 HWC, including a transparent clear. The default stays float RGB.
+        virtual std::expected<std::shared_ptr<core::Tensor>, std::string> readOutputImage(RenderTargetId, bool rgba8 = false) = 0;
         virtual lfs::Result<SceneRenderer::OutputTensors> readOutputTensors(RenderTargetId) const;
         virtual bool hasRenderTarget(RenderTargetId) const = 0;
         virtual bool releaseRenderTarget(RenderTargetId) = 0;

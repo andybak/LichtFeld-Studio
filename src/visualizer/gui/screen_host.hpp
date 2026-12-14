@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -32,9 +33,14 @@ namespace lfs::vis {
     class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
 } // namespace lfs::vis
 
+namespace lfs::vis::input {
+    class InputBindings;
+} // namespace lfs::vis::input
+
 namespace lfs::vis::gui {
 
     class GlobalContextMenu;
+    class PropertiesTabRailTestAccess;
 
     // Chrome data bound to the screen documents.
     struct ChromeItem {
@@ -42,6 +48,7 @@ namespace lfs::vis::gui {
         Rml::String label{};
         Rml::String icon{};
         Rml::String tooltip{};
+        Rml::String dom_id{};
         int kind = 0;
         bool active = false;
         bool closeable = false;
@@ -57,10 +64,13 @@ namespace lfs::vis::gui {
         std::vector<ChromeItem> items;
         std::vector<ChromeItem> right_items;
         bool is_view = false;
+        bool is_properties = false;
         bool hovered = false;
         bool active = false;
         bool maximized = false;
         Rml::String view_label;
+        Rml::String rail_id;
+        std::vector<ChromeItem> tabs; // Tab header items, drawn as the category rail
 
         bool operator==(const ChromeArea&) const = default;
     };
@@ -135,6 +145,13 @@ namespace lfs::vis::gui {
         // of the panel's enabled state (the owner syncs those).
         void setExternallyManaged(std::vector<std::string> editors);
 
+        // The tab step a key press asks for through the sidebar category actions: +1 or -1,
+        // 0 for a held-key repeat the binding does not repeat, nullopt for any other key.
+        // While a text field has focus only Ctrl or Cmd chords without Alt step, so keys
+        // that type into the field stay with it; Ctrl+Alt is AltGr on Windows.
+        [[nodiscard]] static std::optional<int> sidebarCategoryStep(
+            const input::InputBindings& bindings, const FrameInputEvent& event, bool typing);
+
         [[nodiscard]] PropertiesEditor& properties() { return properties_; }
         [[nodiscard]] const PropertiesEditor& properties() const { return properties_; }
         [[nodiscard]] bool isEditorVisible(std::string_view editor) const;
@@ -151,12 +168,22 @@ namespace lfs::vis::gui {
 
     private:
         friend class lfs::vis::SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
+        friend class PropertiesTabRailTestAccess;
 
         AreaEditor& editorFor(std::string_view editor);
+        void bindChromeModel(Rml::Context* context);
+        // Sizes the category rail tabs to their rotated labels, shows the scroll buttons when
+        // they overflow, keeps a moved active tab in view and opens the rail edge beside it.
+        void syncTabRails();
+        bool layoutTabRail(const ChromeArea& area, Rml::Element* rail);
+        [[nodiscard]] bool pointerOverTabRail(float x, float y) const;
         void syncPanelEditors();
         void rebuildChrome();
         void updateOverlay();
         void handleAction(int area, const std::string& action, float x, float y);
+        // Steps the properties tabs for the sidebar category actions while the pointer is
+        // over a properties area, before a focused field or another context takes the key.
+        bool interceptCategoryInput(const PanelInputState& input);
         void applyGesture(const screen::GestureCommand& command);
         void mutate(const std::function<void(screen::Screen&)>& fn);
         [[nodiscard]] bool pointerOverHeader(float x, float y) const;
@@ -200,6 +227,10 @@ namespace lfs::vis::gui {
         CachedUiContextRender chrome_cache_;
         bool chrome_dirty_ = true;
         bool chrome_pointer_inside_ = false;
+        bool tab_rails_dirty_ = true;
+        // The active tab, its top and height in the strip, and the strip height the rail last
+        // scrolled into view. The user's own scrolling keeps its offset until one changes.
+        std::tuple<Rml::String, float, float, float> tab_rail_revealed_{};
         struct PendingAction {
             int area = 0;
             std::string action;

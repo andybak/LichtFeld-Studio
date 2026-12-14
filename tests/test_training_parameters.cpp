@@ -2,11 +2,13 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/checkpoint_format.hpp"
 #include "core/logger.hpp"
 #include "core/optimization_properties.hpp"
 #include "core/parameters.hpp"
 #include "core/property_registry.hpp"
 #include "python/lfs/py_params.hpp"
+#include "training/progress.hpp"
 
 #include "core/checkpoint_format.hpp"
 #include <algorithm>
@@ -117,7 +119,7 @@ namespace {
     TEST_F(TrainingParametersTest, ResolvesMrnfFactorySentinels) {
         const auto defaults = OptimizationParameters::defaults_for_strategy("mrnf");
 
-        EXPECT_FLOAT_EQ(resolved<float>(defaults, "opacity_lr"), 0.012f);
+        EXPECT_FLOAT_EQ(resolved<float>(defaults, "opacity_lr"), 0.025f);
         EXPECT_EQ(resolved<int>(defaults, "max_cap"), 5'000'000);
         EXPECT_FLOAT_EQ(resolved<float>(defaults, "min_opacity"), 1.0f / 255.0f);
         EXPECT_FLOAT_EQ(resolved<float>(defaults, "opacity_reg"), 0.0f);
@@ -132,9 +134,9 @@ namespace {
         const std::set<std::string> canonical = {"mcmc", "mrnf", "igs+"};
         const std::map<std::string, std::vector<std::string>> expected = {
             {"means_lr_end", {"mrnf"}},
+            {"ray_depth_lr", {"mrnf"}},
             {"scaling_lr_end", {"mrnf"}},
             {"late_lr_anneal", {"mrnf"}},
-            {"growth_grad_threshold", {"mrnf"}},
             {"grow_fraction", {"mrnf"}},
             {"grow_until_iter", {"mrnf"}},
             {"opacity_decay", {"mrnf"}},
@@ -237,10 +239,11 @@ namespace {
     }
 
     TEST_F(TrainingParametersTest, DefaultsForStrategyCanonicalizesAliasesAndFallbacks) {
-        EXPECT_FLOAT_EQ(OptimizationParameters::defaults_for_strategy("mnrf").opacity_lr, 0.012f);
-        EXPECT_FLOAT_EQ(OptimizationParameters::defaults_for_strategy("lfs").opacity_lr, 0.012f);
-        EXPECT_FLOAT_EQ(OptimizationParameters::defaults_for_strategy("").opacity_lr, 0.012f);
-        EXPECT_FLOAT_EQ(OptimizationParameters::defaults_for_strategy("garbage").opacity_lr, 0.012f);
+        // refine_every 163 is MRNF's alone (MCMC 100, IGS+ 500).
+        EXPECT_EQ(OptimizationParameters::defaults_for_strategy("mnrf").refine_every, 163u);
+        EXPECT_EQ(OptimizationParameters::defaults_for_strategy("lfs").refine_every, 163u);
+        EXPECT_EQ(OptimizationParameters::defaults_for_strategy("").refine_every, 163u);
+        EXPECT_EQ(OptimizationParameters::defaults_for_strategy("garbage").refine_every, 163u);
     }
 
     // This checks the serialized surface, not C++ struct completeness: a member absent from both
@@ -329,6 +332,94 @@ namespace {
 
         EXPECT_TRUE(json.contains("iterations"));
         EXPECT_TRUE(PropertyRegistry::instance().get_group_snapshot("optimization"));
+    }
+
+    TEST_F(TrainingParametersTest, IterationsRegistryRangeIsTheTrainerLimit) {
+        const auto meta = optimization_meta("iterations");
+        ASSERT_TRUE(meta.min_value.has_value() && meta.max_value.has_value());
+        const auto maximum = static_cast<size_t>(*meta.max_value);
+        ASSERT_EQ(static_cast<double>(maximum), *meta.max_value);
+
+        auto params = OptimizationParameters::mrnf_defaults();
+        params.iterations = maximum;
+        EXPECT_TRUE(params.validate().empty()) << params.validate();
+        params.iterations = maximum + 1;
+        EXPECT_FALSE(params.validate().empty());
+        params.iterations = static_cast<size_t>(*meta.min_value);
+        EXPECT_TRUE(params.validate().empty()) << params.validate();
+        params.iterations = static_cast<size_t>(*meta.min_value) - 1;
+        EXPECT_FALSE(params.validate().empty());
+    }
+
+    TEST_F(TrainingParametersTest, NormalSupervisionAtTheLastSignedIteration) {
+        auto p = OptimizationParameters::mrnf_defaults();
+        constexpr int last = std::numeric_limits<int>::max();
+        p.iterations = last;
+        p.use_normal_loss = true;
+        p.normal_start_fraction = p.normal_end_fraction = 1.0f;
+        EXPECT_FALSE(p.normal_supervision_active(1));
+        EXPECT_FALSE(p.normal_supervision_active(last - 1));
+        EXPECT_TRUE(p.normal_supervision_active(last));
+    }
+
+    TEST_F(TrainingParametersTest, CompletedIterationHasAWideSuccessor) {
+        constexpr int last = std::numeric_limits<int>::max();
+        EXPECT_EQ(lfs::training::next_training_iteration(0), 1);
+        EXPECT_EQ(lfs::training::next_training_iteration(last - 1), last);
+        EXPECT_EQ(lfs::training::next_training_iteration(last), int64_t{last} + 1);
+    }
+
+    TEST_F(TrainingParametersTest, LargeControllerTailStartsAtZero) {
+        auto p = OptimizationParameters::mrnf_defaults();
+        p.ppisp_controller_activation_step = -1;
+        p.steps_scaler = 1'000'000.0f;
+        EXPECT_EQ(p.resolved_ppisp_controller_activation_step(std::numeric_limits<int>::max()), 0);
+    }
+
+    TEST_F(TrainingParametersTest, ControllerTailKeepsFloat32Rounding) {
+        auto p = OptimizationParameters::mrnf_defaults();
+        p.ppisp_controller_activation_step = -1;
+        p.steps_scaler = 1.0005f;
+        EXPECT_EQ(p.resolved_ppisp_controller_activation_step(30'000), 24'997);
+    }
+
+    TEST_F(TrainingParametersTest, GenericScalingKeepsFloat32ScheduleRounding) {
+        auto p = OptimizationParameters::mrnf_defaults();
+        p.scale_steps(0.66665f);
+        EXPECT_EQ(p.iterations, 20000u);
+        EXPECT_EQ(p.eval_steps.back(), 20000u);
+        EXPECT_EQ(p.save_steps.back(), 20000u);
+        p = OptimizationParameters::mrnf_defaults();
+        p.scale_steps(1.005f);
+        EXPECT_EQ(p.stop_refine, 28643u);
+        p = OptimizationParameters::mrnf_defaults();
+        p.scale_steps(1.0005f);
+        EXPECT_EQ(p.eval_steps.front(), 7003u);
+        EXPECT_EQ(p.iterations, 30015u);
+        p.iterations = std::numeric_limits<int>::max();
+        p.scale_steps(1.0f);
+        EXPECT_EQ(p.iterations, uint64_t{1} << 31);
+    }
+
+    TEST_F(TrainingParametersTest, StepScalingSaturatesOutOfDomainProducts) {
+        constexpr size_t saturated = std::numeric_limits<size_t>::max();
+        for (const float ratio : {1e20f, 0x1p63f, std::numeric_limits<float>::infinity(),
+                                  std::numeric_limits<float>::quiet_NaN()}) {
+            auto p = OptimizationParameters::mrnf_defaults();
+            p.iterations = 1;
+            p.scale_steps(ratio);
+            EXPECT_EQ(p.iterations, saturated);
+            EXPECT_FALSE(p.validate().empty());
+        }
+        for (const bool eval : {true, false}) {
+            auto p = OptimizationParameters::mrnf_defaults();
+            auto& steps = eval ? p.eval_steps : p.save_steps;
+            steps = {saturated / 2};
+            p.scale_steps(2.0f);
+            EXPECT_EQ(p.iterations, 60000u);
+            EXPECT_EQ(steps, (std::vector<size_t>{saturated}));
+            EXPECT_FALSE(p.validate().empty());
+        }
     }
 
     TEST_F(TrainingParametersTest, MissingRequiredJsonKeyStillThrows) {
@@ -497,6 +588,50 @@ namespace {
         const auto json = params.to_json();
         EXPECT_FALSE(json.at("ppisp_exposure_from_exif").get<bool>());
         EXPECT_FALSE(OptimizationParameters::from_json(json).ppisp_exposure_from_exif);
+    }
+
+    TEST_F(TrainingParametersTest, CheckpointRetentionDefaultsAndJsonRoundTrip) {
+        for (auto params : {OptimizationParameters::mcmc_defaults(), OptimizationParameters::mrnf_defaults()}) {
+            EXPECT_FALSE(params.keep_all_checkpoints);
+            params.keep_all_checkpoints = true;
+            EXPECT_TRUE(OptimizationParameters::from_json(params.to_json()).keep_all_checkpoints);
+            auto old_json = params.to_json();
+            old_json.erase("keep_all_checkpoints");
+            EXPECT_FALSE(OptimizationParameters::from_json(old_json).keep_all_checkpoints);
+        }
+    }
+
+    // Catches a run saved before calibration correction existed picking it up on resume, or a parameter file
+    // without the key missing the default.
+    TEST_F(TrainingParametersTest, CalibrationCorrectionStaysOffForRunsSavedWithoutIt) {
+        for (const auto& defaults : {OptimizationParameters::mcmc_defaults(), OptimizationParameters::mrnf_defaults(),
+                                     OptimizationParameters::igs_plus_defaults()}) {
+            SCOPED_TRACE(defaults.strategy);
+            ASSERT_TRUE(defaults.calibration_correction);
+            auto stored = defaults.to_json();
+            EXPECT_TRUE(OptimizationParameters::from_json(stored).calibration_correction);
+            stored["calibration_correction"] = false;
+            EXPECT_FALSE(OptimizationParameters::from_json(stored).calibration_correction);
+            stored.erase("calibration_correction");
+            EXPECT_FALSE(OptimizationParameters::from_json(stored).calibration_correction);
+
+            // The parameters of a .resume checkpoint and of a project's embedded checkpoint.
+            const auto checkpoint = nlohmann::json{{"optimization", stored}}.dump();
+            EXPECT_FALSE(lfs::core::parse_checkpoint_params_json(checkpoint).optimization.calibration_correction);
+            EXPECT_FALSE(lfs::core::parse_checkpoint_params_json(stored.dump()).optimization.calibration_correction);
+
+            // A parameter file is no saved run.
+            const auto path = std::filesystem::temp_directory_path() /
+                              ("lfs_calibration_correction_" + defaults.strategy + ".json");
+            std::ofstream(path) << nlohmann::json{{"optimization", stored}}.dump();
+            const auto config = lfs::core::param::read_optim_params_from_json(path);
+            ASSERT_TRUE(config) << config.error();
+            EXPECT_TRUE(config->calibration_correction);
+            const auto imported = lfs::core::param::read_training_parameters_from_json(path);
+            ASSERT_TRUE(imported) << imported.error().detail();
+            EXPECT_TRUE(imported->optimization.calibration_correction);
+            std::filesystem::remove(path);
+        }
     }
 
     TEST_F(TrainingParametersTest, MissingOptionalJsonValuesUseStrategyDefaults) {
@@ -890,15 +1025,16 @@ namespace {
         EXPECT_FLOAT_EQ(params.scale_reg_decay_power, 0.4f);
         EXPECT_FLOAT_EQ(params.erank_reg, 0.001f);
         EXPECT_FLOAT_EQ(params.dc_reg, 0.001f);
-        EXPECT_FLOAT_EQ(params.sh_rest_reg, 0.001f);
+        EXPECT_FLOAT_EQ(params.sh_rest_reg, 0.375f);
         EXPECT_FLOAT_EQ(params.lambda_dssim, 0.22f);
-        EXPECT_FLOAT_EQ(params.growth_grad_threshold, 0.00309693f);
         EXPECT_FLOAT_EQ(params.max_screen_share, 0.586511f);
         EXPECT_FLOAT_EQ(params.screen_share_penalty, 0.847085f);
         EXPECT_FLOAT_EQ(params.means_lr, 2.17871e-5f);
         EXPECT_EQ(params.refine_every, 163u);
         EXPECT_FLOAT_EQ(params.scaling_lr, 0.00828016f);
+        EXPECT_EQ(params.grow_until_iter, 27'500u);
         EXPECT_FLOAT_EQ(params.rotation_lr, 0.0015f);
+        EXPECT_FLOAT_EQ(params.opacity_lr, 0.025f);
         EXPECT_NEAR(params.scale_reg_at(0), 0.014f, 1.0e-7f);
         EXPECT_FLOAT_EQ(params.scale_reg_at(static_cast<int>(params.iterations)), 0.0f);
         EXPECT_TRUE(params.validate().empty()) << params.validate();
@@ -909,7 +1045,25 @@ namespace {
         EXPECT_FLOAT_EQ(roundtrip.scale_reg_decay_power, 0.4f);
         EXPECT_FLOAT_EQ(roundtrip.erank_reg, 0.001f);
         EXPECT_FLOAT_EQ(roundtrip.dc_reg, 0.001f);
-        EXPECT_FLOAT_EQ(roundtrip.sh_rest_reg, 0.001f);
+        EXPECT_FLOAT_EQ(roundtrip.sh_rest_reg, 0.375f);
+    }
+
+    // Files written before growth_exchange and growth_grad_threshold were removed still load; the keys are ignored.
+    TEST_F(TrainingParametersTest, RemovedGrowthKeysAreIgnoredOnLoad) {
+        auto expected = OptimizationParameters::mrnf_defaults();
+        expected.max_cap = 1234;
+        auto old_json = expected.to_json();
+        old_json["growth_exchange"] = true;
+        old_json["growth_grad_threshold"] = 0.5;
+        EXPECT_EQ(OptimizationParameters::from_json(old_json).to_json(), expected.to_json());
+
+        const auto path = std::filesystem::temp_directory_path() / "lfs_training_parameters_removed_keys.json";
+        std::ofstream(path) << old_json.dump();
+        const auto loaded = lfs::core::param::read_optim_params_from_json(path);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        EXPECT_EQ(loaded->to_json(), expected.to_json());
     }
 
     TEST_F(TrainingParametersTest, CapacityDefaultsRespectExplicitValues) {
@@ -1145,4 +1299,135 @@ namespace {
         }
     }
 
+    TEST_F(TrainingParametersTest, POPSpaRoundTripsAndLegacyAdmmKeysAreIgnored) {
+        OptimizationParameters params;
+        EXPECT_FALSE(params.enable_sparsity);
+        params.enable_sparsity = true;
+        params.popspa_target_count = 12345;
+        const auto json = params.to_json();
+        for (const auto* key : {"sparsity_method", "sparsify_steps", "init_rho", "prune_ratio"})
+            EXPECT_FALSE(json.contains(key)) << key;
+        const auto restored = OptimizationParameters::from_json(json);
+        EXPECT_TRUE(restored.enable_sparsity);
+        EXPECT_EQ(restored.popspa_target_count, 12345);
+        EXPECT_EQ(restored.resolved_total_iterations(), static_cast<int>(params.iterations) + 10000);
+        EXPECT_TRUE(restored.validate().empty()) << restored.validate();
+
+        // Files written while opacity ADMM existed still load: the ADMM keys are
+        // ignored and their sparsity flag now runs POPSpa.
+        auto legacy = json;
+        legacy["sparsity_method"] = "opacity_admm";
+        legacy["sparsify_steps"] = 15000;
+        legacy["init_rho"] = 0.0005f;
+        legacy["prune_ratio"] = 0.6f;
+        const auto from_legacy = OptimizationParameters::from_json(legacy);
+        EXPECT_TRUE(from_legacy.enable_sparsity);
+        EXPECT_EQ(from_legacy.popspa_target_count, 12345);
+        EXPECT_EQ(from_legacy.resolved_total_iterations(), restored.resolved_total_iterations());
+        EXPECT_TRUE(from_legacy.validate().empty()) << from_legacy.validate();
+    }
+
+    TEST_F(TrainingParametersTest, POPSpaSnapshotMayTargetPostprocessingIterations) {
+        lfs::core::param::TrainingParameters params;
+        params.optimization.enable_sparsity = true;
+        params.save_project_at_iteration = {params.optimization.iterations + 1};
+        EXPECT_TRUE(params.validate().empty()) << params.validate();
+        params.save_project_at_iteration = {static_cast<size_t>(params.optimization.resolved_total_iterations())};
+        EXPECT_TRUE(params.validate().empty()) << params.validate();
+        params.save_project_at_iteration = {static_cast<size_t>(params.optimization.resolved_total_iterations()) + 1};
+        EXPECT_FALSE(params.validate().empty());
+        params.optimization.enable_sparsity = false;
+        params.save_project_at_iteration = {params.optimization.iterations + 1};
+        EXPECT_FALSE(params.validate().empty());
+        params.save_project_at_iteration = {params.optimization.iterations};
+        EXPECT_TRUE(params.validate().empty()) << params.validate();
+    }
+
+    TEST_F(TrainingParametersTest, POPSpaRejectsInvalidConfigurationAndOverflow) {
+        OptimizationParameters baseline;
+        baseline.enable_sparsity = true;
+        auto params = baseline;
+        for (const auto member : {&OptimizationParameters::popspa_target_count,
+                                  &OptimizationParameters::popspa_projection_interval}) {
+            params = baseline;
+            params.*member = 0;
+            EXPECT_FALSE(params.validate().empty());
+        }
+        params = baseline;
+        params.popspa_first_prune_count = params.popspa_target_count - 1;
+        EXPECT_FALSE(params.validate().empty());
+        params = baseline;
+        params.popspa_sparsify_steps = std::numeric_limits<int>::max();
+        EXPECT_FALSE(params.validate().empty());
+        EXPECT_EQ(params.resolved_total_iterations(), std::numeric_limits<int>::max());
+        for (const auto member : {
+                 &OptimizationParameters::popspa_rho,
+                 &OptimizationParameters::popspa_erank_weight,
+                 &OptimizationParameters::popspa_thin_scale_weight,
+                 &OptimizationParameters::popspa_erank_epsilon,
+                 &OptimizationParameters::popspa_means_lr,
+                 &OptimizationParameters::popspa_scales_lr,
+                 &OptimizationParameters::popspa_opacities_lr,
+                 &OptimizationParameters::popspa_quaternions_lr,
+                 &OptimizationParameters::popspa_sh0_lr,
+                 &OptimizationParameters::popspa_shn_lr,
+                 &OptimizationParameters::popspa_ssim_weight,
+             }) {
+            for (const float value : {-1.0f, std::numeric_limits<float>::infinity(),
+                                      std::numeric_limits<float>::quiet_NaN()}) {
+                params = baseline;
+                params.*member = value;
+                EXPECT_FALSE(params.validate().empty());
+            }
+        }
+        params = baseline;
+        params.popspa_ssim_weight = 1.1f;
+        EXPECT_FALSE(params.validate().empty());
+    }
+
 } // namespace
+
+TEST_F(TrainingParametersTest, BuiltinLabelResetIgnoresSessionEdits) {
+    for (const auto* strategy : {"mrnf", "mcmc", "igs+"}) {
+        auto active = OptimizationParameters::defaults_for_strategy(strategy);
+        const auto original = active.means_lr;
+        active.means_lr = 0.0009f;
+        const auto value = lfs::python::resolve_optimization_builtin_default(optimization_meta("means_lr"), active);
+        EXPECT_FLOAT_EQ(std::any_cast<float>(value), original);
+        EXPECT_FLOAT_EQ(active.means_lr, 0.0009f);
+    }
+}
+
+TEST_F(TrainingParametersTest, BuiltinLabelResetPreservesDatasetAndStepScaling) {
+    auto active = OptimizationParameters::defaults_for_strategy("mrnf");
+    const auto baseline = active;
+    active.steps_scaler = 3.0f;
+    active.image_count_scaler = 2.0f;
+    EXPECT_EQ(std::any_cast<size_t>(lfs::python::resolve_optimization_builtin_default(
+                  optimization_meta("iterations"), active)),
+              baseline.iterations * 2);
+    EXPECT_EQ(std::any_cast<size_t>(lfs::python::resolve_optimization_builtin_default(
+                  optimization_meta("refine_every"), active)),
+              baseline.refine_every * 3);
+}
+
+TEST_F(TrainingParametersTest, BuiltinCapacityResetDoesNotReuseEditedCapacity) {
+    auto active = OptimizationParameters::defaults_for_strategy("mrnf");
+    const auto original = active.max_cap;
+    active.max_cap = original * 2;
+    EXPECT_EQ(std::any_cast<int>(lfs::python::resolve_optimization_builtin_default(
+                  optimization_meta("max_cap"), active)),
+              original);
+}
+
+TEST_F(TrainingParametersTest, DatasetConfigFromJsonRejectsMissingRequiredKeys) {
+    const auto complete = lfs::core::param::DatasetConfig{}.to_json();
+    const auto restored = lfs::core::param::DatasetConfig::from_json(complete);
+    EXPECT_EQ(restored.to_json(), complete);
+
+    for (const auto* key : {"data_path", "images", "resize_factor", "max_width", "test_every", "output_folder"}) {
+        auto json = complete;
+        json.erase(key);
+        EXPECT_THROW((void)lfs::core::param::DatasetConfig::from_json(json), nlohmann::json::exception) << key;
+    }
+}

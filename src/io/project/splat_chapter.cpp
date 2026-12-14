@@ -11,6 +11,7 @@
 #include "core/tensor_backend.hpp"
 #include "core/tensor_completion.hpp"
 #include "core/tensor_cuda_interop.hpp"
+#include "core/tensor_execution.hpp"
 #include "core/tensor_readback.hpp"
 #include "core/tensor_sh.hpp"
 
@@ -95,11 +96,13 @@ namespace lfs::io::project {
         };
 
         lfs::Error splat_error(const lfs::ErrorCode code, std::string message,
-                               std::string detail);
+                               std::string detail,
+                               lfs::Retryability retryability = lfs::Retryability::NotRetryable);
 
         constexpr std::size_t RAW_STREAM_WINDOW_BYTES = 16ull * 1024ull * 1024ull;
         constexpr std::uint64_t RAW_STREAM_MAX_MANIFEST_BYTES = 32ull * 1024ull * 1024ull;
 
+        std::function<void()> splat_capture_stream_hook;
         std::optional<bool> splat_capture_no_headroom_override;
         std::optional<bool> splat_capture_stream_creation_failure_override;
         std::optional<std::size_t> splat_stream_window_override;
@@ -284,12 +287,13 @@ namespace lfs::io::project {
         }
 
         lfs::Error splat_error(const lfs::ErrorCode code, std::string message,
-                               std::string detail) {
+                               std::string detail,
+                               const lfs::Retryability retryability) {
             return lfs::make_error(lfs::ErrorInit{
                 .code = code,
                 .domain = lfs::ErrorDomain::IO,
                 .severity = lfs::Severity::Error,
-                .retryability = lfs::Retryability::NotRetryable,
+                .retryability = retryability,
                 .operation_id = {},
                 .user_message = std::move(message),
                 .detail = std::move(detail),
@@ -430,7 +434,8 @@ namespace lfs::io::project {
     SplatChapterPayload::start_async_capture(
         const lfs::core::SplatData& model,
         const SplatSourceKind source_kind,
-        const bool is_training_model) {
+        const bool is_training_model,
+        const SplatCaptureFallback fallback) {
         if (is_training_model) {
             return splat_error(
                 lfs::ErrorCode::FailedPrecondition,
@@ -452,11 +457,15 @@ namespace lfs::io::project {
         std::size_t device_bytes = 0;
         bool needs_cuda_stream = false;
         bool has_gpu_tensor = false;
+        std::optional<lfs::core::GpuBackend> gpu_backend;
         for (const auto* tensor : tensors) {
             if (!tensor->is_valid() || tensor->device() != lfs::core::Device::GPU) {
                 continue;
             }
             has_gpu_tensor = true;
+            if (!gpu_backend) {
+                gpu_backend = lfs::core::gpu_backend_of(*tensor);
+            }
             needs_cuda_stream |= lfs::core::tensor_uses_cuda_storage(*tensor);
             if (tensor->bytes() > std::numeric_limits<std::size_t>::max() - device_bytes) {
                 return splat_error(
@@ -466,22 +475,28 @@ namespace lfs::io::project {
             }
             device_bytes += tensor->bytes();
         }
-        if (!has_gpu_tensor) {
+        if (device_bytes == 0) {
             return std::unique_ptr<AsyncSplatCapture>{};
         }
 
-        const auto& pressure = lfs::core::MemoryPressureCoordinator::instance();
+        const lfs::core::OperationMemoryPlan plan{
+            .operation = "SPLT async capture",
+            .persistent_device_bytes = device_bytes,
+        };
+        const auto domain = lfs::core::device_memory_domain(
+            gpu_backend.value_or(lfs::core::default_gpu_backend()));
         const bool has_headroom = splat_capture_no_headroom_override
                                       ? !*splat_capture_no_headroom_override
-                                      : pressure
-                                            .preflight({
-                                                .operation = "SPLT async capture",
-                                                .persistent_device_bytes = device_bytes,
-                                                .temporary_device_bytes = 0,
-                                                .old_new_overlap_bytes = 0,
-                                            })
-                                            .ok;
+                                      : lfs::core::MemoryPressureCoordinator::instance().preflight(plan, domain).ok;
         if (!has_headroom) {
+            if (fallback == SplatCaptureFallback::Defer) {
+                return splat_error(
+                    lfs::ErrorCode::ResourceExhausted,
+                    "The splat snapshot could not be allocated.",
+                    std::format("snapshot requires {} device bytes; insufficient VRAM headroom",
+                                device_bytes),
+                    lfs::Retryability::RetryableWithBackoff);
+            }
             LOG_WARN(
                 "SPLT async capture falling back to synchronous capture: "
                 "snapshot requires {} device bytes and VRAM headroom is unavailable",
@@ -506,8 +521,19 @@ namespace lfs::io::project {
         }
         lfs::core::SplatData cloned;
         try {
+            std::optional<lfs::core::CUDAStreamGuard> snapshot_scope;
+            if (impl->stream)
+                snapshot_scope.emplace(impl->stream->get());
+            if (splat_capture_stream_hook)
+                splat_capture_stream_hook();
             cloned = model.clone_async(impl->stream ? impl->stream->get() : nullptr);
         } catch (const std::bad_alloc& error) {
+            if (fallback == SplatCaptureFallback::Defer) {
+                return splat_error(
+                    lfs::ErrorCode::ResourceExhausted,
+                    "The splat snapshot could not be allocated.", error.what(),
+                    lfs::Retryability::RetryableWithBackoff);
+            }
             LOG_WARN(
                 "SPLT async capture falling back to synchronous capture: "
                 "snapshot allocation failed after preflight: {}",
@@ -529,6 +555,21 @@ namespace lfs::io::project {
                                        &impl->snapshot->_densification_info,
                                        &impl->snapshot->_max_screen_share})
                 impl->ready->include(*tensor);
+            // Order later source writes after the snapshot on each source queue.
+            // Vulkan and Metal share ordered queues; CUDA bridges GPU events.
+            std::array<std::optional<lfs::core::TensorExecutionTarget>, tensors.size()> fenced_queues{};
+            std::size_t fenced_count = 0;
+            const auto snapshot_queue = impl->snapshot->means().execution_target();
+            for (const auto* tensor : tensors) {
+                if (!tensor->is_valid() || tensor->device() != lfs::core::Device::GPU)
+                    continue;
+                const auto queue = tensor->execution_target();
+                const auto end = fenced_queues.begin() + fenced_count;
+                if (std::find(fenced_queues.begin(), end, queue) != end)
+                    continue;
+                queue.wait_for(snapshot_queue);
+                fenced_queues[fenced_count++] = queue;
+            }
         } catch (const std::bad_alloc& error) {
             return splat_error(
                 lfs::ErrorCode::ResourceExhausted,
@@ -595,7 +636,9 @@ namespace lfs::io::project {
                 item.sh_range = true;
                 source.push_back(std::move(item));
             } else {
-                source.push_back(describe(2, model.shN_canonical().contiguous()));
+                // Quantized SH decodes on the host; uploading it only to copy
+                // it back would take 180 bytes of VRAM per Gaussian at SH3.
+                source.push_back(describe(2, model.shN_canonical_cpu()));
             }
             source.push_back(describe(3, model.scaling_raw().contiguous()));
             source.push_back(describe(4, model.rotation_raw().contiguous()));
@@ -914,6 +957,11 @@ namespace lfs::io::project {
     void detail::set_splat_stream_window_bytes_for_testing(
         const std::optional<std::size_t> window_bytes) {
         splat_stream_window_override = window_bytes;
+    }
+
+    void detail::set_splat_capture_stream_hook_for_testing(
+        std::function<void()> hook) {
+        splat_capture_stream_hook = std::move(hook);
     }
 
     void detail::set_splat_capture_no_headroom_for_testing(

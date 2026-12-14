@@ -5,12 +5,16 @@
 #include "core/tensor.hpp"
 #include "core/tensor_color.hpp"
 #include "core/tensor_cuda_interop.hpp"
+#include "io/video/color_convert.cuh"
 #include "io/video/video_encoder.hpp"
+#include "media/cuda_frame_ffmpeg.hpp"
 #include "media/video_player.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <cuda_runtime.h>
+#include <fstream>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -30,6 +34,130 @@ namespace {
         }
         ~CudaStream() { cudaStreamDestroy(value); }
     };
+    nlohmann::json semiplanarColorContracts() {
+        using namespace lfs::core;
+        constexpr int width = 33, height = 9, pitch = width * 2 + 16;
+        CudaStream stream;
+        std::vector<uint16_t> y(pitch / 2 * height, 0xffff), uv(pitch / 2 * ((height + 1) / 2), 0xffff);
+        const std::array<int, 9> codes{0, 64, 65, 66, 67, 128, 512, 940, 1023};
+        for (int row = 0; row < height; ++row)
+            for (int col = 0; col < width; ++col)
+                y[row * pitch / 2 + col] = static_cast<uint16_t>((codes[col % codes.size()] << 6) | 63);
+        for (int row = 0; row < (height + 1) / 2; ++row)
+            for (int col = 0; col < width; col += 2) {
+                uv[row * pitch / 2 + col] = static_cast<uint16_t>(((row == 0 ? 512 : 64 + col * 20) << 6) | 63);
+                uv[row * pitch / 2 + col + 1] = static_cast<uint16_t>(((row == 0 ? 512 : 940 - col * 20) << 6) | 63);
+            }
+        auto dy = Tensor::empty({y.size() * 2}, Device::GPU, DataType::UInt8);
+        auto duv = Tensor::empty({uv.size() * 2}, Device::GPU, DataType::UInt8);
+        auto rgb = Tensor::empty({width * height * 3 + 64}, Device::GPU, DataType::UInt8);
+        require(cudaMemcpy(dy.data_ptr(), y.data(), y.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess, "P010 luma upload");
+        require(cudaMemcpy(duv.data_ptr(), uv.data(), uv.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess, "P010 chroma upload");
+        AVCUDADeviceContext cuda{};
+        cuda.cuda_ctx = reinterpret_cast<CUcontext>(uintptr_t{1});
+        AVHWDeviceContext device{};
+        device.type = AV_HWDEVICE_TYPE_CUDA;
+        device.hwctx = &cuda;
+        AVHWFramesContext frames{};
+        frames.format = AV_PIX_FMT_CUDA;
+        frames.sw_format = AV_PIX_FMT_P010LE;
+        frames.device_ctx = &device;
+        AVBufferRef buffer{};
+        buffer.data = reinterpret_cast<uint8_t*>(&frames);
+        AVFrame frame{};
+        frame.format = AV_PIX_FMT_CUDA;
+        frame.width = width;
+        frame.height = height;
+        frame.hw_frames_ctx = &buffer;
+        frame.data[0] = static_cast<uint8_t*>(dy.data_ptr());
+        frame.data[1] = static_cast<uint8_t*>(duv.data_ptr());
+        frame.linesize[0] = frame.linesize[1] = pitch;
+        frame.chroma_location = AVCHROMA_LOC_LEFT;
+        int checked = 0;
+        for (const auto matrix : {AVCOL_SPC_SMPTE170M, AVCOL_SPC_BT709, AVCOL_SPC_BT2020_NCL}) {
+            frame.colorspace = matrix;
+            const double kr = matrix == AVCOL_SPC_BT709 ? .2126 : matrix == AVCOL_SPC_BT2020_NCL ? .2627
+                                                                                                 : .299;
+            const double kb = matrix == AVCOL_SPC_BT709 ? .0722 : matrix == AVCOL_SPC_BT2020_NCL ? .0593
+                                                                                                 : .114;
+            for (const bool full : {false, true}) {
+                frame.color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+                auto view = lfs::media::detail::cudaFrameView(&frame);
+                require(view.has_value() && view->layout == lfs::media::detail::CudaVideoLayout::P010, "P010 descriptor");
+                require(cudaMemset(rgb.data_ptr(), 0xcd, rgb.bytes()) == cudaSuccess, "P010 output sentinel");
+                lfs::io::video::semiplanarToRgbCuda(frame.data[0], frame.data[1], static_cast<uint8_t*>(rgb.data_ptr()),
+                                                    width, height, pitch, pitch, true, view->color, stream.value);
+                require(cudaStreamSynchronize(stream.value) == cudaSuccess, "P010 nondefault stream completion");
+                const auto actual = rgb.to_vector_uint8();
+                for (int row = 0; row < height; ++row)
+                    for (int col = 0; col < width; ++col) {
+                        const double yy = ((y[row * pitch / 2 + col] >> 6) - (full ? 0.0 : 64.0)) / (full ? 1023.0 : 876.0);
+                        const double sy = (row + .5) / 2 - .5;
+                        const int first = static_cast<int>(std::floor(sy));
+                        const double weight = sy - first;
+                        const auto chroma = [&](int channel) {
+                            const auto at = [&](int r) { return uv[std::clamp(r, 0, (height + 1) / 2 - 1) * pitch / 2 + (col / 2) * 2 + channel] >> 6; };
+                            return (at(first) * (1 - weight) + at(first + 1) * weight - 512.0) / (full ? 1023.0 : 896.0);
+                        };
+                        const double u = chroma(0), v = chroma(1);
+                        const std::array<double, 3> expected{yy + 2 * (1 - kr) * v,
+                                                             yy - 2 * (1 - kb) * kb / (1 - kr - kb) * u - 2 * (1 - kr) * kr / (1 - kr - kb) * v,
+                                                             yy + 2 * (1 - kb) * u};
+                        for (int channel = 0; channel < 3; ++channel) {
+                            const int byte = static_cast<int>(std::floor(std::clamp(expected[channel], 0.0, 1.0) * 255 + .5));
+                            require(std::abs(int(actual[(row * width + col) * 3 + channel]) - byte) <= 1, "P010 differs from scalar reference");
+                            ++checked;
+                        }
+                    }
+                if (!full)
+                    require(actual[4 * 3] == 1 && actual[4 * 3 + 1] == 1 && actual[4 * 3 + 2] == 1,
+                            "P010 lower two meaningful bits must survive until RGB quantization");
+                require(std::all_of(actual.begin() + width * height * 3, actual.end(), [](auto b) { return b == 0xcd; }), "P010 output bounds");
+            }
+        }
+        frame.linesize[0] = width;
+        require(!lfs::media::detail::cudaFrameView(&frame), "P010 rejects byte pitch sized for NV12");
+        frame.linesize[0] = pitch + 1;
+        require(!lfs::media::detail::cudaFrameView(&frame), "P010 rejects odd UINT16 pitch");
+        frame.linesize[0] = pitch;
+        frame.colorspace = AVCOL_SPC_BT2020_CL;
+        require(!lfs::media::detail::cudaFrameColorSupported(&frame, AVCOL_SPC_BT709), "constant-luminance matrix uses fallback");
+        int chroma_checks = 0, legacy_matrices = 0;
+        for (const auto layout : {AV_PIX_FMT_P010LE, AV_PIX_FMT_NV12}) {
+            frames.sw_format = layout;
+            for (int matrix = 0; matrix < AVCOL_SPC_NB; ++matrix) {
+                frame.colorspace = static_cast<AVColorSpace>(matrix);
+                const auto view = lfs::media::detail::cudaFrameView(&frame);
+                if (matrix == AVCOL_SPC_BT2020_CL) {
+                    require(!view, "constant-luminance matrix retains host fallback for both layouts");
+                    continue;
+                }
+                require(view.has_value(), "host-default matrices retain GPU conversion");
+                const bool legacy = layout == AV_PIX_FMT_NV12 && matrix != AVCOL_SPC_BT709 && matrix != AVCOL_SPC_BT2020_NCL;
+                require(view->legacy_bt601 == legacy, "NV12 default matrices must use the original integer kernel");
+                legacy_matrices += legacy;
+            }
+            frame.colorspace = AVCOL_SPC_BT709;
+            frame.chroma_location = AVCHROMA_LOC_LEFT;
+            const auto reference = lfs::media::detail::cudaFrameView(&frame);
+            require(reference.has_value(), "left chroma reference descriptor");
+            for (const auto location : {AVCHROMA_LOC_UNSPECIFIED, AVCHROMA_LOC_LEFT, AVCHROMA_LOC_CENTER,
+                                        AVCHROMA_LOC_TOPLEFT, AVCHROMA_LOC_TOP, AVCHROMA_LOC_BOTTOMLEFT, AVCHROMA_LOC_BOTTOM}) {
+                frame.chroma_location = location;
+                const auto view = lfs::media::detail::cudaFrameView(&frame);
+                require(view.has_value(), "all signalled chroma locations retain GPU conversion");
+                require(std::equal(std::begin(view->color.decode), std::end(view->color.decode), std::begin(reference->color.decode)) &&
+                            view->color.chroma_y_scale == reference->color.chroma_y_scale &&
+                            view->color.chroma_y_offset == reference->color.chroma_y_offset,
+                        "GPU chroma sampling must match the host's metadata-independent policy");
+                ++chroma_checks;
+            }
+        }
+        frame.chroma_location = AVCHROMA_LOC_LEFT;
+        frames.sw_format = AV_PIX_FMT_YUV420P10LE;
+        require(!lfs::media::detail::cudaFrameView(&frame), "planar ten-bit storage must not be read as P010");
+        return {{"success", true}, {"checked_components", checked}, {"checked_chroma_locations", chroma_checks}, {"legacy_matrix_fallbacks", legacy_matrices}, {"nondefault_stream", true}};
+    }
     nlohmann::json conversionContracts() {
         using namespace lfs::core;
         CudaStream stream;
@@ -151,17 +279,88 @@ namespace {
 
 nlohmann::json runNativeVideoContracts(const nlohmann::json& request) {
     using namespace lfs;
+    if (request.at("operation") == "native-quality") {
+        media::VideoEncodeOptions options{.width = 640, .height = 360, .framerate = 30};
+        options.crf = request.at("crf").get<int>();
+        options.codec = media::VideoEncodeCodec::AV1;
+        options.matrix = media::ColorMatrix::Bt709;
+        options.range = media::ColorRange::Limited;
+        const bool software = request.value("software", false);
+        options.preferred_backend = software ? media::VideoEncodeBackend::Software : media::VideoEncodeBackend::Cuda;
+        media::VideoEncodeSession session;
+        auto opened = session.open(core::utf8_to_path(request.at("output").get<std::string>()), options);
+        if (!opened)
+            throw std::runtime_error(std::string(opened.error().detail()));
+        require(session.backend() == options.preferred_backend, "quality comparison requires the requested provider, without fallback");
+        struct QualityWriter final : media::VideoEncodeWriter {
+            std::ifstream input;
+            std::vector<uint8_t> planar = std::vector<uint8_t>(640 * 360 * 3 / 2);
+            std::vector<uint8_t> uv = std::vector<uint8_t>(640 * 360 / 2);
+            Result<void> write(const media::VideoEncodeTarget& target) override {
+                require(bool(input.read(reinterpret_cast<char*>(planar.data()), planar.size())), "quality source frame missing");
+                if (target.backend == media::VideoEncodeBackend::Cuda) {
+                    require(target.layout == media::VideoEncodeLayout::NV12, "quality CUDA layout");
+                    for (int i = 0; i < 640 * 360 / 4; ++i) {
+                        uv[2 * i] = planar[640 * 360 + i];
+                        uv[2 * i + 1] = planar[640 * 360 * 5 / 4 + i];
+                    }
+                    for (int p = 0; p < 2; ++p) {
+                        const auto& plane = target.planes[p];
+                        require(cudaMemcpy2D(plane.data, plane.row_stride, p ? uv.data() : planar.data(),
+                                             640, 640, p ? 180 : 360, cudaMemcpyHostToDevice) == cudaSuccess,
+                                "quality CUDA upload");
+                    }
+                    require(cudaDeviceSynchronize() == cudaSuccess, "quality CUDA completion");
+                } else {
+                    require(target.backend == media::VideoEncodeBackend::Software && target.layout == media::VideoEncodeLayout::YUV420P,
+                            "quality software layout");
+                    size_t offset = 0;
+                    for (int p = 0; p < 3; ++p) {
+                        const auto& plane = target.planes[p];
+                        for (int y = 0; y < plane.height; ++y)
+                            std::memcpy(plane.data + y * plane.row_stride, planar.data() + offset + y * plane.width, plane.width);
+                        offset += plane.width * plane.height;
+                    }
+                }
+                return {};
+            }
+        } writer;
+        writer.input.open(core::utf8_to_path(request.at("input").get<std::string>()), std::ios::binary);
+        require(writer.input.is_open(), "quality source open");
+        constexpr int frames = 48;
+        for (int i = 0; i < frames; ++i) {
+            auto result = session.writeFrame(writer);
+            if (!result)
+                throw std::runtime_error(std::string(result.error().detail()));
+        }
+        require(writer.input.peek() == std::ifstream::traits_type::eof(), "quality source frame count");
+        auto closed = session.close();
+        if (!closed)
+            throw std::runtime_error(std::string(closed.error().detail()));
+        return {{"success", true}, {"backend", software ? "software" : "nvenc"}, {"frames", frames}};
+    }
+    if (request.at("operation") == "native-yuv-color")
+        return semiplanarColorContracts();
     if (request.at("operation") == "native-conversion")
         return conversionContracts();
     if (request.at("operation") == "native-encode-session") {
         media::VideoEncodeSession session;
         media::VideoEncodeOptions options{.width = 320, .height = 240, .framerate = 10, .preferred_backend = media::VideoEncodeBackend::Cuda};
+        options.crf = request.value("crf", options.crf);
+        options.width = request.value("width", options.width);
+        options.height = request.value("height", options.height);
+        options.spherical_video = request.value("spherical", false);
+        if (request.value("hevc", false))
+            options.codec = media::VideoEncodeCodec::HEVC;
+        if (request.value("av1", false))
+            options.codec = media::VideoEncodeCodec::AV1;
         auto opened = session.open(core::utf8_to_path(request.at("output").get<std::string>()), options);
         if (!opened)
             throw std::runtime_error(std::string(opened.error().detail()));
         require(session.backend() == media::VideoEncodeBackend::Cuda, "native session silently fell back from NVENC");
         CudaWriter writer;
-        for (int index = 0; index < 12; ++index) {
+        const int frames = request.value("frames", 12);
+        for (int index = 0; index < frames; ++index) {
             writer.luma = static_cast<std::uint8_t>(32 + index * 16);
             auto written = session.writeFrame(writer);
             if (!written)
@@ -170,7 +369,7 @@ nlohmann::json runNativeVideoContracts(const nlohmann::json& request) {
         auto closed = session.close();
         if (!closed)
             throw std::runtime_error(std::string(closed.error().detail()));
-        return {{"success", true}, {"backend", "nvenc"}, {"frames", 12}};
+        return {{"success", true}, {"backend", "nvenc"}, {"frames", frames}};
     }
     if (request.at("operation") == "native-preview") {
         struct DecodeObservation {
@@ -200,26 +399,42 @@ nlohmann::json runNativeVideoContracts(const nlohmann::json& request) {
     options.width = 320;
     options.height = 240;
     options.framerate = 10;
-    options.crf = 18;
+    options.crf = request.value("crf", 18);
+    if (request.value("hevc", false))
+        options.codec = media::VideoEncodeCodec::HEVC;
+    if (request.value("av1", false))
+        options.codec = media::VideoEncodeCodec::AV1;
+    CudaStream stream;
     io::video::VideoEncoder encoder;
     auto opened = encoder.open(core::utf8_to_path(request.at("output").get<std::string>()), options);
     if (!opened)
         throw std::runtime_error(opened.error());
-    require(encoder.backend() == media::VideoEncodeBackend::Cuda, "native encoder silently fell back to software");
+    const auto actual_backend = encoder.backend();
+    require(actual_backend == media::VideoEncodeBackend::Cuda ||
+                (request.value("allow_software", false) && actual_backend == media::VideoEncodeBackend::Software),
+            "native encoder silently fell back to software");
     // Exercise all existing Studio producers through the shared session.
     std::vector<std::uint8_t> rgba(options.width * options.height * 4, 64);
     auto first = encoder.writeFrame(rgba, options.width, options.height);
     if (!first)
         throw std::runtime_error(first.error());
-    for (int index = 1; index < 3; ++index) {
-        auto tensor = core::Tensor::ones({240, 320, 3}, index == 1 ? core::Device::GPU : core::Device::CPU)
-                          .mul(static_cast<float>(64 + index * 64) / 255.0f);
-        if (index == 1) {
+    for (int index = 1; index < 12; ++index) {
+        auto tensor = core::Tensor::ones({240, 320, 3}, index == 11 ? core::Device::CPU : core::Device::GPU)
+                          .mul(static_cast<float>(64 + index * 12) / 255.0f);
+        if (index % 2 == 1) {
             // A cropped view must be materialized before the flat CUDA kernel;
             // the adjacent black half detects an incorrect source row stride.
             tensor = core::Tensor::cat({tensor, core::Tensor::zeros_like(tensor)}, 1).slice(1, 0, 320);
             require(!tensor.is_contiguous(), "native encoder exercises strided RGB input");
         }
+        // Reuse planes for several frames, then change streams and return to
+        // the default stream. Distinct decoded luma detects stale/racing reuse.
+        const auto execution_stream = index >= 4 && index < 8 ? stream.value : nullptr;
+        if (execution_stream) {
+            require(cudaDeviceSynchronize() == cudaSuccess, "encoder input preparation");
+            tensor.set_stream(execution_stream);
+        }
+        core::CUDAStreamGuard execution(execution_stream);
         auto written = encoder.writeFrame(tensor);
         if (!written)
             throw std::runtime_error(written.error());
@@ -228,5 +443,5 @@ nlohmann::json runNativeVideoContracts(const nlohmann::json& request) {
     if (!closed)
         throw std::runtime_error(closed.error());
     require(!encoder.isOpen() && encoder.close().has_value(), "native encoder close");
-    return {{"success", true}, {"backend", "nvenc"}, {"frames", 3}};
+    return {{"success", true}, {"backend", actual_backend == media::VideoEncodeBackend::Cuda ? "nvenc" : "software"}, {"frames", 12}};
 }

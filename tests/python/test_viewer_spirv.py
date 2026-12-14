@@ -28,12 +28,14 @@ class ViewerSpirv(unittest.TestCase):
     def test_compiled_modules(self):
         modules = {}
         table = BUILD / 'lfs_tensor_spv/lfs_tensor_shader_table.cpp'
+        if not table.exists():
+            self.skipTest('build has no Vulkan tensor shaders (pure Metal)')
         for name, body in re.findall(r'(kWords_\w+)\s*\{([^}]+)\}', table.read_text()):
             words = [int(w, 16) for w in re.findall(r'0x[0-9a-fA-F]+', body)]
             if words and words[0] == 0x07230203:
                 modules['tensor/' + name] = words
         self.assertGreaterEqual(len(modules), 36)
-        for directory, pattern in [('src/rendering/rasterizer/vulkan/shader', '*.spv'),
+        for directory, pattern in [('src/rendering/rasterizer/vulkan', '*.spv'),
                                    ('src/visualizer/generated/shaders', '*.spv.h')]:
             paths = list((BUILD / directory).rglob(pattern))
             self.assertTrue(paths, directory)
@@ -49,7 +51,7 @@ class ViewerSpirv(unittest.TestCase):
             blob = bytes(int(w, 16) for w in re.findall(r'0x[0-9a-fA-F]+', body))
             modules['rmlui/' + name] = struct.unpack('<%dI' % (len(blob) // 4), blob)
         # Allowed capabilities map to explicit device requirements or tensor per-op gates.
-        allowed = {1, 9, 11, 22, 49, 50, 61, 62, 63, 64, 65, 4434, 4466, 5347, 6033}
+        allowed = {1, 2, 9, 11, 22, 49, 50, 61, 62, 63, 64, 65, 4434, 4466, 5347, 6033}
         per_module = {'tensor/kWords_export_kmeans_screen': {5345, 5346, 6022}}
         for name, words in modules.items():
             with self.subTest(module=name):

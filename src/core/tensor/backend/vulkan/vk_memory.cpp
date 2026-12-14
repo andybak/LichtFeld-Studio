@@ -7,6 +7,7 @@
 #include "core/assert.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/pieces.hpp"
 #include "vk_context.hpp"
 #if LFS_HAS_CUDA
 #include "vk_cuda_bridge.hpp"
@@ -414,6 +415,8 @@ namespace lfs::core::internal {
         LFS_ASSERT_MSG(bytes > 0, "Vulkan allocation requires a non-zero byte count");
         LFS_ASSERT_MSG(alignment == 0 || (alignment & (alignment - 1)) == 0,
                        "Vulkan allocation alignment must be zero or a power of two");
+        if (MemoryPressureCoordinator::instance().probe_should_fail(MemoryDomain::VulkanDevice, bytes))
+            throw_storage_allocation_error(bytes, alignment, context, VK_ERROR_OUT_OF_DEVICE_MEMORY);
         // Rounding a near-max direct-range size up to a uint32 word can wrap
         // VkDeviceSize; refuse before vmaCreateBuffer sees a truncated size.
         if (bytes >= kDirectLimit &&
@@ -613,7 +616,7 @@ namespace lfs::core::internal {
             .byte_offset = 0,
             .dtype = DataType::UInt8,
             .meta = descriptor,
-            .flags = direct_class ? STORAGE_REF_DIRECT_ALLOCATION : 0,
+            .flags = allocation_flags(StorageAccountingKind::VulkanOwned, direct_class, true, true),
         };
     }
 
@@ -773,6 +776,9 @@ namespace lfs::core::internal {
             update(storage, true);
     }
 
+    // Every upload goes through the staging ring, so the caller has its source back once the bytes are there. A
+    // synchronous upload owes no more (CopyRequest::synchronous): later GPU work and host reads of the destination
+    // come after the staged copy, so the host doesn't wait for it.
     void VulkanMemory::copy_host_to_device(const CopyRequest& request) {
         if (request.bytes == 0) {
             return;
@@ -780,14 +786,13 @@ namespace lfs::core::internal {
         std::lock_guard staging_lock(staging_mutex_);
         const auto* source = static_cast<const std::byte*>(request.src.data) +
                              request.src.byte_offset;
-        uint64_t value = 0;
         for (size_t offset = 0; offset < request.bytes; offset += kTransferChunk) {
             const StagingSlice slice = acquire_staging(std::min(kTransferChunk, request.bytes - offset), 16);
             std::memcpy(slice.mapped, source + offset, slice.size);
             auto destination = request.dst;
             destination.byte_offset += offset;
             const std::array writes{destination};
-            value = context_.recorders().record(
+            const uint64_t value = context_.recorders().record(
                 {}, writes, [&](const VkCommandBuffer command) {
                     const VkBufferCopy region{
                         .srcOffset = slice.offset,
@@ -801,11 +806,6 @@ namespace lfs::core::internal {
             staging_retire_value_ = std::max(staging_retire_value_, value);
             if (request.bytes > kTransferChunk)
                 context_.recorders().flush_current();
-        }
-        if (request.synchronous) {
-            context_.recorders().flush_storage(request.dst);
-            context_.wait(value);
-            context_.check_fault_buffer();
         }
     }
 
@@ -823,17 +823,20 @@ namespace lfs::core::internal {
                                         ? std::min<size_t>(request.bytes, (16u - (source & 15u)) & 15u)
                                         : request.bytes;
                 const size_t bulk = (request.bytes - head) & ~size_t{15};
-                std::array<VkBufferCopy, 3> regions{};
-                uint32_t count = 0;
+                // Copies and fills go in pieces of kPieceBytes, each with its own offsets. Through MoltenVK a
+                // vkCmdCopyBuffer region past 4 GiB does not arrive whole: one of 2^32 + 1 bytes from an odd offset
+                // moved 1 byte, one of 2^34 + 4 bytes from a 4-byte offset moved 4 bytes, and a 16-byte-aligned one of
+                // 2^34 + 48 bytes arrived at its start but not from 2^34 - 8 KiB on. A 68.7 GB vkCmdFillBuffer is
+                // refused at vkEndCommandBuffer. The pieces cost other drivers nothing and keep the bulk of a copy
+                // 16-byte aligned and a fill 4-byte aligned.
                 size_t offset = 0;
                 for (const size_t bytes : {head, bulk, request.bytes - head - bulk}) {
-                    if (bytes != 0) {
-                        regions[count++] = VkBufferCopy{source + offset, destination + offset, bytes};
-                        offset += bytes;
-                    }
+                    for_each_piece(bytes, kPieceBytes, [&](const size_t first, const size_t count) {
+                        const VkBufferCopy region{source + offset + first, destination + offset + first, count};
+                        vkCmdCopyBuffer(command, buffer_for(request.src), buffer_for(request.dst), 1, &region);
+                    });
+                    offset += bytes;
                 }
-                vkCmdCopyBuffer(command, buffer_for(request.src),
-                                buffer_for(request.dst), count, regions.data());
             },
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, request.bytes);
         if (request.synchronous) {
@@ -867,12 +870,11 @@ namespace lfs::core::internal {
         const std::array writes{request.dst};
         const uint64_t value = context_.recorders().record(
             {}, writes, [&](const VkCommandBuffer command) {
-                if (aligned_bytes != 0) {
-                    const uint32_t pattern = static_cast<uint32_t>(request.value) *
-                                             0x01010101u;
-                    vkCmdFillBuffer(command, buffer_for(request.dst),
-                                    dst_offset + head_bytes, aligned_bytes, pattern);
-                }
+                // The aligned interior in pieces of kPieceBytes; one below that, as before.
+                const uint32_t pattern = static_cast<uint32_t>(request.value) * 0x01010101u;
+                for_each_piece(aligned_bytes, kPieceBytes, [&](const size_t first, const size_t count) {
+                    vkCmdFillBuffer(command, buffer_for(request.dst), dst_offset + head_bytes + first, count, pattern);
+                });
                 std::array<VkBufferCopy, 2> regions{};
                 uint32_t region_count = 0;
                 if (head_bytes != 0) {
@@ -950,7 +952,13 @@ namespace lfs::core::internal {
             }
             return true;
         });
-        if (released.empty()) {
+#ifdef __APPLE__
+        // Without a freed-memory hold, held_ only parks buffers that waited for an idle queue.
+        const bool release_parked = freed_memory_holds_ == 0 && !held_.empty();
+#else
+        constexpr bool release_parked = false;
+#endif
+        if (released.empty() && !release_parked) {
             return;
         }
         const auto destroy = [&] {
@@ -959,12 +967,24 @@ namespace lfs::core::internal {
                                  record->allocation);
             }
             released.clear();
+            if (release_parked) {
+                for (auto& [size, record] : held_) {
+                    (void)size;
+                    vmaDestroyBuffer(context_.allocator(), record->buffer, record->allocation);
+                }
+                held_.clear();
+            }
         };
 #ifdef __APPLE__
         // See run_while_queue_idle: memory is freed only with nothing in flight.
+        // A training queue can stay busy for many steps; park completed direct
+        // buffers for same-size reuse instead of letting each step add new ones.
         if (!context_.run_while_queue_idle(destroy)) {
             for (auto& record : released) {
-                retired_.push_back(std::move(record));
+                if (record->holdable && !record->shared_outside_queue)
+                    held_.emplace(record->allocated_size, std::move(record));
+                else
+                    retired_.push_back(std::move(record));
             }
         }
 #else
@@ -1011,13 +1031,11 @@ namespace lfs::core::internal {
         const std::array writes{dst};
         const uint64_t value = context_.recorders().record(
             reads, writes, [&](const VkCommandBuffer command) {
-                const VkBufferCopy region{
-                    .srcOffset = offset_for(src),
-                    .dstOffset = offset_for(dst),
-                    .size = bytes,
-                };
-                vkCmdCopyBuffer(command, buffer_for(src), buffer_for(dst), 1,
-                                &region);
+                // In pieces of kPieceBytes; one below that, as before.
+                for_each_piece(bytes, kPieceBytes, [&](const size_t first, const size_t count) {
+                    const VkBufferCopy region{offset_for(src) + first, offset_for(dst) + first, count};
+                    vkCmdCopyBuffer(command, buffer_for(src), buffer_for(dst), 1, &region);
+                });
                 const VkMemoryBarrier2 host_read{
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                     .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,

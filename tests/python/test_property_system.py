@@ -133,16 +133,23 @@ class TestOptimizationParams:
         mesh.write_text("v 0 0 1\n", encoding="utf-8")
         params = lf.optimization_params()
         original_path = params.eval_mask
-        original_invert = params.eval_mask_invert
+        original_report = params.eval_mask_report
+        original_eval = params.enable_eval
         try:
             monkeypatch.chdir(tmp_path)
+            # A mask is only valid with evaluation on.
+            params.enable_eval = True
             params.eval_mask = "mask.obj"
-            params.eval_mask_invert = True
+            params.eval_mask_report = "inverted,mask"
             assert params.eval_mask == str(mesh.resolve())
-            assert params.eval_mask_invert is True
+            assert params.eval_mask_report == "inverted,mask"
+            with pytest.raises(ValueError):
+                params.eval_mask_report = "inverted,background"
+            assert params.eval_mask_report == "inverted,mask"
         finally:
             params.eval_mask = original_path
-            params.eval_mask_invert = original_invert
+            params.eval_mask_report = original_report
+            params.enable_eval = original_eval
 
     def test_depth_loss_properties_are_editable(self, lf):
         """Depth loading/loss controls should be exposed through Python params."""
@@ -689,6 +696,50 @@ class TestPropertyCallbacks:
         # Unsubscribe by ID
         lf.unsubscribe_property_change(sub_id)
 
+    def test_every_attribute_write_notifies_subscribers(self, lf):
+        """The training panel follows script writes such as params.pose_opt = True only
+        through on_property_change, so every writable attribute must notify."""
+        params = lf.optimization_params()
+        cls = type(params)
+        checked = []
+        silent = []
+        for prop in params.properties():
+            prop_id = prop["id"]
+            attr = getattr(cls, prop_id, None)
+            info = params.prop_info(prop_id)
+            if not isinstance(attr, property) or attr.fset is None or info["readonly"]:
+                continue
+            old = getattr(params, prop_id)
+            if info["type"] == "bool":
+                new = not old
+            elif info["type"] == "enum" and not isinstance(old, str):
+                values = [item["value"] for item in info["items"] if item["value"] != old.value]
+                new = type(old)(values[0])
+            elif info["type"] in {"int", "size_t", "float"}:
+                step = info.get("step") or 1
+                new = old + step if old + step <= info.get("max", old + step) else old - step
+                new = type(old)(new)
+            else:
+                continue
+            seen = []
+            sub_id = lf.on_property_change(
+                f"optimization.{prop_id}", lambda old_val, new_val: seen.append(new_val)
+            )
+            try:
+                setattr(params, prop_id, new)
+            except (ValueError, RuntimeError):
+                continue  # rejected by validation: nothing changed
+            finally:
+                lf.unsubscribe_property_change(sub_id)
+            if getattr(params, prop_id) != old:
+                checked.append(prop_id)
+                if not seen:
+                    silent.append(prop_id)
+            setattr(params, prop_id, old)
+
+        assert "pose_opt" in checked
+        assert not silent, f"attribute writes without a change notification: {silent}"
+
 
 class TestUILayout:
     """Tests for PyUILayout methods (without an active panel draw context)."""
@@ -701,3 +752,17 @@ class TestUILayout:
         """UILayout class should exist in ui submodule."""
         assert hasattr(lf.ui, "UILayout")
         # Can't instantiate directly without an active panel draw context
+
+
+@pytest.mark.parametrize("prop, expected", [
+    ("raster_backend", "3dgs"),
+    ("mesh_shadow_resolution", "2048"),
+    ("grid_plane", "1"),
+])
+def test_render_label_defaults_match_native_enum_descriptors(lf, prop, expected):
+    settings = lf.get_render_settings()
+    if settings is None:
+        pytest.skip("Requires a rendering context")
+    info = settings.prop_info(prop)
+    descriptor = settings.get_all_properties()[prop]
+    assert info["default_identifier"] == info["builtin_default"] == descriptor.default == expected

@@ -37,6 +37,11 @@ namespace lfs::io::project {
 
     class AsyncSplatCapture;
 
+    enum class SplatCaptureFallback {
+        Synchronous,
+        Defer,
+    };
+
     class LFS_IO_API SplatChapterPayload {
     public:
         [[nodiscard]] static lfs::Result<SplatChapterPayload>
@@ -47,13 +52,17 @@ namespace lfs::io::project {
         capture(const lfs::core::SplatData& model, SplatSourceKind source_kind,
                 bool is_training_model);
 
-        // Enqueue a device-only snapshot on a dedicated stream. A null pointer
-        // means the coordinator rejected the extra device allocation; callers
-        // should use capture() synchronously in that case.
+        // Enqueue a device-only snapshot on a dedicated stream. Before returning,
+        // order later source-stream writes after the snapshot without a host wait.
+        // A null pointer requests synchronous capture() when device capture is
+        // unavailable. Defer reports ResourceExhausted with RetryableWithBackoff
+        // instead of requesting a synchronous CUDA capture when allocation
+        // headroom is unavailable.
         [[nodiscard]] static lfs::Result<std::unique_ptr<AsyncSplatCapture>>
         start_async_capture(const lfs::core::SplatData& model,
                             SplatSourceKind source_kind,
-                            bool is_training_model);
+                            bool is_training_model,
+                            SplatCaptureFallback fallback = SplatCaptureFallback::Synchronous);
 
         [[nodiscard]] std::span<const std::byte> bytes() const noexcept {
             return bytes_;
@@ -104,6 +113,9 @@ namespace lfs::io::project {
             std::optional<std::size_t> window_bytes);
         LFS_IO_API void set_splat_capture_no_headroom_for_testing(
             std::optional<bool> forced);
+        // Runs on the calling thread before snapshot copies are enqueued.
+        LFS_IO_API void set_splat_capture_stream_hook_for_testing(
+            std::function<void()> hook);
         LFS_IO_API void set_splat_capture_stream_creation_failure_for_testing(
             std::optional<bool> forced);
     } // namespace detail

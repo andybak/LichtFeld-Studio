@@ -11,6 +11,8 @@
 #include "cuda_backend_test.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "fast_raster_test_helpers.hpp"
+#include "io/formats/colmap.hpp"
+#include "training/rasterization/fastgs/rasterization/include/forward.h"
 #include "training/rasterization/fastgs/rasterization/include/rasterization_api.h"
 
 #include <algorithm>
@@ -18,8 +20,10 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -109,6 +113,66 @@ protected:
     std::unique_ptr<SplatData> splat_;
 };
 
+TEST_F(FastGSSortBufferTest, StableTileSortMatchesFullDepthKeysAndOriginalIds) {
+    struct RestoreMode {
+        int mode = fast_lfs::rasterization::sort_mode_for_testing();
+        ~RestoreMode() { fast_lfs::rasterization::set_sort_mode_for_testing(mode); }
+    } restore;
+    camera_ = std::make_unique<Camera>(make_camera(65, 63));
+    splat_ = make_splat(259);
+    auto means = splat_->means().to(Device::CPU);
+    for (size_t i = 0; i < splat_->size(); ++i) {
+        means.ptr<float>()[3 * i] = i % 7 == 0 ? 100.0f : (static_cast<int>(i % 11) - 5) * 0.08f;
+        means.ptr<float>()[3 * i + 1] = (static_cast<int>((i / 11) % 9) - 4) * 0.08f;
+        means.ptr<float>()[3 * i + 2] = i % 3 == 0 ? std::nextafter(4.0f, 5.0f) - 4.0f : (i % 3 == 1 ? 0.0f : 0.5f);
+    }
+    splat_->means().copy_from(means);
+    struct Snapshot {
+        Tensor image, alpha, depth;
+        std::vector<uint> ids, last;
+        std::vector<uint2> ranges;
+        int visible;
+    } snapshots[2];
+    for (int mode = 0; mode < 2; ++mode) {
+        fast_lfs::rasterization::set_sort_mode_for_testing(mode);
+        auto result = fast_rasterize_forward(*camera_, *splat_, bg_, 0, 0, 0, 0, false, {}, false);
+        ASSERT_TRUE(result) << lfs::format_for_developer(result.error());
+        auto& raw = result->second.forward_ctx;
+        auto& snapshot = snapshots[mode];
+        snapshot.visible = raw.n_visible;
+        snapshot.ids.resize(raw.n_instances);
+        snapshot.last.resize(65 * 63);
+        snapshot.ranges.resize(5 * 4);
+        ASSERT_GT(raw.n_visible, 0);
+        EXPECT_LT(raw.n_visible, 259);
+        EXPECT_EQ(raw.tile_sort_key_bytes, mode == 0 ? 8u : 2u);
+        EXPECT_EQ(raw.visible_sort_scratch_size == 0, mode == 0);
+        ASSERT_EQ(cudaMemcpyAsync(snapshot.ids.data(), raw.sorted_primitive_indices,
+                                  snapshot.ids.size() * sizeof(uint), cudaMemcpyDeviceToHost, raw.completion_stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(snapshot.last.data(), raw.last_contributors,
+                                  snapshot.last.size() * sizeof(uint), cudaMemcpyDeviceToHost, raw.completion_stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(snapshot.ranges.data(), raw.tile_ranges,
+                                  snapshot.ranges.size() * sizeof(uint2), cudaMemcpyDeviceToHost, raw.completion_stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(raw.completion_stream), cudaSuccess);
+        snapshot.image = result->first.image.to(Device::CPU).contiguous();
+        snapshot.alpha = result->first.alpha.to(Device::CPU).contiguous();
+        snapshot.depth = result->first.depth.to(Device::CPU).contiguous();
+    }
+    EXPECT_EQ(snapshots[0].visible, snapshots[1].visible);
+    EXPECT_EQ(snapshots[0].ids, snapshots[1].ids);
+    EXPECT_EQ(snapshots[0].last, snapshots[1].last);
+    EXPECT_EQ(std::memcmp(snapshots[0].ranges.data(), snapshots[1].ranges.data(), snapshots[0].ranges.size() * sizeof(uint2)), 0);
+    for (const auto pair : {std::pair{&snapshots[0].image, &snapshots[1].image},
+                            std::pair{&snapshots[0].alpha, &snapshots[1].alpha},
+                            std::pair{&snapshots[0].depth, &snapshots[1].depth}}) {
+        ASSERT_EQ(pair.first->numel(), pair.second->numel());
+        EXPECT_EQ(std::memcmp(pair.first->data_ptr(), pair.second->data_ptr(), pair.first->numel() * sizeof(float)), 0);
+    }
+}
+
 TEST_F(FastGSSortBufferTest, SortWorkspaceIsExactAndArenaOwned) {
 
     auto warm = fast_rasterize_forward(*camera_, *splat_, bg_, 0, 0, 0, 0, false);
@@ -153,6 +217,109 @@ TEST_F(FastGSSortBufferTest, ExactPathMatchesRepeatedPathPixels) {
     for (size_t i = 0; i < image_sync.numel(); ++i) {
         ASSERT_EQ(a[i], b[i]) << "pixel mismatch at i=" << i
                               << " sync=" << a[i] << " async=" << b[i];
+    }
+}
+
+TEST_F(FastGSSortBufferTest, DuplicatedRealSplatsKeepOrderAcrossArenaReallocation) {
+    const auto sparse_path = std::filesystem::path(TEST_DATA_DIR) / "bicycle" / "sparse" / "0";
+    if (!std::filesystem::exists(sparse_path)) {
+        GTEST_SKIP() << "Requires the public bicycle COLMAP dataset at " << sparse_path;
+    }
+
+    struct ArenaCleanup {
+        ~ArenaCleanup() { cleanup_arena(); }
+    } cleanup;
+    auto points = lfs::io::read_colmap_point3D_binary_records(sparse_path / "points3D.bin");
+    ASSERT_TRUE(points.has_value());
+    auto cameras = lfs::io::read_colmap_cameras_only(sparse_path, 4.0f);
+    ASSERT_TRUE(cameras.has_value());
+    auto& views = std::get<0>(*cameras);
+    ASSERT_FALSE(views.empty());
+    auto& camera = *views.front();
+    const auto transform = camera.world_view_transform().to(Device::CPU).contiguous();
+    ASSERT_EQ(transform.ndim(), 3u);
+    ASSERT_EQ(transform.shape()[0], 1u);
+    ASSERT_EQ(transform.shape()[1], 4u);
+    ASSERT_EQ(transform.shape()[2], 4u);
+    const auto* view = transform.ptr<float>();
+    const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+    const lfs::io::Point3DData* source = nullptr;
+    float source_depth = 0.0f;
+    float nearest_center = std::numeric_limits<float>::infinity();
+    for (const auto& point : points->value) {
+        float position[3];
+        for (int row = 0; row < 3; ++row)
+            position[row] = view[4 * row] * point.xyz[0] + view[4 * row + 1] * point.xyz[1] +
+                            view[4 * row + 2] * point.xyz[2] + view[4 * row + 3];
+        if (position[2] <= 0.2f)
+            continue;
+        const float dx = fx * position[0] / position[2] + cx - camera.image_width() * 0.5f;
+        const float dy = fy * position[1] / position[2] + cy - camera.image_height() * 0.5f;
+        const float distance = dx * dx + dy * dy;
+        if (distance < nearest_center) {
+            nearest_center = distance;
+            source = &point;
+            source_depth = position[2];
+        }
+    }
+    ASSERT_NE(source, nullptr);
+    ASSERT_LT(nearest_center, 16.0f * 16.0f);
+    RecordProperty("source_point_id", std::to_string(source->point3D_id));
+    const float log_scale = std::log(source_depth * 64.0f / std::min(fx, fy));
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+    constexpr size_t count = 1025;
+    auto means = Tensor::empty({count, 3}, Device::CPU);
+    auto colors = Tensor::zeros({count, 1, 3}, Device::CPU);
+    auto rotations = Tensor::zeros({count, 4}, Device::CPU);
+    for (size_t i = 0; i < count; ++i) {
+        for (int axis = 0; axis < 3; ++axis)
+            means.ptr<float>()[3 * i + axis] = static_cast<float>(source->xyz[axis]);
+        colors.ptr<float>()[3 * i] = i % 2 == 0 ? 1.0f : -1.0f;
+        colors.ptr<float>()[3 * i + 2] = i % 2 == 0 ? -1.0f : 1.0f;
+        rotations.ptr<float>()[4 * i] = 1.0f;
+    }
+    SplatData duplicated(0,
+                         means.to(Device::CUDA),
+                         colors.to(Device::CUDA),
+                         Tensor::zeros({count, size_t{0}, size_t{3}}, Device::CUDA),
+                         Tensor::full({count, 3}, log_scale, Device::CUDA),
+                         rotations.to(Device::CUDA),
+                         Tensor::full({count}, 2.0f, Device::CUDA),
+                         1.0f);
+
+    Tensor reference;
+    for (int repeat = 0; repeat < 8; ++repeat) {
+        SCOPED_TRACE(repeat);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        if (repeat % 2 == 0)
+            cleanup_arena();
+        auto result = fast_rasterize_forward(camera, duplicated, bg, 0, 0, 0, 0, false);
+        ASSERT_TRUE(result.has_value()) << lfs::format_for_developer(result.error());
+        const auto& ctx = result->second.forward_ctx;
+        ASSERT_EQ(ctx.n_visible, count);
+        ASSERT_GT(ctx.n_instances, count * 128);
+        ASSERT_EQ(ctx.n_instances % count, 0u);
+        RecordProperty("tiles_per_splat", std::to_string(ctx.n_instances / count));
+        std::vector<uint32_t> indices(ctx.n_instances);
+        ASSERT_EQ(cudaStreamSynchronize(ctx.completion_stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(indices.data(), ctx.sorted_primitive_indices,
+                             indices.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        size_t wrong_indices = 0;
+        for (size_t i = 0; i < indices.size(); ++i)
+            wrong_indices += indices[i] != i % count;
+        EXPECT_EQ(wrong_indices, 0u) << "Equal-depth instances must retain primitive-index order in every tile";
+        auto image = result->first.image.to(Device::CPU).contiguous();
+        ASSERT_EQ(image.ndim(), 3u);
+        ASSERT_EQ(image.shape()[0], 3u);
+        if (repeat == 0) {
+            reference = image.clone();
+        } else {
+            ASSERT_EQ(image.shape(), reference.shape());
+            EXPECT_EQ(std::memcmp(image.ptr<float>(), reference.ptr<float>(),
+                                  image.numel() * sizeof(float)),
+                      0);
+        }
     }
 }
 

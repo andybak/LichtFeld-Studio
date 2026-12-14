@@ -6,10 +6,12 @@
 
 #include "core/export.hpp"
 #include "input/frame_input_buffer.hpp"
+#include "input/gamepad_service.hpp"
 #include "input/input_router.hpp"
 #include "visualizer/visualizer.hpp"
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <glm/glm.hpp>
 #include <memory>
 #include <optional>
@@ -23,6 +25,11 @@ namespace lfs::vis {
 
     class InputController;
     class GraphicsContext;
+    struct VulkanDeviceHooks;
+    namespace gui {
+        class NativeDragContext;
+        class NativeDragScheduler;
+    } // namespace gui
 
     class LFS_VIS_API WindowManager {
     public:
@@ -54,7 +61,11 @@ namespace lfs::vis {
         WindowManager(const WindowManager&) = delete;
         WindowManager& operator=(const WindowManager&) = delete;
 
-        bool init();
+        // When Vulkan cannot start through device_hooks, init retries with plain
+        // Vulkan and deviceHooksError() keeps the reason. Only the Vulkan graphics
+        // backend accepts hooks; other backends report them unusable there.
+        bool init(const VulkanDeviceHooks* device_hooks = nullptr);
+        [[nodiscard]] const std::string& deviceHooksError() const { return device_hooks_error_; }
 
         void setInitialWindowState(PersistentWindowState state);
         [[nodiscard]] PersistentWindowState persistentWindowState() const;
@@ -72,6 +83,10 @@ namespace lfs::vis {
         void refreshResizeCursor();
         [[nodiscard]] unsigned manualResizeEdgeMask() const;
 
+        gui::NativeDragContext& nativeFileDragContext();
+        gui::NativeDragScheduler& nativeDragScheduler();
+        void dispatchNativeDrags(std::function<bool()> frame);
+        bool advanceNativeTransferFrame();
         SDL_Window* getWindow() const { return window_; }
         GraphicsContext* getGraphicsContext() const { return graphics_context_.get(); }
         glm::ivec2 getWindowSize() const { return window_size_; }
@@ -88,15 +103,20 @@ namespace lfs::vis {
         [[nodiscard]] bool usesEventDrivenTitlebarDrag() const { return native_titlebar_move_available_; }
         void setFullscreen(bool fullscreen);
         void setInputController(InputController* ic);
-        [[nodiscard]] InputController* inputController() { return input_controller_; }
+        [[nodiscard]] InputController* inputController() const { return input_controller_; }
         [[nodiscard]] const FrameInputBuffer& frameInput() const { return frame_input_; }
         [[nodiscard]] const input::InputRouter& inputRouter() const { return input_router_; }
+        [[nodiscard]] input::GamepadService& gamepads() { return gamepads_; }
+        void updateGamepadService(bool navigation_enabled);
+        void setGamepadDiagnosticsActive(bool active);
 
     private:
         friend class WindowInputDispatchTest;
         void processEvent(const ::SDL_Event& event);
         void dispatchQueuedEvent(const ::SDL_Event& event);
         void dispatchPolledEvent(const ::SDL_Event& event);
+        void flushGamepadEvents();
+        std::vector<SDL_Event> gamepad_events_;
         bool drainQueuedEvents();
         static bool watchEvent(void* userdata, ::SDL_Event* event);
         bool pumping_events_ = false;
@@ -114,7 +134,14 @@ namespace lfs::vis {
         };
 
         SDL_Window* window_ = nullptr;
+        input::GamepadService gamepads_;
+        input::GamepadSample gamepad_wake_sample_;
+        bool gamepad_diagnostics_active_ = false;
         std::unique_ptr<GraphicsContext> graphics_context_;
+        std::string device_hooks_error_;
+        std::unique_ptr<gui::NativeDragContext> native_file_drag_;
+        std::unique_ptr<gui::NativeDragScheduler> native_drag_scheduler_;
+        std::function<bool()> native_transfer_frame_;
         std::string title_;
         glm::ivec2 window_size_;
         glm::ivec2 framebuffer_size_;
@@ -160,6 +187,7 @@ namespace lfs::vis {
         void updateManualResize();
         void finishManualResize();
         void suppressFrameInputForManualResize();
+        void pinFrameInputForValueDrag();
         [[nodiscard]] bool isManualResizeActive() const { return manual_resize_edge_ != ResizeEdge::NoEdge; }
         void beginTitlebarDrag(int local_x, int local_y);
         void updateTitlebarDrag();

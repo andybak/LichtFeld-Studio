@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "vksplat_viewport_renderer.hpp"
+#include "core/native_fs.hpp"
 #include "float_color_readback.hpp"
 #include "rendering/rasterizer/vulkan/src/display_color.h"
 #include "vulkan_scene_output.hpp"
 
 #include "core/tensor_rad.hpp"
 
+#include "core/assert.hpp"
 #if LFS_BUILD_TRAINER && LFS_HAS_CUDA
 #include "core/cuda/memory_arena.hpp"
 #include "core/cuda_vulkan_interop.hpp"
@@ -20,6 +22,7 @@
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/sh_value_quant.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
@@ -29,11 +32,13 @@
 #include "graphics_external_tensor.hpp"
 #include "io/formats/rad.hpp"
 #include "rendering/coordinate_conventions.hpp"
+#include "rendering/rasterizer/vulkan/src/custom_effect_layout.h"
 #include "rendering/rasterizer/vulkan/src/indirect_layout.h"
 #include "rendering/rasterizer/vulkan/src/viewport_scratch_bucket.h"
 #include "rendering/rasterizer/vulkan/src/visible_mask.h"
 #include "rendering/selection_ops.hpp"
 #include "rendering/vulkan_wait.hpp"
+#include "shaders/shader_service.hpp"
 #include "viewport/vksplat_compose.comp.spv.h"
 #include "vksplat_input_packer.hpp"
 #include "vksplat_shared_scratch_install.hpp"
@@ -41,6 +46,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -97,12 +103,6 @@ namespace lfs::vis {
         constexpr std::uint32_t kRingPickPhaseNone = 0u;
         constexpr std::uint32_t kRingPickPhaseFindMin = 1u;
         constexpr std::uint32_t kRingPickPhaseWritePick = 2u;
-        // Readback frames of deferred-wants-with-zero-admissions before the
-        // pool counts as frozen: long enough to outlast the publish
-        // protection window (3) and the eviction freshness window (12), so
-        // only a genuinely unevictable pool qualifies.
-        constexpr std::uint32_t kLodAdmissionFrozenFrames = 30u;
-
         // Bytes one pool page occupies on the GPU: canonical quantized
         // page-input regions (mirrors ensureLodPageInputStorage's layout)
         // plus the per-node traversal metadata (bounds 16 B + links 16 B).
@@ -121,74 +121,51 @@ namespace lfs::vis {
             return bytes;
         }
 
-        std::size_t requestedLodPhysicalPages(const std::size_t logical_chunks,
+        std::size_t requestedLodPhysicalPages(const VulkanContext& context,
+                                              const std::size_t logical_chunks,
                                               const lfs::core::SplatData& splat_data,
                                               const std::size_t pool_budget_splats,
                                               const float pool_vram_fraction,
                                               const std::size_t current_pool_pages) {
-            if (logical_chunks == 0 || splat_data.has_deleted_mask()) {
-                return logical_chunks;
-            }
             const bool rad_backed = splat_data.lod_tree && splat_data.lod_tree->rad_source.valid();
             const bool host_resident_leaves =
                 rad_backed && splat_data.means_raw().device() != lfs::core::Device::GPU;
             const bool out_of_core =
                 rad_backed &&
                 splat_data.lod_tree->total_nodes() > static_cast<std::size_t>(splat_data.size());
-            if (!out_of_core && !host_resident_leaves) {
-                // Tensors live in VRAM (non-RAD, or RAD fully migrated at
-                // load): a bounded pool would only add double residency.
-                return logical_chunks;
-            }
-            if (!out_of_core && pool_budget_splats > 0) {
-                // Explicit splat budget for host-resident streaming.
-                constexpr std::size_t kMinBudgetPoolPages = 2048;
-                const std::size_t budget_pages =
-                    (pool_budget_splats + LodPageCache::kChunkSplats - 1) / LodPageCache::kChunkSplats;
-                return std::clamp(budget_pages, std::min(kMinBudgetPoolPages, logical_chunks),
-                                  logical_chunks);
-            }
-            // Out-of-core, or host-resident leaves on auto budget: the pool is
-            // real VRAM the renderer must share — size it from headroom. A
-            // host-resident model previously fell through to a FULL pool here,
-            // which allocates pages x page_bytes regardless of free VRAM
-            // (issue #1295: 94K pages = 16.6 GB on a card with 11.8 free).
-            {
-                // Only a coarse LOD prefix is host-resident, so the pool must
-                // hold the cut's whole working set or streaming thrashes. Size
-                // it from VRAM headroom; the splat-count budget setting was
-                // tuned for host-resident streaming and is far too small here.
-                constexpr std::size_t kMinPoolPages = 2048;
-                const std::size_t page_bytes = std::max<std::size_t>(lodPageDeviceBytes(splat_data), 1);
-                std::size_t free_bytes = 0;
+            // Tensors live in VRAM (non-RAD, or RAD fully migrated at load):
+            // a bounded pool would only add double residency.
+            detail::LodPoolSizing sizing{
+                .logical_chunks = logical_chunks,
+                .full_pool = splat_data.has_deleted_mask() || (!out_of_core && !host_resident_leaves),
+                .out_of_core = out_of_core,
+                .budget_splats = pool_budget_splats,
+                .vram_fraction = pool_vram_fraction,
+                .current_pages = current_pool_pages,
+                .page_bytes = lodPageDeviceBytes(splat_data),
+            };
+            if (logical_chunks > 0 && !sizing.full_pool && (out_of_core || pool_budget_splats == 0)) {
                 try {
-                    free_bytes = lfs::core::gpu_backend_memory_info(lfs::core::default_gpu_backend()).free_bytes;
+                    // The pool lives on the viewer GPU, which can differ from
+                    // the tensor device and must supply its own heap budget.
+                    VkPhysicalDeviceMemoryProperties properties{};
+                    vkGetPhysicalDeviceMemoryProperties(context.physicalDevice(), &properties);
+                    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
+                    vmaGetHeapBudgets(context.allocator(), budgets.data());
+                    std::size_t budget_bytes = 0, used_bytes = 0;
+                    for (uint32_t i = 0; i < properties.memoryHeapCount; ++i)
+                        if (properties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                            budget_bytes += budgets[i].budget;
+                            used_bytes += budgets[i].usage;
+                        }
+                    sizing.free_bytes = budget_bytes > used_bytes ? budget_bytes - used_bytes : 0;
                 } catch (const std::exception& error) {
-                    LOG_WARN("LOD memory budget query failed: {}", error.what());
+                    LOG_WARN("LOD viewer memory budget query failed: {}", error.what());
                 }
-                if (free_bytes > 0) {
-                    // The current pool's own allocation counts as available to
-                    // its replacement, otherwise resizing feeds back on itself.
-                    const double budget_bytes =
-                        (static_cast<double>(free_bytes) +
-                         static_cast<double>(current_pool_pages) * static_cast<double>(page_bytes)) *
-                        std::clamp(pool_vram_fraction, 0.05f, 0.9f);
-                    auto budget_pages =
-                        static_cast<std::size_t>(budget_bytes / static_cast<double>(page_bytes));
-                    // Scratch/ring reallocations wobble the free-VRAM reading
-                    // by a few pages between frames; an unquantized re-derive
-                    // reconfigure-loops (each pool reset moves free VRAM,
-                    // landing on a new count, resetting again). Page-quantum
-                    // steps absorb the wobble so the re-derive is idempotent.
-                    constexpr std::size_t kPoolPageQuantum = 512;
-                    budget_pages -= budget_pages % kPoolPageQuantum;
-                    return std::clamp(budget_pages,
-                                      std::min(kMinPoolPages, logical_chunks),
-                                      logical_chunks);
-                }
-                LOG_ERROR("LOD pool sizing: no backend memory budget available; using minimum pool");
-                return std::min(kMinPoolPages, logical_chunks);
+                if (sizing.free_bytes == 0)
+                    LOG_ERROR("LOD pool sizing: no viewer memory budget available; using minimum pool");
             }
+            return detail::lodPoolPages(sizing);
         }
 
         std::vector<std::uint32_t> collectProtectedLodChunks(
@@ -241,9 +218,12 @@ namespace lfs::vis {
         public:
             RasterizerArenaRenderGuard(
                 lfs::core::RasterizerMemoryArena::RenderHandoffToken* const handoff_token,
-                const bool camera_navigating)
+                const bool camera_navigating,
+                const bool direct_interop)
                 : handoff_token_(handoff_token),
                   camera_navigating_(camera_navigating) {
+                if (lfs::core::configured_gpu_backend() != lfs::core::GpuBackend::CUDA || !direct_interop)
+                    return;
                 if (!lfs::core::gpu_backend_available(lfs::core::GpuBackend::CUDA)) {
                     LOG_WARN("Rasterizer arena is unavailable without a usable CUDA device");
                     return;
@@ -695,7 +675,7 @@ namespace lfs::vis {
 #endif
 
             for (const auto& path : search_paths) {
-                if (std::filesystem::exists(path / probe_file)) {
+                if (lfs::core::native_fs::exists(path / probe_file)) {
                     return path;
                 }
             }
@@ -711,108 +691,130 @@ namespace lfs::vis {
         [[nodiscard]] std::map<std::string, std::string> makeVkSplatSpirvPaths() {
             const std::filesystem::path root = resolveVkSplatSpirvRoot();
             return {
-                {"projection_forward", (root / "generated/projection_forward.spv").string()},
-                {"projection_forward_3dgut", (root / "generated/projection_forward_3dgut.spv").string()},
-                {"projection_forward_quant", (root / "generated/projection_forward_quant.spv").string()},
+                {"rasterize_stochastic", lfs::core::path_to_utf8(root / "generated/rasterize_stochastic.spv")},
+                {"rasterize_stochastic_plain", lfs::core::path_to_utf8(root / "generated/rasterize_stochastic_plain.spv")},
+                {"stochastic_reuse", lfs::core::path_to_utf8(root / "generated/stochastic_reuse.spv")},
+                {"stochastic_resolve", lfs::core::path_to_utf8(root / "generated/stochastic_resolve.spv")},
+                {"projection_forward", lfs::core::path_to_utf8((root / "generated/projection_forward.spv"))},
+                {"projection_forward_3dgut", lfs::core::path_to_utf8((root / "generated/projection_forward_3dgut.spv"))},
+                {"projection_forward_quant", lfs::core::path_to_utf8((root / "generated/projection_forward_quant.spv"))},
                 {"projection_forward_quant_3dgut",
-                 (root / "generated/projection_forward_quant_3dgut.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/projection_forward_quant_3dgut.spv"))},
                 {"projection_forward_shn_f16",
-                 (root / "generated/projection_forward_shn_f16.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/projection_forward_shn_f16.spv"))},
                 {"projection_forward_shn_f16_3dgut",
-                 (root / "generated/projection_forward_shn_f16_3dgut.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/projection_forward_shn_f16_3dgut.spv"))},
                 {"projection_forward_shn_q16",
-                 (root / "generated/projection_forward_shn_q16.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/projection_forward_shn_q16.spv"))},
                 {"projection_forward_shn_q16_3dgut",
-                 (root / "generated/projection_forward_shn_q16_3dgut.spv").string()},
-                {"selection_mask", (root / "generated/selection_mask.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/projection_forward_shn_q16_3dgut.spv"))},
+                {"selection_mask", lfs::core::path_to_utf8((root / "generated/selection_mask.spv"))},
                 {"selection_polygon_rasterize",
-                 (root / "generated/selection_polygon_rasterize.spv").string()},
-                {"generate_keys_wave", (root / "generated/generate_keys_wave.spv").string()},
-                {"compute_tile_ranges", (root / "generated/compute_tile_ranges.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/selection_polygon_rasterize.spv"))},
+                {"generate_keys_wave", lfs::core::path_to_utf8((root / "generated/generate_keys_wave.spv"))},
+                {"compute_tile_ranges", lfs::core::path_to_utf8((root / "generated/compute_tile_ranges.spv"))},
                 {"compute_tile_ranges_and_batch_counts",
-                 (root / "generated/compute_tile_ranges_and_batch_counts.spv").string()},
-                {"rasterize_forward", (root / "generated/rasterize_forward.spv").string()},
-                {"rasterize_forward_3dgut", (root / "generated/rasterize_forward_3dgut.spv").string()},
-                {"rasterize_forward_plain", (root / "generated/rasterize_forward_plain.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/compute_tile_ranges_and_batch_counts.spv"))},
+                {"rasterize_outline", lfs::core::path_to_utf8((root / "generated/rasterize_outline.spv"))},
+                {"rasterize_outline_gut", lfs::core::path_to_utf8((root / "generated/rasterize_outline_gut.spv"))},
+                {"rasterize_outline_gut_rad", lfs::core::path_to_utf8((root / "generated/rasterize_outline_gut_rad.spv"))},
+                {"rasterize_outline_gut_plain_rad", lfs::core::path_to_utf8((root / "generated/rasterize_outline_gut_plain_rad.spv"))},
+                {"rasterize_outline_plain", lfs::core::path_to_utf8((root / "generated/rasterize_outline_plain.spv"))},
+                {"rasterize_outline_gut_plain", lfs::core::path_to_utf8((root / "generated/rasterize_outline_gut_plain.spv"))},
+                {"selection_outline_background_init", lfs::core::path_to_utf8((root / "generated/selection_outline_background_init.spv"))},
+                {"selection_outline_background_union", lfs::core::path_to_utf8((root / "generated/selection_outline_background_union.spv"))},
+                {"selection_outline_seeds", lfs::core::path_to_utf8((root / "generated/selection_outline_seeds.spv"))},
+                {"selection_outline_horizontal", lfs::core::path_to_utf8((root / "generated/selection_outline_horizontal.spv"))},
+                {"selection_outline_resolve", lfs::core::path_to_utf8((root / "generated/selection_outline_resolve.spv"))},
+                {"selection_outline_mask", lfs::core::path_to_utf8((root / "generated/selection_outline_mask.spv"))},
+                {"selection_outline_coverage", lfs::core::path_to_utf8((root / "generated/selection_outline_coverage.spv"))},
+                {"selection_outline_tiles", lfs::core::path_to_utf8((root / "generated/selection_outline_tiles.spv"))},
+                {"rasterize_forward", lfs::core::path_to_utf8((root / "generated/rasterize_forward.spv"))},
+                {"rasterize_forward_3dgut", lfs::core::path_to_utf8((root / "generated/rasterize_forward_3dgut.spv"))},
+                {"rasterize_forward_plain", lfs::core::path_to_utf8((root / "generated/rasterize_forward_plain.spv"))},
                 {"rasterize_forward_3dgut_plain",
-                 (root / "generated/rasterize_forward_3dgut_plain.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/rasterize_forward_3dgut_plain.spv"))},
+                {"rasterize_forward_3dgut_rad",
+                 lfs::core::path_to_utf8((root / "generated/rasterize_forward_3dgut_rad.spv"))},
+                {"rasterize_forward_3dgut_plain_rad",
+                 lfs::core::path_to_utf8((root / "generated/rasterize_forward_3dgut_plain_rad.spv"))},
                 {"rasterize_forward_light",
-                 (root / "generated/rasterize_forward_light.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/rasterize_forward_light.spv"))},
                 {"rasterize_forward_light_plain",
-                 (root / "generated/rasterize_forward_light_plain.spv").string()},
-                {"tile_batch_descriptors", (root / "generated/tile_batch_descriptors.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/rasterize_forward_light_plain.spv"))},
+                {"tile_batch_descriptors", lfs::core::path_to_utf8((root / "generated/tile_batch_descriptors.spv"))},
                 {"rasterize_forward_batches",
-                 (root / "generated/rasterize_forward_batches.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/rasterize_forward_batches.spv"))},
                 {"rasterize_forward_batches_plain",
-                 (root / "generated/rasterize_forward_batches_plain.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/rasterize_forward_batches_plain.spv"))},
                 {"compose_tile_batches",
-                 (root / "generated/compose_tile_batches.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/compose_tile_batches.spv"))},
                 {"compose_tile_batches_plain",
-                 (root / "generated/compose_tile_batches_plain.spv").string()},
-                {"cumsum_single_pass", (root / "generated/cumsum_single_pass.spv").string()},
-                {"cumsum_block_scan", (root / "generated/cumsum_block_scan.spv").string()},
-                {"cumsum_scan_block_sums", (root / "generated/cumsum_scan_block_sums.spv").string()},
-                {"cumsum_add_block_offsets", (root / "generated/cumsum_add_block_offsets.spv").string()},
-                {"radix_histogram_clear", (root / "generated/radix_histogram_clear.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/compose_tile_batches_plain.spv"))},
+                {"cumsum_single_pass", lfs::core::path_to_utf8((root / "generated/cumsum_single_pass.spv"))},
+                {"cumsum_block_scan", lfs::core::path_to_utf8((root / "generated/cumsum_block_scan.spv"))},
+                {"cumsum_scan_block_sums", lfs::core::path_to_utf8((root / "generated/cumsum_scan_block_sums.spv"))},
+                {"cumsum_add_block_offsets", lfs::core::path_to_utf8((root / "generated/cumsum_add_block_offsets.spv"))},
+                {"radix_histogram_clear", lfs::core::path_to_utf8((root / "generated/radix_histogram_clear.spv"))},
                 {"expected_depth_finalize",
-                 (root / "generated/expected_depth_finalize.spv").string()},
-                {"radix_sort/upsweep_indirect", (root / "radix_sort/upsweep_indirect.spv").string()},
-                {"radix_sort/spine_indirect", (root / "radix_sort/spine_indirect.spv").string()},
-                {"radix_sort/downsweep_indirect", (root / "radix_sort/downsweep_indirect.spv").string()},
-                {"apply_depth_ordering", (root / "generated/apply_depth_ordering.spv").string()},
-                {"visible_flags", (root / "generated/visible_flags.spv").string()},
-                {"prepare_visible_sort", (root / "generated/prepare_visible_sort.spv").string()},
-                {"prepare_tile_sort", (root / "generated/prepare_tile_sort.spv").string()},
-                {"compact_visible_primitives", (root / "generated/compact_visible_primitives.spv").string()},
-                {"lod_map_indices", (root / "generated/lod_map_indices.spv").string()},
-                {"lod_select_threshold", (root / "generated/lod_select_threshold.spv").string()},
-                {"lod_compact_touch", (root / "generated/lod_compact_touch.spv").string()},
-                {"cull_splats", (root / "generated/cull_splats.spv").string()},
-                {"cull_prepare", (root / "generated/cull_prepare.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/expected_depth_finalize.spv"))},
+                {"radix_sort/upsweep_indirect", lfs::core::path_to_utf8((root / "radix_sort/upsweep_indirect.spv"))},
+                {"radix_sort/spine_indirect", lfs::core::path_to_utf8((root / "radix_sort/spine_indirect.spv"))},
+                {"radix_sort/downsweep_indirect", lfs::core::path_to_utf8((root / "radix_sort/downsweep_indirect.spv"))},
+                {"apply_depth_ordering", lfs::core::path_to_utf8((root / "generated/apply_depth_ordering.spv"))},
+                {"visible_flags", lfs::core::path_to_utf8((root / "generated/visible_flags.spv"))},
+                {"prepare_visible_sort", lfs::core::path_to_utf8((root / "generated/prepare_visible_sort.spv"))},
+                {"prepare_tile_sort", lfs::core::path_to_utf8((root / "generated/prepare_tile_sort.spv"))},
+                {"compact_visible_primitives", lfs::core::path_to_utf8((root / "generated/compact_visible_primitives.spv"))},
+                {"lod_map_indices", lfs::core::path_to_utf8((root / "generated/lod_map_indices.spv"))},
+                {"lod_select_threshold", lfs::core::path_to_utf8((root / "generated/lod_select_threshold.spv"))},
+                {"lod_compact_touch", lfs::core::path_to_utf8((root / "generated/lod_compact_touch.spv"))},
+                {"cull_splats", lfs::core::path_to_utf8((root / "generated/cull_splats.spv"))},
+                {"cull_prepare", lfs::core::path_to_utf8((root / "generated/cull_prepare.spv"))},
                 {"projection_forward_survivors",
-                 (root / "generated/projection_forward_survivors.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/projection_forward_survivors.spv"))},
                 {"projection_forward_quant_survivors",
-                 (root / "generated/projection_forward_quant_survivors.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/projection_forward_quant_survivors.spv"))},
                 {"projection_forward_shn_f16_survivors",
-                 (root / "generated/projection_forward_shn_f16_survivors.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/projection_forward_shn_f16_survivors.spv"))},
                 {"projection_forward_shn_q16_survivors",
-                 (root / "generated/projection_forward_shn_q16_survivors.spv").string()},
-                {"prepare_visible_chain", (root / "generated/prepare_visible_chain.spv").string()},
-                {"copy_visible_indices", (root / "generated/copy_visible_indices.spv").string()},
-                {"prepare_stable_depth_sort", (root / "generated/prepare_stable_depth_sort.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/projection_forward_shn_q16_survivors.spv"))},
+                {"prepare_visible_chain", lfs::core::path_to_utf8((root / "generated/prepare_visible_chain.spv"))},
+                {"copy_visible_indices", lfs::core::path_to_utf8((root / "generated/copy_visible_indices.spv"))},
+                {"prepare_stable_depth_sort", lfs::core::path_to_utf8((root / "generated/prepare_stable_depth_sort.spv"))},
                 {"cumsum_block_scan_indirect",
-                 (root / "generated/cumsum_block_scan_indirect.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/cumsum_block_scan_indirect.spv"))},
                 {"cumsum_scan_block_sums_indirect",
-                 (root / "generated/cumsum_scan_block_sums_indirect.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/cumsum_scan_block_sums_indirect.spv"))},
                 {"cumsum_add_block_offsets_indirect",
-                 (root / "generated/cumsum_add_block_offsets_indirect.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/cumsum_add_block_offsets_indirect.spv"))},
                 {"prepare_tile_sort_visible",
-                 (root / "generated/prepare_tile_sort_visible.spv").string()},
-                {"wave_partition", (root / "generated/wave_partition.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/prepare_tile_sort_visible.spv"))},
+                {"wave_partition", lfs::core::path_to_utf8((root / "generated/wave_partition.spv"))},
                 {"wave_partition_visible",
-                 (root / "generated/wave_partition_visible.spv").string()},
-                {"macro_coverage", (root / "generated/macro_coverage.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/wave_partition_visible.spv"))},
+                {"macro_coverage", lfs::core::path_to_utf8((root / "generated/macro_coverage.spv"))},
                 {"generate_macro_keys_wave",
-                 (root / "generated/generate_macro_keys_wave.spv").string()},
-                {"compute_macro_ranges", (root / "generated/compute_macro_ranges.spv").string()},
-                {"macro_batch_prepare", (root / "generated/macro_batch_prepare.spv").string()},
-                {"macro_raster", (root / "generated/macro_raster.spv").string()},
-                {"macro_raster_fp32", (root / "generated/macro_raster_fp32.spv").string()},
-                {"macro_raster_fp32_lean", (root / "generated/macro_raster_fp32_lean.spv").string()},
-                {"macro_raster_overlays", (root / "generated/macro_raster_overlays.spv").string()},
-                {"macro_raster_overlays_lean", (root / "generated/macro_raster_overlays_lean.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/generate_macro_keys_wave.spv"))},
+                {"compute_macro_ranges", lfs::core::path_to_utf8((root / "generated/compute_macro_ranges.spv"))},
+                {"macro_batch_prepare", lfs::core::path_to_utf8((root / "generated/macro_batch_prepare.spv"))},
+                {"macro_raster", lfs::core::path_to_utf8((root / "generated/macro_raster.spv"))},
+                {"macro_raster_fp32", lfs::core::path_to_utf8((root / "generated/macro_raster_fp32.spv"))},
+                {"macro_raster_fp32_lean", lfs::core::path_to_utf8((root / "generated/macro_raster_fp32_lean.spv"))},
+                {"macro_raster_overlays", lfs::core::path_to_utf8((root / "generated/macro_raster_overlays.spv"))},
+                {"macro_raster_overlays_lean", lfs::core::path_to_utf8((root / "generated/macro_raster_overlays_lean.spv"))},
                 {"macro_raster_overlays_fp32",
-                 (root / "generated/macro_raster_overlays_fp32.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/macro_raster_overlays_fp32.spv"))},
                 {"macro_raster_overlays_fp32_lean",
-                 (root / "generated/macro_raster_overlays_fp32_lean.spv").string()},
+                 lfs::core::path_to_utf8((root / "generated/macro_raster_overlays_fp32_lean.spv"))},
 #if defined(LFS_VULKAN_MACOS_REFERENCE)
-                {"macro_raster_fp32_precise_alpha", (root / "generated/macro_raster_fp32_precise_alpha.spv").string()},
-                {"macro_raster_fp32_lean_precise_alpha", (root / "generated/macro_raster_fp32_lean_precise_alpha.spv").string()},
-                {"macro_raster_overlays_fp32_precise_alpha", (root / "generated/macro_raster_overlays_fp32_precise_alpha.spv").string()},
-                {"macro_raster_overlays_fp32_lean_precise_alpha", (root / "generated/macro_raster_overlays_fp32_lean_precise_alpha.spv").string()},
+                {"macro_raster_fp32_precise_alpha", lfs::core::path_to_utf8((root / "generated/macro_raster_fp32_precise_alpha.spv"))},
+                {"macro_raster_fp32_lean_precise_alpha", lfs::core::path_to_utf8((root / "generated/macro_raster_fp32_lean_precise_alpha.spv"))},
+                {"macro_raster_overlays_fp32_precise_alpha", lfs::core::path_to_utf8((root / "generated/macro_raster_overlays_fp32_precise_alpha.spv"))},
+                {"macro_raster_overlays_fp32_lean_precise_alpha", lfs::core::path_to_utf8((root / "generated/macro_raster_overlays_fp32_lean_precise_alpha.spv"))},
 #endif
-                {"macro_compose", (root / "generated/macro_compose.spv").string()},
-                {"macro_compose_overlays", (root / "generated/macro_compose_overlays.spv").string()},
+                {"macro_compose", lfs::core::path_to_utf8((root / "generated/macro_compose.spv"))},
+                {"macro_compose_overlays", lfs::core::path_to_utf8((root / "generated/macro_compose_overlays.spv"))},
             };
         }
 
@@ -1516,7 +1518,8 @@ namespace lfs::vis {
             const std::size_t model_num_splats,
             const bool equirectangular,
             const bool gut,
-            const bool mip_filter) {
+            const bool mip_filter,
+            const float eye_setback = 0.0f) {
             uniforms = {};
             uniforms.image_width = static_cast<std::uint32_t>(frame_view.size.x);
             uniforms.image_height = static_cast<std::uint32_t>(frame_view.size.y);
@@ -1559,7 +1562,8 @@ namespace lfs::vis {
             }
             row_major_view[3] = translation.x;
             row_major_view[7] = translation.y;
-            row_major_view[11] = translation.z;
+            row_major_view[11] = translation.z + eye_setback;
+            uniforms.depth_offset = eye_setback;
             for (int row = 0; row < 4; ++row) {
                 for (int col = 0; col < 4; ++col) {
                     uniforms.world_view_transform[4 * row + col] =
@@ -1645,8 +1649,12 @@ namespace lfs::vis {
             float color_exposure = 1.0f;
             std::uint32_t color_tonemapping = 0;
             std::uint32_t splat_render_profile = 0;
-            std::uint32_t color_padding = 0;
+            std::uint32_t normal_view = 0;
+            glm::vec4 normal_intrinsics{};  // fx, fy, cx, cy in full camera pixels
+            glm::uvec4 normal_camera{};     // full extent, subregion origin
+            glm::uvec4 normal_projection{}; // packed model in x
         };
+        static_assert(sizeof(ComposePushConstants) == 112);
 
     } // namespace
 
@@ -1681,10 +1689,10 @@ namespace lfs::vis {
 
     bool VksplatViewportRenderer::hasLiveTrainerReleaseFence() const {
 #if LFS_BUILD_TRAINER && LFS_HAS_CUDA
-        return static_cast<bool>(training_completion_);
-#else
-        return render_complete_timeline_ != VK_NULL_HANDLE;
+        if (lfs::core::configured_gpu_backend() == lfs::core::GpuBackend::CUDA && (context_ && context_->directTensorInteropEnabled()))
+            return static_cast<bool>(training_completion_);
 #endif
+        return render_complete_timeline_ != VK_NULL_HANDLE;
     }
 
     VksplatViewportRenderer::~VksplatViewportRenderer() {
@@ -1712,15 +1720,17 @@ namespace lfs::vis {
         if (auto result = ensureInitialized(context); !result)
             return result;
 #if LFS_BUILD_TRAINER && LFS_HAS_CUDA
-        const auto cuda_device = lfs::core::gpu_backend_device_info(lfs::core::GpuBackend::CUDA, 0);
+        if (lfs::core::configured_gpu_backend() != lfs::core::GpuBackend::CUDA || !(context_ && context_->directTensorInteropEnabled()))
+            return {};
+        const auto cuda_device = lfs::core::gpu_backend_device_info(lfs::core::GpuBackend::CUDA, lfs::core::selected_cuda_device());
         if (!cuda_device)
-            return std::unexpected("CUDA training requires CUDA device 0");
+            return std::unexpected("CUDA training requires an available selected CUDA device");
         VkPhysicalDeviceIDProperties identity{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         properties.pNext = &identity;
         vkGetPhysicalDeviceProperties2(context.physicalDevice(), &properties);
-        if (!std::equal(cuda_device->uuid.begin(), cuda_device->uuid.end(), identity.deviceUUID))
-            return std::unexpected("CUDA training requires the viewport Vulkan device to match CUDA device 0");
+        if (!lfs::core::gpu_device_matches_uuid(*cuda_device, identity.deviceUUID))
+            return std::unexpected("Direct CUDA interop requires matching training and viewport GPUs");
         if (!training_completion_) {
             try {
                 training_completion_ = lfs::core::cuda::import_vulkan_semaphore(
@@ -1735,6 +1745,8 @@ namespace lfs::vis {
 
     void VksplatViewportRenderer::requestArenaHandoff() {
 #if LFS_BUILD_TRAINER && LFS_HAS_CUDA
+        if (lfs::core::configured_gpu_backend() != lfs::core::GpuBackend::CUDA || !(context_ && context_->directTensorInteropEnabled()))
+            return;
         auto& arena = lfs::core::GlobalArenaManager::instance().get_arena();
         arena_handoff_token_ = arena.request_render_handoff(arena_handoff_token_);
 #endif
@@ -1763,6 +1775,8 @@ namespace lfs::vis {
 
     bool VksplatViewportRenderer::pollArenaHandoff() {
 #if LFS_BUILD_TRAINER && LFS_HAS_CUDA
+        if (lfs::core::configured_gpu_backend() != lfs::core::GpuBackend::CUDA || !(context_ && context_->directTensorInteropEnabled()))
+            return true;
         renewArenaHandoff();
         return lfs::core::GlobalArenaManager::instance().get_arena().render_frame_ready(arena_handoff_token_);
 #else
@@ -1772,6 +1786,8 @@ namespace lfs::vis {
 
     bool VksplatViewportRenderer::waitForArenaHandoff(const std::chrono::milliseconds timeout) {
 #if LFS_BUILD_TRAINER && LFS_HAS_CUDA
+        if (lfs::core::configured_gpu_backend() != lfs::core::GpuBackend::CUDA || !(context_ && context_->directTensorInteropEnabled()))
+            return true;
         return waitForViewerArenaWindow(lfs::core::GlobalArenaManager::instance().get_arena(),
                                         arena_handoff_token_, timeout, kNavigationTrainingGrace);
 #else
@@ -1807,6 +1823,11 @@ namespace lfs::vis {
                     readback_ring_.markFailed(i, "Render target released");
             }
         }
+        releaseUnusedStochasticBuffers(target, 0u);
+        stochastic_histories_.erase(target);
+        stochastic_sample_serials_.erase(target);
+        if (stochastic_projection_cache_.slot == target)
+            stochastic_projection_cache_ = {};
         gpu_lod_feedback_.release(target);
         if (resident_raster_scratch_.target == target)
             resident_raster_scratch_ = {};
@@ -1887,6 +1908,7 @@ namespace lfs::vis {
         }
 
         stopLodStreaming("LOD scene released before upload completed");
+        releaseStochasticBuffers();
         detachManagedBuffers();
         for (std::size_t ring_slot = 0; ring_slot < overlays_.size(); ++ring_slot) {
             releaseDeletedMaskSlot(ring_slot);
@@ -1993,6 +2015,7 @@ namespace lfs::vis {
             detachManagedBuffers();
             releaseGpuLodTreeStorage();
             try {
+                releaseStochasticBuffers();
                 renderer_.cleanupBuffers(buffers_);
                 renderer_.cleanup();
             } catch (const lfs::Exception& e) {
@@ -2088,8 +2111,85 @@ namespace lfs::vis {
         lod_page_cache_.reset();
         gpu_lod_tree_ = {};
         lod_tree_updates_.clear();
+        // cleanup() dropped every program set and invalidated unpublished builds.
+        program_sets_.clear();
         initialized_ = false;
         context_ = nullptr;
+    }
+
+    lfs::Result<bool> VksplatViewportRenderer::preparePrograms(const std::shared_ptr<const shaders::ShaderPrograms>& programs,
+                                                               ProgramSetHandle& handle, std::function<void()> finished, const bool live) {
+        if (!programs) {
+            handle.reset();
+            return true;
+        }
+        if (!initialized_)
+            return false;
+        std::erase_if(program_sets_, [&](const auto& entry) { return !entry.second.second || entry.second.first.expired() || entry.second.second->generation != renderer_.deviceGeneration(); });
+        auto& cached = program_sets_[programs.get()];
+        if (!cached.second) {
+            std::vector<VulkanGSRenderer::ComputeProgramSource> sources;
+            for (const auto& program : programs->hosts)
+                sources.push_back({{.label = program->label, .bindings = program->bindings, .workgroup = program->workgroup, .required_subgroup_size = program->subgroup_size}, program->spirv});
+            auto requested = renderer_.prepareProgramSet(std::move(sources), std::move(finished), live);
+            if (!requested)
+                return requested.error();
+            cached = {programs, *requested};
+        }
+        handle = cached.second;
+        return renderer_.programSetReady(handle);
+    }
+
+    std::expected<VksplatViewportRenderer::PreparedDraw, std::string> VksplatViewportRenderer::prepare(
+        VulkanContext& context, const core::SplatData& model, const rendering::ViewportRenderRequest& request,
+        const RenderTargetId target, const bool synchronize_input_upload, const bool capture, const bool deterministic_export) {
+        if (auto ready = ensureInitialized(context); !ready)
+            return std::unexpected(ready.error());
+        active_tensor_backend_ = lfs::core::gpu_backend_of(model.means_raw()).value_or(lfs::core::default_gpu_backend());
+        const auto tensor_scope = context.tensorInterop().execution_scope(active_tensor_backend_);
+        const auto reconcile = ScopeExit([&] { clampOrphanedInputRetirements(); });
+        const bool lod = (request.lod_count > 0 && request.lod_indices) ||
+                         (request.lod_gpu_traversal.enabled && request.lod_gpu_traversal.node_count > 0 && request.lod_gpu_traversal.output_capacity > 0);
+        const auto degree = effectiveRenderShDegree(model, request.sh_degree, request.scene.node_active_sh_degrees);
+        if (lod && model.lod_tree && model.lod_tree->rad_source.valid() && ensureLodPageCacheSnapshot(model)) {
+            if (auto ready = ensureLodPageInputStorage(context, model, degree); !ready)
+                return std::unexpected(ready.error());
+        } else {
+            const auto slot = acquireRingSlot();
+            if (auto ready = waitForRingSlot(slot, "shader preparation"); !ready)
+                return std::unexpected(legacyErrorString(ready.error()));
+            if (auto ready = prepareInputs(context, model, slot, false, degree); !ready)
+                return std::unexpected(ready.error());
+        }
+        return prepareDecision(request, target, synchronize_input_upload, capture, deterministic_export);
+    }
+
+    VksplatViewportRenderer::PreparedDraw VksplatViewportRenderer::prepareDecision(
+        const rendering::ViewportRenderRequest& request, [[maybe_unused]] const RenderTargetId target, const bool synchronize_input_upload,
+        const bool capture, const bool deterministic_export) {
+        // The same decisions render() takes for this request; its draw asserts them.
+        const bool deterministic = deterministic_export || request.deterministic_export;
+        const bool lod = (request.lod_count > 0 && request.lod_indices) ||
+                         (request.lod_gpu_traversal.enabled && request.lod_gpu_traversal.node_count > 0 && request.lod_gpu_traversal.output_capacity > 0);
+        const int mode = static_cast<int>(request.transparency_mode);
+        const auto& guides = request.overlay.markers;
+        // A preview is read back at once and never accumulates the samples stochastic transparency needs.
+        const bool stochastic = (mode == 1 || mode == 2) && !request.gut && !lod && !depth_capture_mode_ && !capture &&
+                                !deterministic && !request.depth_view && !request.normal_view && !request.require_exact_depth && !request.require_complete_output &&
+                                !guides.show_rings && !guides.show_center_markers && !guides.show_object_outline;
+        // HiGS requires compact-slot-safe indexing, 16-bit storage, and immutable
+        // input. 3DGUT and live training use the legacy per-render-tile chain.
+        const bool candidate = !stochastic && !request.normal_view && !request.gut && renderer_.supportsFloat16Storage() && !synchronize_input_upload && !depth_capture_mode_ && !capture;
+        // Synchronous exports keep the same raster chain across every band, including a cold first band.
+        const bool warmup = candidate && macro_chain_warmup_pending_ && !deterministic;
+        // GUT remaps full-image tiles into its local grid, which requires tile-aligned origins.
+        const glm::ivec2 origin = glm::max(request.frame_view.subregion_origin, glm::ivec2(0));
+        const bool gut_aligned_band = request.gut && origin.x % static_cast<int>(TILE_WIDTH) == 0 &&
+                                      origin.y % static_cast<int>(TILE_HEIGHT) == 0;
+        VulkanGSRenderer::HostInputs inputs{buffers_.quant_pool, buffers_.shN_q16, buffers_.shN_f16,
+                                            request.gut, candidate && !warmup,
+                                            ((candidate && !warmup) || gut_aligned_band) && deterministic && request.frame_view.subregion_full_size.y > 0};
+        return PreparedDraw{inputs, hostsFor(inputs), renderer_.deviceGeneration(), stochastic, warmup};
     }
 
     VksplatViewportRenderer::GpuLodSelectionStatus
@@ -2127,17 +2227,18 @@ namespace lfs::vis {
         const bool same_model =
             lod_page_cache_model_ == &splat_data &&
             lod_page_cache_.configured() &&
-            lod_page_cache_.snapshot().logical_chunks == logical_chunks &&
-            !lod_pool_sizing_dirty_;
+            lod_page_cache_.snapshot().logical_chunks == logical_chunks;
+        const bool sizing_dirty = lod_pool_sizing_dirty_;
         // The VRAM-derived size is computed once per model attach and then
         // sticks: free VRAM keeps moving as the pool's own buffers allocate,
         // and reconfiguring resets the whole cache. The pool budget setting or
         // VRAM fraction changing re-arms the computation.
         std::size_t physical_pages;
-        if (same_model) {
+        if (same_model && !sizing_dirty) {
             physical_pages = lod_page_cache_.snapshot().physical_pages;
         } else {
             physical_pages = requestedLodPhysicalPages(
+                *context_,
                 logical_chunks,
                 splat_data,
                 lod_page_pool_splats_,
@@ -2145,9 +2246,8 @@ namespace lfs::vis {
                 lod_page_inputs_.model == &splat_data ? lod_page_inputs_.physical_pages : 0);
             lod_pool_sizing_dirty_ = false;
         }
-        const bool needs_configure =
-            !same_model ||
-            lod_page_cache_.snapshot().physical_pages != physical_pages;
+        const bool needs_configure = detail::lodPageCacheNeedsReconfigure(
+            same_model, sizing_dirty, lod_page_cache_.snapshot().physical_pages, physical_pages);
         if (needs_configure) {
             lod_page_cache_model_ = &splat_data;
             const bool disk_backed =
@@ -2210,7 +2310,7 @@ namespace lfs::vis {
             layout.pool.regions[7] = region(lod_tree_meta_, lod_tree_meta_.bounds_offset, n * core::radq::kMetaBoundsBytes);
             layout.pool.regions[8] = region(lod_tree_meta_, lod_tree_meta_.links_offset, n * core::radq::kMetaLinksBytes);
         }
-        discardLodEngineResults(lod_upload_engine_.configure(std::move(layout), context_->device(), render_complete_timeline_),
+        discardLodEngineResults(lod_upload_engine_.configure(std::move(layout), context_->device(), render_complete_timeline_, context_->directTensorInteropEnabled()),
                                 "LOD pool layout changed before upload completed");
         lod_upload_engine_.noteRendererCompletion(last_lod_page_borrow_value_);
         const auto* tree = splat_data.lod_tree.get();
@@ -3066,6 +3166,8 @@ namespace lfs::vis {
         VulkanContext& context,
         const std::size_t required_bytes) {
 #if LFS_BUILD_TRAINER && LFS_HAS_CUDA
+        if (lfs::core::configured_gpu_backend() != lfs::core::GpuBackend::CUDA || !(context_ && context_->directTensorInteropEnabled()))
+            return std::unexpected("Shared CUDA scratch is not used by the selected tensor backend");
         if (required_bytes == 0) {
             return std::unexpected("VkSplat shared scratch requested zero bytes");
         }
@@ -3415,6 +3517,8 @@ namespace lfs::vis {
         (void)viewport_size;
         return {};
 #else
+        if (lfs::core::configured_gpu_backend() != lfs::core::GpuBackend::CUDA || !(context_ && context_->directTensorInteropEnabled()))
+            return {};
         if (num_splats == 0 || viewport_size.x <= 0 || viewport_size.y <= 0) {
             return {};
         }
@@ -3595,6 +3699,7 @@ namespace lfs::vis {
     }
 
     void VksplatViewportRenderer::releasePrivateScratchBuffers() {
+        stochastic_projection_cache_ = {};
         std::size_t released_bytes = 0;
         const bool destroy_now =
             render_complete_timeline_ == VK_NULL_HANDLE || last_submitted_render_value_ == 0;
@@ -3630,6 +3735,7 @@ namespace lfs::vis {
         RELEASE_PRIVATE_SCRATCH(depths);
         RELEASE_PRIVATE_SCRATCH(inv_cov_vs_opacity);
         RELEASE_PRIVATE_SCRATCH(rgb);
+        RELEASE_PRIVATE_SCRATCH(custom_geometry);
         RELEASE_PRIVATE_SCRATCH(overlay_flags);
         RELEASE_PRIVATE_SCRATCH(primitive_depth_keys);
         RELEASE_PRIVATE_SCRATCH(primitive_sort_indices);
@@ -3712,6 +3818,7 @@ namespace lfs::vis {
     }
 
     void VksplatViewportRenderer::detachSharedScratchBuffers() {
+        stochastic_projection_cache_ = {};
         const VkBuffer shared_buffer = shared_scratch_.imported_buffer.buffer;
         if (shared_buffer == VK_NULL_HANDLE) {
             return;
@@ -4022,7 +4129,8 @@ namespace lfs::vis {
         const lfs::rendering::ViewportRenderRequest& request,
         const std::size_t num_splats,
         const std::size_t ring_slot,
-        const RenderTargetId target) {
+        const RenderTargetId target,
+        const std::span<const float> custom_tail) {
         if (num_splats == 0) {
             return std::unexpected("VkSplat overlay bindings cannot bind an empty model");
         }
@@ -4072,12 +4180,16 @@ namespace lfs::vis {
             request.filters.ellipsoid_region.has_value() && request.filters.ellipsoid_region->desaturate;
         const bool view_volume_dims =
             request.filters.view_volume.has_value() && request.filters.dim_outside_view_volume;
+        const bool polygon_dims =
+            std::any_of(request.filters.crop_polygon_regions.begin(), request.filters.crop_polygon_regions.end(),
+                        [](const auto& polygon) { return polygon.desaturate; });
         const bool raster_overlays_active =
             selection_enabled ||
             preview_enabled ||
             crop_dims ||
             ellipsoid_dims ||
             view_volume_dims ||
+            polygon_dims ||
             emphasis.dim_non_emphasized ||
             emphasis.focused_gaussian_id >= 0 ||
             request.overlay.cursor.enabled ||
@@ -4102,7 +4214,7 @@ namespace lfs::vis {
         const std::size_t node_mask_region_bytes =
             alignUp(std::max<std::size_t>(node_mask_count, 1), 4);
         const std::size_t overlay_params_region_bytes =
-            static_cast<std::size_t>(detail::ParamCount) * 4 * sizeof(float);
+            (static_cast<std::size_t>(detail::VksplatTableParamCount) * 4 + custom_tail.size()) * sizeof(float);
         const std::size_t model_transforms_region_bytes =
             modelTransformCount(request.scene.model_transforms) * 16 * sizeof(float);
         std::array<std::size_t, kOverlayRegionCount> region_bytes{};
@@ -4247,6 +4359,8 @@ namespace lfs::vis {
                 if (!overlay_params_cpu) {
                     return std::unexpected(overlay_params_cpu.error());
                 }
+                detail::appendVksplatRevealParams(*overlay_params_cpu, request);
+                overlay_params_cpu->insert(overlay_params_cpu->end(), custom_tail.begin(), custom_tail.end());
                 const bool overlay_params_cache_hit =
                     slot.cached_overlay_params_cpu == *overlay_params_cpu;
                 if (!overlay_params_cache_hit) {
@@ -4437,6 +4551,7 @@ namespace lfs::vis {
         // created before a later initialization step fails. Without this rollback, retry overwrote
         // live CUDA imports/Vulkan handles while initialized_ remained false.
         initialized_ = true;
+        // The programs shown while nothing drew have no set yet.
         bool initialization_committed = false;
         auto rollback = ScopeExit([&]() {
             if (initialization_committed) {
@@ -5451,7 +5566,9 @@ namespace lfs::vis {
         const bool depth_view,
         const float depth_min,
         const float depth_max,
-        const lfs::rendering::DepthVisualizationMode depth_visualization_mode) {
+        const lfs::rendering::DepthVisualizationMode depth_visualization_mode,
+        const bool normal_view,
+        const _VulkanBuffer* color_override) {
         if (auto ok = ensureComposePipeline(context); !ok) {
             return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::FailedPrecondition,
@@ -5461,6 +5578,7 @@ namespace lfs::vis {
             }));
         }
         const RenderTargetId output_index = target;
+        const auto& color_buffer = color_override != nullptr ? *color_override : buffers_.pixel_state.deviceBuffer;
         if (cmd == VK_NULL_HANDLE || !output_index.valid() ||
             output_ring_slot >= ring_.submissionCount()) {
             return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
@@ -5567,7 +5685,7 @@ namespace lfs::vis {
             transitionToProducer(output.depth_image.image,
                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                  transfer_write);
-            const auto clear_background = !depth_view && uniforms.splat_render_profile == 0u
+            const auto clear_background = !depth_view && !normal_view && uniforms.splat_render_profile == 0u
                                               ? lfs::rendering::lfsDisplayTone(glm::max(background, glm::vec3(0)), uniforms.color_tonemapping, uniforms.color_exposure)
                                               : background;
             VkClearColorValue clear = transparent_background
@@ -5603,17 +5721,17 @@ namespace lfs::vis {
         const auto valid_buffer_range = [](const _VulkanBuffer& buffer) {
             return buffer.size > 0 && buffer.containsRange(0, buffer.size);
         };
-        if (!valid_buffer_range(buffers_.pixel_state.deviceBuffer) ||
+        if (!valid_buffer_range(color_buffer) ||
             !valid_buffer_range(buffers_.pixel_depth.deviceBuffer)) {
             return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::FailedPrecondition,
                 .domain = lfs::ErrorDomain::Rendering,
                 .user_message = std::format(
                     "VkSplat composition buffer ranges must fit their allocations (pixel_buffer={:#x}, pixel_offset={}, pixel_size={}, pixel_allocation={}, depth_buffer={:#x}, depth_offset={}, depth_size={}, depth_allocation={}) ({}:{})",
-                    vkHandleValue(buffers_.pixel_state.deviceBuffer.buffer),
-                    buffers_.pixel_state.deviceBuffer.offset,
-                    buffers_.pixel_state.deviceBuffer.size,
-                    buffers_.pixel_state.deviceBuffer.allocSize,
+                    vkHandleValue(color_buffer.buffer),
+                    color_buffer.offset,
+                    color_buffer.size,
+                    color_buffer.allocSize,
                     vkHandleValue(buffers_.pixel_depth.deviceBuffer.buffer),
                     buffers_.pixel_depth.deviceBuffer.offset,
                     buffers_.pixel_depth.deviceBuffer.size,
@@ -5623,9 +5741,9 @@ namespace lfs::vis {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
-        pixel_info.buffer = buffers_.pixel_state.deviceBuffer.buffer;
-        pixel_info.offset = buffers_.pixel_state.deviceBuffer.offset;
-        pixel_info.range = buffers_.pixel_state.deviceBuffer.size;
+        pixel_info.buffer = color_buffer.buffer;
+        pixel_info.offset = color_buffer.offset;
+        pixel_info.range = color_buffer.size;
         VkDescriptorBufferInfo depth_info{};
         depth_info.buffer = buffers_.pixel_depth.deviceBuffer.buffer;
         depth_info.offset = buffers_.pixel_depth.deviceBuffer.offset;
@@ -5666,9 +5784,9 @@ namespace lfs::vis {
         pixel_barriers[0].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
         pixel_barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         pixel_barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        pixel_barriers[0].buffer = buffers_.pixel_state.deviceBuffer.buffer;
-        pixel_barriers[0].offset = buffers_.pixel_state.deviceBuffer.offset;
-        pixel_barriers[0].size = buffers_.pixel_state.deviceBuffer.size;
+        pixel_barriers[0].buffer = color_buffer.buffer;
+        pixel_barriers[0].offset = color_buffer.offset;
+        pixel_barriers[0].size = color_buffer.size;
         pixel_barriers[1] = pixel_barriers[0];
         pixel_barriers[1].buffer = buffers_.pixel_depth.deviceBuffer.buffer;
         pixel_barriers[1].offset = buffers_.pixel_depth.deviceBuffer.offset;
@@ -5709,6 +5827,10 @@ namespace lfs::vis {
             .color_exposure = uniforms.color_exposure,
             .color_tonemapping = uniforms.color_tonemapping,
             .splat_render_profile = uniforms.splat_render_profile,
+            .normal_view = normal_view ? 1u : 0u,
+            .normal_intrinsics = {uniforms.fx, uniforms.fy, uniforms.cx, uniforms.cy},
+            .normal_camera = {uniforms.camera_width, uniforms.camera_height, uniforms.render_origin_x, uniforms.render_origin_y},
+            .normal_projection = {uniforms.camera_model, 0u, 0u, 0u},
         };
         vkCmdPushConstants(cmd,
                            compose_->pipeline_layout,
@@ -6769,7 +6891,9 @@ namespace lfs::vis {
         const RenderTargetId target,
         lfs::core::Tensor& destination,
         const int destination_x,
-        const int destination_y) const {
+        const int destination_y,
+        const int source_y,
+        const int source_height) const {
         if (!destination.is_valid() ||
             destination.device() != lfs::core::Device::CPU ||
             destination.ndim() != 3 ||
@@ -6807,12 +6931,17 @@ namespace lfs::vis {
             return std::unexpected(
                 "VkSplat output readback has no submitted image producer to wait on");
         }
+        if (source_y < 0 || source_y >= output.size.y || source_height < 0 ||
+            source_height > output.size.y - source_y) {
+            return std::unexpected("VkSplat output readback source rows are out of range");
+        }
+        const int readback_height = source_height > 0 ? source_height : output.size.y - source_y;
         const int destination_width = static_cast<int>(destination.size(1));
         const int destination_height = static_cast<int>(destination.size(0));
         if (destination_x > destination_width ||
             destination_y > destination_height ||
             output.size.x > destination_width - destination_x ||
-            output.size.y > destination_height - destination_y) {
+            readback_height > destination_height - destination_y) {
             return std::unexpected("VkSplat output readback destination region is too small");
         }
 
@@ -6822,7 +6951,7 @@ namespace lfs::vis {
 
         const VkDeviceSize byte_count =
             static_cast<VkDeviceSize>(output.size.x) *
-            static_cast<VkDeviceSize>(output.size.y) *
+            static_cast<VkDeviceSize>(readback_height) *
             static_cast<VkDeviceSize>(4);
         if (byte_count == 0) {
             return std::unexpected("VkSplat output readback has zero bytes");
@@ -6877,9 +7006,10 @@ namespace lfs::vis {
         VkBufferImageCopy copy_region{};
         copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         copy_region.imageSubresource.layerCount = 1;
+        copy_region.imageOffset.y = source_y;
         copy_region.imageExtent = {
             static_cast<std::uint32_t>(output.size.x),
-            static_cast<std::uint32_t>(output.size.y),
+            static_cast<std::uint32_t>(readback_height),
             1};
         vkCmdCopyImageToBuffer(command_buffer,
                                output.image.image,
@@ -6905,7 +7035,7 @@ namespace lfs::vis {
         meta.source_image = output.image.image;
         meta.byte_count = byte_count;
         meta.width = output.size.x;
-        meta.height = output.size.y;
+        meta.height = readback_height;
         meta.dest_x = destination_x;
         meta.dest_y = destination_y;
         meta.dest_width = destination_width;
@@ -6990,6 +7120,8 @@ namespace lfs::vis {
         if (x < 0 || y < 0 || x >= output.size.x || y >= output.size.y) {
             return -1.0f;
         }
+        if (request.require_exact_depth && !output.full_exact_depth)
+            return PointSceneRenderer::kDepthSamplePending;
         // Wait until graphics submits that may still fragment-sample this depth
         // image have retired (serial watermark). Producer timeline below covers
         // the independent compute queue.
@@ -7102,12 +7234,35 @@ namespace lfs::vis {
         return depth;
     }
 
+    float VksplatViewportRenderer::orthographicEyeSetback(const lfs::rendering::FrameView& frame_view,
+                                                          const lfs::core::SplatData& splat_data,
+                                                          const lfs::rendering::GaussianSceneState& scene,
+                                                          const bool content_changed) {
+        if (!frame_view.orthographic) {
+            return 0.0f;
+        }
+        const auto& means = splat_data.means_raw();
+        auto& bounds = orthographic_bounds_;
+        if (content_changed || !bounds.valid || bounds.means != means.data_ptr() ||
+            bounds.count != splat_data.size() || bounds.deleted_version != splat_data.deleted_mask_version()) {
+            bounds.has_bounds = lfs::core::compute_bounds(splat_data, bounds.min, bounds.max);
+            bounds.means = means.data_ptr();
+            bounds.count = splat_data.size();
+            bounds.deleted_version = splat_data.deleted_mask_version();
+            bounds.valid = true;
+        }
+        return bounds.has_bounds ? lfs::rendering::orthographicEyeSetback(frame_view, bounds.min, bounds.max,
+                                                                          scene.model_transforms)
+                                 : 0.0f;
+    }
+
     std::expected<lfs::core::Tensor, std::string> VksplatViewportRenderer::buildSelectionMask(
         VulkanContext& context,
         const lfs::core::SplatData& splat_data,
         const SelectionMaskRequest& request,
         const bool force_input_upload) {
         LOG_TIMER("VksplatViewportRenderer::buildSelectionMask");
+        stochastic_projection_cache_ = {};
         const glm::ivec2 size = request.frame_view.size;
         if (size.x <= 0 || size.y <= 0) {
             return std::unexpected("VkSplat selection query received an invalid viewport size");
@@ -7168,9 +7323,6 @@ namespace lfs::vis {
         }();
         if (!input_binding) {
             return std::unexpected(input_binding.error());
-        }
-        if (input_binding->model_snapshot_changed) {
-            macro_chain_warmup_pending_ = true;
         }
         if (input_binding->model_snapshot_changed)
             resident_raster_scratch_ = {};
@@ -7508,7 +7660,11 @@ namespace lfs::vis {
                                       num_splats,
                                       request.equirectangular,
                                       request.gut,
-                                      request.mip_filter);
+                                      request.mip_filter,
+                                      request.equirectangular
+                                          ? 0.0f
+                                          : orthographicEyeSetback(request.frame_view, splat_data, request.scene,
+                                                                   force_input_upload));
         VulkanGSSelectionMaskUniforms selection_uniforms{};
         selection_uniforms.num_splats = static_cast<std::uint32_t>(num_splats);
         selection_uniforms.primitive_count = static_cast<std::uint32_t>(request.primitives.size());
@@ -7741,6 +7897,7 @@ namespace lfs::vis {
             RenderTargetId& target;
             ~TargetGuard() { target = {}; }
         } target_guard{rendering_target_};
+        stochastic_projection_cache_ = {};
         const glm::ivec2 size = request.frame_view.size;
         if (size.x <= 0 || size.y <= 0) {
             return std::unexpected("VkSplat selection overlay received an invalid viewport size");
@@ -7805,6 +7962,12 @@ namespace lfs::vis {
              !hasDeviceBuffer(buffers_.opacity_raw))) {
             return std::unexpected("VkSplat 3DGUT selection overlay cached model inputs are unavailable");
         }
+        // A custom effect projection is drawn again in full: its hosts may be
+        // gone, and the overlay pass carries no effect table.
+        if (resident_projection_custom_) {
+            return std::unexpected("VkSplat selection overlay cannot reuse a custom effect projection");
+        }
+        renderer_.disableCustomEffect();
 
         auto overlay_bindings = [&] {
             LOG_TIMER("vksplat.selection_overlay.uploadOverlayBindings");
@@ -7830,13 +7993,17 @@ namespace lfs::vis {
                                           buffers_.num_splats,
                                           request.equirectangular,
                                           request.gut,
-                                          request.mip_filter);
+                                          request.mip_filter,
+                                          request.equirectangular
+                                              ? 0.0f
+                                              : orthographicEyeSetback(request.frame_view, splat_data, request.scene,
+                                                                       false));
             uniforms.color_exposure = std::isfinite(request.color_exposure) ? std::clamp(request.color_exposure, 0.1f, 8.0f) : 1.0f;
             uniforms.color_tonemapping = static_cast<std::uint32_t>(std::clamp(request.color_tonemapping, 0, 6));
             uniforms.splat_render_profile = request.splat_render_profile == 1 ? 1u : 0u;
             uniforms.step = static_cast<std::uint32_t>(modelTransformCount(request.scene.model_transforms));
             uniforms.sort_capacity = HIGS_DEPTH_WAVE_INSTANCES;
-            if (request.depth_view || request.require_exact_depth)
+            if (request.depth_view || request.normal_view || request.require_exact_depth)
                 uniforms.mip_filter |= 2u;
         }
 
@@ -7848,7 +8015,7 @@ namespace lfs::vis {
         if (synchronize_input_read && shared_scratch_.block) {
             try {
                 renewArenaHandoff();
-                overlay_arena_guard.emplace(&arena_handoff_token_, camera_navigating_);
+                overlay_arena_guard.emplace(&arena_handoff_token_, camera_navigating_, context_ && context_->directTensorInteropEnabled());
             } catch (const std::exception& e) {
                 if (context_)
                     context_->noteFailure(e);
@@ -7924,7 +8091,7 @@ namespace lfs::vis {
                         request.depth_view,
                         request.depth_view_min,
                         request.depth_view_max,
-                        request.depth_visualization_mode);
+                        request.depth_visualization_mode, request.normal_view);
                 }
             }
         } catch (const std::exception& e) {
@@ -7969,6 +8136,8 @@ namespace lfs::vis {
 
         auto& updated_output = ring_.slotAt(target, ring_slot);
         updated_output.completion_value = completion_value;
+        updated_output.full_exact_depth = (request.depth_view || request.normal_view || request.require_exact_depth) &&
+                                          request.exact_depth_sample_mask.empty();
         return RenderResult{
             .image = sceneImageHandle(updated_output.image.image),
             .image_view = sceneImageViewHandle(updated_output.image.view),
@@ -7993,7 +8162,7 @@ namespace lfs::vis {
         const bool force_input_upload,
         const RenderTargetId target,
         const bool synchronize_input_upload,
-        const bool deterministic_export) {
+        const bool deterministic_export_requested) {
         std::lock_guard target_lock(target_mutex_);
         float_color_capture_ = false;
         if (rendering_target_.valid())
@@ -8005,6 +8174,15 @@ namespace lfs::vis {
             RenderTargetId& target;
             ~TargetGuard() { target = {}; }
         } target_guard{rendering_target_};
+        // A deterministic request (HiGS export) or caller: exact gate, no warmup, no stochastic frames.
+        const bool deterministic_export = deterministic_export_requested || request.deterministic_export;
+        std::optional<PreparedDraw> custom_prepared;
+        if (request.custom_effect) {
+            auto prepared = prepare(context, splat_data, request, target, synchronize_input_upload, false, deterministic_export);
+            if (!prepared)
+                return std::unexpected(prepared.error());
+            custom_prepared = *prepared;
+        }
         const glm::ivec2 size = request.frame_view.size;
         if (size.x <= 0 || size.y <= 0) {
             return std::unexpected("VkSplat received an invalid viewport size");
@@ -8068,6 +8246,13 @@ namespace lfs::vis {
         }
         // From this point onward a failed render may have partially rewritten the
         // shared sort/raster state. Publish it for overlay reuse only after submit.
+        bool stochastic_committed = false;
+        const auto stochastic_failure = ScopeExit([&] {
+            if (!stochastic_committed) {
+                stochastic_projection_cache_ = {};
+                stochastic_histories_[target].valid = false;
+            }
+        });
         resident_depth_wave_armed_ = 0;
         resident_raster_scratch_ = {};
         resident_sort_bits_ = 0;
@@ -8081,7 +8266,8 @@ namespace lfs::vis {
                      visibility_stats->num_splats,
                      ratio);
         }
-        if (const auto instance_stats = renderer_.pollDeferredTileInstanceStats()) {
+        const auto instance_stats = renderer_.pollDeferredTileInstanceStats();
+        if (instance_stats) {
             if (instance_stats->count_overflow) {
                 buffers_.num_indices = 0;
                 return std::unexpected(
@@ -8097,19 +8283,20 @@ namespace lfs::vis {
                     HIGS_DEPTH_WAVE_INSTANCES));
             }
         }
+        bool lod_feedback_changed = false;
+        bool lod_feedback_received = false;
+        std::optional<std::size_t> lod_rendered_capacity;
         while (const auto lod_stats = renderer_.pollDeferredLodSelectionStats()) {
             const auto& identity = lod_stats->identity;
             auto* feedback = gpu_lod_feedback_.find({identity.target});
             if (!feedback || identity.model_generation != lod_feedback_model_generation_ ||
                 identity.tree_generation != lod_feedback_tree_generation_)
                 continue;
-            auto& lod_feedback = *feedback;
-            // Start the next frame at the threshold that actually fit. The
-            // gradual controller can refine it, but cannot undo same-frame repair.
-            if (std::isfinite(lod_stats->threshold_scale) && lod_stats->threshold_scale > 1.0f) {
-                lod_feedback.pixel_scale_feedback = std::min(
-                    64.0f, lod_feedback.pixel_scale_feedback * lod_stats->threshold_scale);
+            if (identity.target == target.value) {
+                lod_feedback_received = true;
+                lod_rendered_capacity = lod_stats->rendered_capacity;
             }
+            auto& lod_feedback = *feedback;
             lod_feedback.last_candidate_count = lod_stats->candidate_count;
             lod_feedback.last_overflow_count = lod_stats->overflow_count;
             const bool overflowed =
@@ -8170,10 +8357,6 @@ namespace lfs::vis {
                 }
             }
 
-            // Damped threshold controller with a wide deadband; the per-frame
-            // rate clamp keeps the limit (and with it the global transition
-            // band and the touch set) stable at rest.
-            const float previous_feedback = lod_feedback.pixel_scale_feedback;
             // Admission freeze: wants deferred, zero admissions, nothing in
             // flight — every resident page is part of the live cut and can
             // never age out, so the deferred set is permanent at this
@@ -8184,49 +8367,17 @@ namespace lfs::vis {
                 lod_page_cache_.admittedRequestCount() == 0 &&
                 !lod_page_cache_.hasOutstandingWork();
             lod_feedback.frozen_frames = admission_frozen ? lod_feedback.frozen_frames + 1 : 0;
-            if (lod_stats->rendered_capacity > 0) {
-                const bool converging = miss_count > 0 || lod_page_cache_.hasOutstandingWork();
-                const double fill_ratio =
-                    static_cast<double>(lod_stats->candidate_count) /
-                    static_cast<double>(lod_stats->rendered_capacity);
-                float target = lod_feedback.pixel_scale_feedback;
-                if (overflowed) {
-                    target *= static_cast<float>(
-                        std::clamp(std::pow(std::max(fill_ratio / 0.97, 1.0), 0.85), 1.02, 1.15));
-                } else if (fill_ratio < 0.85 &&
-                           lod_feedback.frozen_frames < kLodAdmissionFrozenFrames) {
-                    // While streaming converges, parents stand in for missing
-                    // children and the candidate count runs low — recover
-                    // GENTLY rather than freezing: a coarse cut always has
-                    // misses in flight, so a freeze would let one transient
-                    // overflow ratchet the limit up with no path back down.
-                    // Do NOT coarsen toward "the touch set fits the pool":
-                    // the cut uses only a sliver of each touched chunk, so
-                    // that equilibrium is dozens of times coarser than the
-                    // splat budget. Overcommit is the designed operating
-                    // point — parents stand in for missing chunks and
-                    // priority admission allocates pages toward the gaze.
-                    // The one exception is a sustained admission freeze:
-                    // descending further only grows a want set that can
-                    // never be served (budget ≈ pool pathologies dig to the
-                    // 0.05 floor and freeze whole level bands). Halt the
-                    // descent there — one-sided, never force-coarsen.
-                    const double floor_rate = converging ? 0.98 : 0.90;
-                    target *= static_cast<float>(
-                        std::clamp(std::pow(std::max(fill_ratio / 0.85, 0.05), 0.5), floor_rate, 1.0));
-                }
-                // The ceiling must accommodate tight budgets on km-scale
-                // scenes: close-up views legitimately need the limit dozens of
-                // times coarser to fit the cut, or capacity-clamp truncation
-                // punches holes in the image. Recovery handles coming back.
-                constexpr float kMaxRatePerFrame = 1.03f;
-                lod_feedback.pixel_scale_feedback = std::clamp(
-                    std::clamp(target,
-                               lod_feedback.pixel_scale_feedback / kMaxRatePerFrame,
-                               lod_feedback.pixel_scale_feedback * kMaxRatePerFrame),
-                    0.05f,
-                    64.0f);
-            }
+            const float previous_feedback = advanceGpuLodPixelScaleFeedback(
+                lod_feedback.pixel_scale_feedback,
+                {.candidates = lod_stats->candidate_count,
+                 .capacity = lod_stats->rendered_capacity,
+                 .overflow = lod_stats->overflow_count,
+                 .threshold_scale = lod_stats->threshold_scale,
+                 .converging = miss_count > 0 || lod_page_cache_.hasOutstandingWork(),
+                 .admission_frozen = lod_feedback.frozen_frames >= kLodAdmissionFrozenFrames});
+            if (identity.target == target.value)
+                lod_feedback_changed |= lod_stats->threshold_scale <= 1.0f &&
+                                        lod_feedback.pixel_scale_feedback != previous_feedback;
             if (overflowed || std::abs(lod_feedback.pixel_scale_feedback - previous_feedback) > 0.01f) {
                 LOG_PERF(
                     "vksplat.lod_gpu_selection candidates={} capacity={} overflow={} feedback={:.3f}",
@@ -8316,9 +8467,6 @@ namespace lfs::vis {
         }
         if (!input_binding) {
             return std::unexpected(input_binding.error());
-        }
-        if (input_binding->model_snapshot_changed) {
-            macro_chain_warmup_pending_ = true;
         }
         if (lod_request_active) {
             if (auto ok = ensureGpuLodTreeStorage(splat_data); !ok) {
@@ -8568,7 +8716,11 @@ namespace lfs::vis {
                                           buffers_.num_splats,
                                           request.equirectangular,
                                           request.gut,
-                                          request.mip_filter);
+                                          request.mip_filter,
+                                          request.equirectangular
+                                              ? 0.0f
+                                              : orthographicEyeSetback(request.frame_view, splat_data, request.scene,
+                                                                       force_input_upload));
             uniforms.color_exposure = std::isfinite(request.color_exposure) ? std::clamp(request.color_exposure, 0.1f, 8.0f) : 1.0f;
             uniforms.color_tonemapping = static_cast<std::uint32_t>(std::clamp(request.color_tonemapping, 0, 6));
             uniforms.splat_render_profile = request.splat_render_profile == 1 ? 1u : 0u;
@@ -8597,31 +8749,41 @@ namespace lfs::vis {
             uniforms.lod_enabled |= 2u;
         }
 
-        // HiGS requires compact-slot-safe indexing, 16-bit storage, and immutable
-        // input. 3DGUT and live training use the legacy per-render-tile chain.
-        const bool higs_candidate =
-            !request.gut && renderer_.supportsFloat16Storage() && !synchronize_input_upload &&
-            !depth_capture_mode_;
+        const auto prepared = custom_prepared ? *custom_prepared : prepareDecision(request, target, synchronize_input_upload, false, deterministic_export);
+        if (prepare_custom) {
+            auto ready = prepare_custom(prepared, request);
+            if (!ready)
+                return std::unexpected(std::string(ready.error().user_message()));
+        }
+        // Editing guides and deterministic captures retain their existing exact
+        // alpha-blended behavior. This option changes transparency, not projection.
+        const int requested_mode = static_cast<int>(request.transparency_mode);
+        const bool stochastic_active = prepared.stochastic;
+        uniforms.stochastic_mode = stochastic_active ? static_cast<std::uint32_t>(requested_mode) : 0u;
+        // The setting is global: switching it off frees every view's history.
+        if (requested_mode == 0) {
+            for (const auto& [id, history] : stochastic_histories_)
+                releaseUnusedStochasticBuffers(id, 0u);
+        } else {
+            releaseUnusedStochasticBuffers(target, uniforms.stochastic_mode);
+        }
+
         // Depth view and camera-frustum occlusion consume per-pixel median depth.
         // mip_filter bit 1
         // switches macro compose to independent FP32 depth replay through the
         // transmittance crossing, so the map is smooth instead of
         // quantized to the crossing batch's leading splat. Bit 0 stays the mip
         // anti-aliasing flag; the raster reads them independently.
-        if (request.depth_view || request.require_exact_depth) {
+        if (request.depth_view || request.normal_view || request.require_exact_depth) {
             uniforms.mip_filter |= 2u;
         }
         // Synchronous exports use the exact instance-count gate and must keep
         // the same raster chain across every band, including a cold first band.
         // Interactive viewport and sequencer previews retain their warmup.
-        const bool higs_warmup_frame = higs_candidate && macro_chain_warmup_pending_ &&
-                                       !deterministic_export;
-        const bool higs_active = higs_candidate && !higs_warmup_frame;
-        const bool gut_aligned_band = request.gut &&
-                                      uniforms.render_origin_x % TILE_WIDTH == 0u &&
-                                      uniforms.render_origin_y % TILE_HEIGHT == 0u;
-        if ((higs_active || gut_aligned_band) && deterministic_export &&
-            request.frame_view.subregion_full_size.y > 0) {
+        // prepareDecision() takes these decisions, so planning and draw agree.
+        const bool higs_warmup_frame = prepared.warmup;
+        const bool higs_active = prepared.inputs.survivors;
+        if (prepared.inputs.banded) {
             // GUT remaps full-image tiles into its local grid, which requires
             // tile-aligned origins. Arbitrary crops use crop-local binning and
             // retain full-image ray coordinates in the alpha pass.
@@ -8641,14 +8803,24 @@ namespace lfs::vis {
         if (higs_active && request.transparent_background)
             uniforms.mip_filter |= 16u;
 #endif
-        renderer_.setBandedExport((uniforms.mip_filter & 4u) != 0u);
+        // The prepared chain is indivisible: an incomplete set draws built-ins.
+        // setCustomEffect also selects the banded export programs of the plan.
+        LFS_ASSERT_MSG(prepared.device_generation == renderer_.deviceGeneration() &&
+                           prepared.inputs.quant_pool == buffers_.quant_pool && prepared.inputs.shN_q16 == buffers_.shN_q16 &&
+                           prepared.inputs.shN_f16 == buffers_.shN_f16,
+                       "Prepared shader inputs changed before dispatch");
+        const auto custom = renderer_.setCustomEffect(request.custom_effect.has_value(), prepared.hosts);
+        if (!custom.active)
+            renderer_.setRevealEffect(request.reveal.has_value());
         // Capture forces the non-batched per-pixel rasterizer (full pixel_depth
         // coverage); the batched compose only writes a subset of pixels.
-        renderer_.setDepthCapture(depth_capture_mode_);
+        renderer_.setDepthCapture(depth_capture_mode_ || request.normal_view);
         // Median vs. expected (alpha-weighted, hole-free) depth is a per-render
         // uniform the selected rasterizer reads — no backend-specific pipeline. The
         // far plane doubles as the expected-mode flag and bounds out junk far splats.
-        uniforms.expected_far = depth_capture_expected_ ? request.frame_view.far_plane : 0.0f;
+        // Surface normals need smooth alpha-weighted depth, rather than median
+        // depth plateaus at individual splat centers.
+        uniforms.expected_far = (depth_capture_expected_ || request.normal_view) ? request.frame_view.far_plane : 0.0f;
         // Projection/compaction storage is exact for the active render domain;
         // tile-instance scratch is independently fixed at K and reused per wave.
         const std::size_t visible_capacity = active_splat_count;
@@ -8715,7 +8887,8 @@ namespace lfs::vis {
         };
 
 #if LFS_BUILD_TRAINER && LFS_HAS_CUDA
-        if (synchronize_input_upload) {
+        if (synchronize_input_upload &&
+            lfs::core::configured_gpu_backend() == lfs::core::GpuBackend::CUDA && (context_ && context_->directTensorInteropEnabled())) {
             // A busy training arena makes this frame fall back to the cached viewport.
             // Do not resize output images until this render is guaranteed to proceed.
             releasePrivateScratchBuffers();
@@ -8730,7 +8903,7 @@ namespace lfs::vis {
             if (auto ok = ensureSharedScratchArena(context, required_shared_scratch); ok) {
                 try {
                     if (!shared_arena_guard) {
-                        shared_arena_guard.emplace(&arena_handoff_token_, camera_navigating_);
+                        shared_arena_guard.emplace(&arena_handoff_token_, camera_navigating_, context_ && context_->directTensorInteropEnabled());
                     }
                     // Pause can detach after ensureSharedScratchArena checked
                     // installation but before this frame acquired ownership.
@@ -8780,10 +8953,18 @@ namespace lfs::vis {
             }
         });
 
+        std::vector<float> custom_tail;
+        if (custom.active) {
+            auto tail = detail::buildCustomEffectTail(request, uniforms);
+            if (!tail) {
+                return std::unexpected(legacyErrorString(tail.error()));
+            }
+            custom_tail = std::move(*tail);
+        }
         auto overlay_bindings = [&] {
             LOG_TIMER("vksplat.render.uploadOverlayBindings");
             return uploadOverlayBindings(
-                context, request, static_cast<std::size_t>(splat_data.size()), ring_slot, target);
+                context, request, static_cast<std::size_t>(splat_data.size()), ring_slot, target, custom_tail);
         }();
         if (!overlay_bindings) {
             return std::unexpected(overlay_bindings.error());
@@ -8798,7 +8979,21 @@ namespace lfs::vis {
         lfs::Status compose_status;
         std::size_t armed_depth_waves = 0;
         int depth_wave_sort_bits = 0;
+        const auto stochastic_frame = prepareStochasticFrame(
+            uniforms, splat_data, target, force_input_upload || synchronize_input_upload,
+            custom.active ? StochasticEffect{renderer_.programSetSerial(), request.custom_effect} : StochasticEffect{});
+        auto projection_cache = stochastic_projection_cache_;
+        stochastic_projection_cache_ = {};
+        const bool reuse_stochastic_projection = !shared_scratch_bound &&
+                                                 canReuseStochasticProjection(stochastic_frame, target, projection_cache);
+        if (reuse_stochastic_projection && instance_stats)
+            updateStochasticProjectionStats(projection_cache, *instance_stats);
+        const bool reuse_stochastic_tiles = reuse_stochastic_projection && projection_cache.tiles.has_value();
+        LOG_PERF("vksplat.stochastic.projection_reuse={} samples={} wave_count={}",
+                 reuse_stochastic_projection, stochastic_frame.samples, projection_cache.wave_count);
         try {
+            if (uniforms.stochastic_mode == 2u)
+                renderer_.prepareStochasticNoise();
             // Timer/guard ordering trick: the LOG_TIMER for batch_total is
             // declared FIRST so it destructs LAST. The DeviceGuard `batch`
             // destructs first at try-block exit, triggering endCommandBatch().
@@ -8836,181 +9031,186 @@ namespace lfs::vis {
                     vkCmdPipelineBarrier(renderer_.activeCommandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT,
                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
                 }
-                {
-                    LOG_TIMER("vksplat.render.record.executeProjectionForward");
-                    if (buffers_.has_lod_indices && lod_indices_upload_pending_ && !buffers_.lod_indices.empty()) {
-                        recordUpdateBufferChunks(renderer_.activeCommandBuffer(),
-                                                 buffers_.lod_indices.deviceBuffer,
-                                                 buffers_.lod_indices.data(),
-                                                 buffers_.lod_indices.size() * sizeof(std::uint32_t));
-                    }
-                    if (buffers_.has_lod_logical_indices &&
-                        lod_logical_indices_upload_pending_ &&
-                        !buffers_.lod_logical_indices.empty()) {
-                        recordUpdateBufferChunks(renderer_.activeCommandBuffer(),
-                                                 buffers_.lod_logical_indices.deviceBuffer,
-                                                 buffers_.lod_logical_indices.data(),
-                                                 buffers_.lod_logical_indices.size() * sizeof(std::uint32_t));
-                    }
-                    if (buffers_.has_lod_levels && lod_levels_upload_pending_ && !buffers_.lod_levels.empty()) {
-                        recordUpdateBufferChunks(renderer_.activeCommandBuffer(),
-                                                 buffers_.lod_levels.deviceBuffer,
-                                                 buffers_.lod_levels.data(),
-                                                 buffers_.lod_levels.size() * sizeof(std::uint32_t));
-                    }
-                    if (buffers_.has_lod_weights && lod_weights_upload_pending_ && !buffers_.lod_weights.empty()) {
-                        recordUpdateBufferChunks(renderer_.activeCommandBuffer(),
-                                                 buffers_.lod_weights.deviceBuffer,
-                                                 buffers_.lod_weights.data(),
-                                                 buffers_.lod_weights.size() * sizeof(float));
-                    }
-                    if (gpu_lod_select_dispatch_active) {
-                        LOG_TIMER("vksplat.render.record.executeSelectLodThreshold");
-                        auto gpu_lod_traversal = request.lod_gpu_traversal;
-                        gpu_lod_traversal.pixel_scale_limit *= lod_feedback.pixel_scale_feedback;
-                        const VulkanGSLodSelectUniforms lod_select_uniforms =
-                            makeGpuLodSelectUniforms(gpu_lod_traversal,
-                                                     gpu_lod_select_capacity,
-                                                     gpu_lod_tree_.physical_node_capacity,
-                                                     gpu_lod_tree_.logical_chunks,
-                                                     static_cast<std::uint32_t>(lod_page_cache_.frameIndex()),
-                                                     partial_lod_page_inputs ? lod_fade_frames_ : 0u);
-                        renderer_.executeSelectLodThreshold(
-                            lod_select_uniforms,
-                            buffers_,
-                            gpu_lod_tree_.node_bounds.deviceBuffer,
-                            gpu_lod_tree_.node_links.deviceBuffer,
-                            gpu_lod_tree_.chunk_to_page.deviceBuffer,
-                            gpu_lod_tree_.page_age.deviceBuffer,
-                            buffers_.page_frames.deviceBuffer.buffer != VK_NULL_HANDLE
-                                ? buffers_.page_frames.deviceBuffer
-                                : gpu_lod_tree_.page_frames.deviceBuffer,
-                            gpu_lod_tree_.page_to_chunk.deviceBuffer);
-                        static std::uint32_t gpu_lod_select_log_counter = 0;
-                        const std::uint32_t gpu_lod_log_counter = ++gpu_lod_select_log_counter;
-                        if (gpu_lod_log_counter <= 5u || (gpu_lod_log_counter % 120u) == 0u) {
-                            LOG_INFO(
-                                "LOD GPU selector: nodes={} capacity={} cpu_lod_count={} pixel_limit={:.3e}",
-                                lod_select_uniforms.node_count,
-                                lod_select_uniforms.output_capacity,
-                                request.lod_count,
-                                lod_select_uniforms.pixel_scale_limit);
+                PerfTimer::Timer<PerfTimer::ViewportFrame> gpu_frame_timer(&renderer_);
+                if (!reuse_stochastic_projection) {
+                    {
+                        LOG_TIMER("vksplat.render.record.executeProjectionForward");
+                        if (buffers_.has_lod_indices && lod_indices_upload_pending_ && !buffers_.lod_indices.empty()) {
+                            recordUpdateBufferChunks(renderer_.activeCommandBuffer(),
+                                                     buffers_.lod_indices.deviceBuffer,
+                                                     buffers_.lod_indices.data(),
+                                                     buffers_.lod_indices.size() * sizeof(std::uint32_t));
+                        }
+                        if (buffers_.has_lod_logical_indices &&
+                            lod_logical_indices_upload_pending_ &&
+                            !buffers_.lod_logical_indices.empty()) {
+                            recordUpdateBufferChunks(renderer_.activeCommandBuffer(),
+                                                     buffers_.lod_logical_indices.deviceBuffer,
+                                                     buffers_.lod_logical_indices.data(),
+                                                     buffers_.lod_logical_indices.size() * sizeof(std::uint32_t));
+                        }
+                        if (buffers_.has_lod_levels && lod_levels_upload_pending_ && !buffers_.lod_levels.empty()) {
+                            recordUpdateBufferChunks(renderer_.activeCommandBuffer(),
+                                                     buffers_.lod_levels.deviceBuffer,
+                                                     buffers_.lod_levels.data(),
+                                                     buffers_.lod_levels.size() * sizeof(std::uint32_t));
+                        }
+                        if (buffers_.has_lod_weights && lod_weights_upload_pending_ && !buffers_.lod_weights.empty()) {
+                            recordUpdateBufferChunks(renderer_.activeCommandBuffer(),
+                                                     buffers_.lod_weights.deviceBuffer,
+                                                     buffers_.lod_weights.data(),
+                                                     buffers_.lod_weights.size() * sizeof(float));
+                        }
+                        if (gpu_lod_select_dispatch_active) {
+                            LOG_TIMER("vksplat.render.record.executeSelectLodThreshold");
+                            auto gpu_lod_traversal = request.lod_gpu_traversal;
+                            gpu_lod_traversal.pixel_scale_limit *= lod_feedback.pixel_scale_feedback;
+                            const VulkanGSLodSelectUniforms lod_select_uniforms =
+                                makeGpuLodSelectUniforms(gpu_lod_traversal,
+                                                         gpu_lod_select_capacity,
+                                                         gpu_lod_tree_.physical_node_capacity,
+                                                         gpu_lod_tree_.logical_chunks,
+                                                         static_cast<std::uint32_t>(lod_page_cache_.frameIndex()),
+                                                         partial_lod_page_inputs ? lod_fade_frames_ : 0u);
+                            renderer_.executeSelectLodThreshold(
+                                lod_select_uniforms,
+                                buffers_,
+                                gpu_lod_tree_.node_bounds.deviceBuffer,
+                                gpu_lod_tree_.node_links.deviceBuffer,
+                                gpu_lod_tree_.chunk_to_page.deviceBuffer,
+                                gpu_lod_tree_.page_age.deviceBuffer,
+                                buffers_.page_frames.deviceBuffer.buffer != VK_NULL_HANDLE
+                                    ? buffers_.page_frames.deviceBuffer
+                                    : gpu_lod_tree_.page_frames.deviceBuffer,
+                                gpu_lod_tree_.page_to_chunk.deviceBuffer);
+                            static std::uint32_t gpu_lod_select_log_counter = 0;
+                            const std::uint32_t gpu_lod_log_counter = ++gpu_lod_select_log_counter;
+                            if (gpu_lod_log_counter <= 5u || (gpu_lod_log_counter % 120u) == 0u) {
+                                LOG_INFO(
+                                    "LOD GPU selector: nodes={} capacity={} cpu_lod_count={} pixel_limit={:.3e}",
+                                    lod_select_uniforms.node_count,
+                                    lod_select_uniforms.output_capacity,
+                                    request.lod_count,
+                                    lod_select_uniforms.pixel_scale_limit);
+                            }
+                        }
+                        if (!gpu_lod_render_active && gpu_lod_index_map_active) {
+                            LOG_TIMER("vksplat.render.record.executeMapLodIndices");
+                            renderer_.executeMapLodIndices(
+                                uniforms.lod_count,
+                                static_cast<std::uint32_t>(lfs::core::SplatLodTree::kChunkSplats),
+                                lfs::core::SplatLodTree::kInvalidPage,
+                                buffers_,
+                                gpu_lod_tree_.chunk_to_page.deviceBuffer);
+                        }
+                        const _VulkanBuffer lod_indices_buffer =
+                            buffers_.has_lod_indices
+                                ? (gpu_lod_render_active
+                                       ? buffers_.lod_gpu_indices.deviceBuffer
+                                       : buffers_.lod_indices.deviceBuffer)
+                                : _VulkanBuffer();
+                        const _VulkanBuffer lod_logical_indices_buffer =
+                            buffers_.has_lod_logical_indices
+                                ? (gpu_lod_render_active
+                                       ? buffers_.lod_gpu_logical_indices.deviceBuffer
+                                       : buffers_.lod_logical_indices.deviceBuffer)
+                                : _VulkanBuffer();
+                        const _VulkanBuffer lod_levels_buffer =
+                            buffers_.has_lod_levels
+                                ? (gpu_lod_render_active
+                                       ? buffers_.lod_gpu_levels.deviceBuffer
+                                       : buffers_.lod_levels.deviceBuffer)
+                                : _VulkanBuffer();
+                        const _VulkanBuffer lod_weights_buffer =
+                            buffers_.has_lod_weights
+                                ? (gpu_lod_render_active
+                                       ? buffers_.lod_gpu_weights.deviceBuffer
+                                       : buffers_.lod_weights.deviceBuffer)
+                                : _VulkanBuffer();
+                        const _VulkanBuffer lod_counts_buffer =
+                            gpu_lod_render_active
+                                ? buffers_.lod_gpu_counts.deviceBuffer
+                                : _VulkanBuffer();
+                        if (higs_active) {
+                            renderer_.executeCullSplats(uniforms,
+                                                        buffers_,
+                                                        overlay_bindings->transform_indices,
+                                                        overlay_bindings->node_mask,
+                                                        overlay_bindings->overlay_params,
+                                                        overlay_bindings->model_transforms,
+                                                        lod_indices_buffer,
+                                                        lod_logical_indices_buffer,
+                                                        lod_counts_buffer);
+                            renderer_.executeProjectionForwardSurvivors(uniforms,
+                                                                        buffers_,
+                                                                        overlay_bindings->transform_indices,
+                                                                        overlay_bindings->node_mask,
+                                                                        overlay_bindings->overlay_params,
+                                                                        overlay_bindings->model_transforms,
+                                                                        visible_capacity,
+                                                                        lod_indices_buffer,
+                                                                        lod_logical_indices_buffer,
+                                                                        lod_levels_buffer,
+                                                                        lod_weights_buffer,
+                                                                        lod_counts_buffer);
+                        } else {
+                            renderer_.executeProjectionForward(uniforms,
+                                                               buffers_,
+                                                               overlay_bindings->transform_indices,
+                                                               overlay_bindings->node_mask,
+                                                               overlay_bindings->overlay_params,
+                                                               overlay_bindings->model_transforms,
+                                                               0,
+                                                               request.gut,
+                                                               lod_indices_buffer,
+                                                               lod_logical_indices_buffer,
+                                                               lod_levels_buffer,
+                                                               lod_weights_buffer,
+                                                               lod_counts_buffer);
                         }
                     }
-                    if (!gpu_lod_render_active && gpu_lod_index_map_active) {
-                        LOG_TIMER("vksplat.render.record.executeMapLodIndices");
-                        renderer_.executeMapLodIndices(
-                            uniforms.lod_count,
-                            static_cast<std::uint32_t>(lfs::core::SplatLodTree::kChunkSplats),
-                            lfs::core::SplatLodTree::kInvalidPage,
-                            buffers_,
-                            gpu_lod_tree_.chunk_to_page.deviceBuffer);
-                    }
-                    const _VulkanBuffer lod_indices_buffer =
-                        buffers_.has_lod_indices
-                            ? (gpu_lod_render_active
-                                   ? buffers_.lod_gpu_indices.deviceBuffer
-                                   : buffers_.lod_indices.deviceBuffer)
-                            : _VulkanBuffer();
-                    const _VulkanBuffer lod_logical_indices_buffer =
-                        buffers_.has_lod_logical_indices
-                            ? (gpu_lod_render_active
-                                   ? buffers_.lod_gpu_logical_indices.deviceBuffer
-                                   : buffers_.lod_logical_indices.deviceBuffer)
-                            : _VulkanBuffer();
-                    const _VulkanBuffer lod_levels_buffer =
-                        buffers_.has_lod_levels
-                            ? (gpu_lod_render_active
-                                   ? buffers_.lod_gpu_levels.deviceBuffer
-                                   : buffers_.lod_levels.deviceBuffer)
-                            : _VulkanBuffer();
-                    const _VulkanBuffer lod_weights_buffer =
-                        buffers_.has_lod_weights
-                            ? (gpu_lod_render_active
-                                   ? buffers_.lod_gpu_weights.deviceBuffer
-                                   : buffers_.lod_weights.deviceBuffer)
-                            : _VulkanBuffer();
-                    const _VulkanBuffer lod_counts_buffer =
-                        gpu_lod_render_active
-                            ? buffers_.lod_gpu_counts.deviceBuffer
-                            : _VulkanBuffer();
+                    // Two-stage sort (Splatshop, matches gsplat_fwd reference):
+                    //   1. Depth-sort N primitives by radial distance (full 32-bit key).
+                    //   2. Reorder tiles_touched into depth-rank order so the cumsum
+                    //      offsets match a depth-ordered emission walk.
+                    //   3. Stable-sort tile instances by tile id only (no depth bits
+                    //      packed in), which preserves depth order within each tile.
+                    // The HiGS chain runs the same stages bounded by the GPU-resident
+                    // visible count: the survivor projection already appended the
+                    // depth-sort input at compact slots.
+                    uniforms.sort_capacity = HIGS_DEPTH_WAVE_INSTANCES;
                     if (higs_active) {
-                        renderer_.executeCullSplats(uniforms,
-                                                    buffers_,
-                                                    overlay_bindings->transform_indices,
-                                                    overlay_bindings->node_mask,
-                                                    overlay_bindings->overlay_params,
-                                                    overlay_bindings->model_transforms,
-                                                    lod_indices_buffer,
-                                                    lod_logical_indices_buffer,
-                                                    lod_counts_buffer);
-                        renderer_.executeProjectionForwardSurvivors(uniforms,
-                                                                    buffers_,
-                                                                    overlay_bindings->transform_indices,
-                                                                    overlay_bindings->node_mask,
-                                                                    overlay_bindings->overlay_params,
-                                                                    overlay_bindings->model_transforms,
-                                                                    visible_capacity,
-                                                                    lod_indices_buffer,
-                                                                    lod_logical_indices_buffer,
-                                                                    lod_levels_buffer,
-                                                                    lod_weights_buffer,
-                                                                    lod_counts_buffer);
+                        {
+                            LOG_TIMER("vksplat.render.record.executeSortPrimitivesByDepth");
+                            renderer_.executeSortPrimitivesByDepthVisible(uniforms, buffers_, visible_capacity,
+                                                                          deterministic_export || request.overlay.markers.show_object_outline);
+                        }
+                        {
+                            LOG_TIMER("vksplat.render.record.executeMacroCoverage");
+                            renderer_.executeMacroCoverage(uniforms, buffers_, visible_capacity);
+                        }
+                        {
+                            LOG_TIMER("vksplat.render.record.executeCalculateIndexBufferOffset");
+                            renderer_.executeCalculateIndexBufferOffsetVisible(
+                                uniforms, buffers_, visible_capacity);
+                        }
                     } else {
-                        renderer_.executeProjectionForward(uniforms,
-                                                           buffers_,
-                                                           overlay_bindings->transform_indices,
-                                                           overlay_bindings->node_mask,
-                                                           overlay_bindings->overlay_params,
-                                                           overlay_bindings->model_transforms,
-                                                           0,
-                                                           request.gut,
-                                                           lod_indices_buffer,
-                                                           lod_logical_indices_buffer,
-                                                           lod_levels_buffer,
-                                                           lod_weights_buffer,
-                                                           lod_counts_buffer);
+                        {
+                            LOG_TIMER("vksplat.render.record.executeSortPrimitivesByDepth");
+                            renderer_.executeSortPrimitivesByDepth(uniforms, buffers_, !stochastic_active);
+                            stochastic_sort_indices_owned_ |= stochastic_active;
+                        }
+                        {
+                            LOG_TIMER("vksplat.render.record.executeApplyDepthOrdering");
+                            renderer_.executeApplyDepthOrdering(uniforms, buffers_);
+                        }
+                        {
+                            LOG_TIMER("vksplat.render.record.executeCalculateIndexBufferOffset");
+                            renderer_.executeCalculateIndexBufferOffset(uniforms, buffers_);
+                        }
                     }
                 }
-                // Two-stage sort (Splatshop, matches gsplat_fwd reference):
-                //   1. Depth-sort N primitives by radial distance (full 32-bit key).
-                //   2. Reorder tiles_touched into depth-rank order so the cumsum
-                //      offsets match a depth-ordered emission walk.
-                //   3. Stable-sort tile instances by tile id only (no depth bits
-                //      packed in), which preserves depth order within each tile.
-                // The HiGS chain runs the same stages bounded by the GPU-resident
-                // visible count: the survivor projection already appended the
-                // depth-sort input at compact slots.
                 uniforms.sort_capacity = HIGS_DEPTH_WAVE_INSTANCES;
-                if (higs_active) {
-                    {
-                        LOG_TIMER("vksplat.render.record.executeSortPrimitivesByDepth");
-                        renderer_.executeSortPrimitivesByDepthVisible(uniforms, buffers_, visible_capacity,
-                                                                      deterministic_export);
-                    }
-                    {
-                        LOG_TIMER("vksplat.render.record.executeMacroCoverage");
-                        renderer_.executeMacroCoverage(uniforms, buffers_, visible_capacity);
-                    }
-                    {
-                        LOG_TIMER("vksplat.render.record.executeCalculateIndexBufferOffset");
-                        renderer_.executeCalculateIndexBufferOffsetVisible(
-                            uniforms, buffers_, visible_capacity);
-                    }
-                } else {
-                    {
-                        LOG_TIMER("vksplat.render.record.executeSortPrimitivesByDepth");
-                        renderer_.executeSortPrimitivesByDepth(uniforms, buffers_);
-                    }
-                    {
-                        LOG_TIMER("vksplat.render.record.executeApplyDepthOrdering");
-                        renderer_.executeApplyDepthOrdering(uniforms, buffers_);
-                    }
-                    {
-                        LOG_TIMER("vksplat.render.record.executeCalculateIndexBufferOffset");
-                        renderer_.executeCalculateIndexBufferOffset(uniforms, buffers_);
-                    }
-                }
                 // Stage-2 sort bits cover the tile-id sentinel as well as all
                 // real ids. The same id count bounds one rank's emission.
                 std::size_t id_count = num_tiles;
@@ -9062,13 +9262,38 @@ namespace lfs::vis {
                              HIGS_DEPTH_WAVE_INSTANCES,
                              id_count);
                 } else {
-                    armed_depth_waves = renderer_.supportsConditionalRendering()
-                                            ? HIGS_DEPTH_MAX_WAVES
-                                            : HIGS_DEPTH_MAX_WAVES_FALLBACK;
+                    armed_depth_waves = reuse_stochastic_projection && projection_cache.wave_count != 0u
+                                            ? projection_cache.wave_count
+                                            : (renderer_.supportsConditionalRendering()
+                                                   ? HIGS_DEPTH_MAX_WAVES
+                                                   : HIGS_DEPTH_MAX_WAVES_FALLBACK);
                 }
 
-                renderer_.executeWavePartition(
-                    uniforms, buffers_, armed_depth_waves, higs_active);
+                if (!reuse_stochastic_tiles)
+                    renderer_.executeWavePartition(
+                        uniforms, buffers_, armed_depth_waves, higs_active);
+                const auto& marker = request.overlay.markers;
+                const auto bounded = [](const float value, const float low, const float high, const float fallback) {
+                    return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+                };
+                const VulkanGSOutlineStyle outline_style{
+                    bounded(marker.outline_color.r, 0.0f, 1.0f, 0.0f),
+                    bounded(marker.outline_color.g, 0.0f, 1.0f, 0.604f),
+                    bounded(marker.outline_color.b, 0.0f, 1.0f, 0.733f),
+                    bounded(marker.outline_opacity, 0.0f, 1.0f, 1.0f),
+                    bounded(marker.outline_width, 1.0f, 12.0f, 2.0f),
+                    bounded(marker.outline_threshold, 0.05f, 0.95f, 0.5f),
+                    marker.outline_holes ? 1u : 0u,
+                };
+                const bool single_node_outline = request.overlay.markers.show_object_outline &&
+                                                 !overlay_bindings->raster_overlays_active &&
+                                                 request.overlay.emphasis.emphasized_node_mask.size() == 1u &&
+                                                 request.overlay.emphasis.emphasized_node_mask[0] &&
+                                                 request.scene.node_visibility_mask.size() <= 1u &&
+                                                 !request.filters.crop_region && !request.filters.ellipsoid_region &&
+                                                 request.filters.crop_regions.empty() && request.filters.ellipsoid_regions.empty() &&
+                                                 request.filters.crop_polygon_regions.empty() &&
+                                                 !request.filters.view_volume;
                 if (higs_active) {
                     renderer_.executeMacroDepthWaves(
                         uniforms,
@@ -9081,7 +9306,9 @@ namespace lfs::vis {
                         overlay_bindings->overlay_params,
                         overlay_bindings->raster_overlays_active,
                         /*predicate_waves=*/!export_wave_batch,
-                        request.exact_depth_sample_mask);
+                        request.exact_depth_sample_mask,
+                        request.overlay.markers.show_object_outline ? &overlay_bindings->transform_indices : nullptr,
+                        single_node_outline, outline_style);
                 } else {
                     renderer_.executeLegacyDepthWaves(
                         uniforms,
@@ -9097,11 +9324,16 @@ namespace lfs::vis {
                         overlay_bindings->model_transforms,
                         request.gut,
                         overlay_bindings->raster_overlays_active,
-                        /*predicate_waves=*/!export_wave_batch);
+                        /*predicate_waves=*/!export_wave_batch,
+                        request.overlay.markers.show_object_outline,
+                        single_node_outline, outline_style,
+                        reuse_stochastic_tiles ? projection_cache.tiles : std::nullopt);
                 }
                 LOG_TIMER("vksplat.render.record.composePixelState");
                 // Record compose into the rasterizer's batch so the entire frame
                 // submits and waits exactly once instead of fence-blocking twice.
+                const auto* stochastic_color = resolveStochasticFrame(
+                    uniforms, stochastic_frame, target, request.frame_view.background_color);
                 compose_status = composePixelState(
                     context,
                     renderer_.activeCommandBuffer(),
@@ -9113,7 +9345,8 @@ namespace lfs::vis {
                     request.depth_view,
                     request.depth_view_min,
                     request.depth_view_max,
-                    request.depth_visualization_mode);
+                    request.depth_visualization_mode, request.normal_view,
+                    stochastic_color);
             }
             // record/composePixelState timer scope ends here.
             // On try-block exit, `batch` submits and publishes its timeline signal before the
@@ -9157,6 +9390,7 @@ namespace lfs::vis {
         last_render_used_macro_chain_ = higs_active;
         resident_depth_wave_armed_ = armed_depth_waves;
         resident_sort_bits_ = depth_wave_sort_bits;
+        resident_projection_custom_ = custom.active;
         resident_raster_scratch_ = makeResidentRasterScratchProvenance(target, request, splat_data.size());
         float_color_capture_ = request.capture_float_color && !request.depth_view;
         float_color_request_.frame_view.background_color = request.frame_view.background_color;
@@ -9182,6 +9416,22 @@ namespace lfs::vis {
             return std::unexpected(legacyErrorString(compose_status.error()));
         }
 
+        commitStochasticFrame(stochastic_frame, target);
+        if (stochastic_frame.enabled && !synchronize_input_upload && !shared_scratch_bound) {
+            if (!reuse_stochastic_projection) {
+                projection_cache = {.frame = stochastic_frame,
+                                    .slot = target,
+                                    .first_submission = completion_value};
+            }
+            projection_cache.last_submission = completion_value;
+            // Multiple waves overwrite the same tile scratch. Only a complete
+            // one-wave dispatch leaves all groups resident for the next sample.
+            projection_cache.tiles = armed_depth_waves == 1u
+                                         ? std::optional{VulkanGSRenderer::StochasticTileState{.is_unsorted_1 = buffers_.is_unsorted_1}}
+                                         : std::nullopt;
+            stochastic_projection_cache_ = projection_cache;
+        }
+        stochastic_committed = true;
         if (lod_page_inputs_active) {
             last_lod_page_borrow_value_ = completion_value;
             lod_upload_engine_.noteRendererCompletion(completion_value);
@@ -9191,6 +9441,8 @@ namespace lfs::vis {
         }
         auto& output = ring_.slotAt(target, ring_slot);
         output.completion_value = completion_value;
+        output.full_exact_depth = (request.depth_view || request.normal_view || request.require_exact_depth) &&
+                                  request.exact_depth_sample_mask.empty();
         const std::uint64_t lod_page_generation =
             lod_request_active && lod_page_cache_.configured()
                 ? lod_page_cache_.snapshot().generation
@@ -9233,8 +9485,101 @@ namespace lfs::vis {
             .completion_semaphore = sceneTimelineHandle(render_complete_timeline_),
             .completion_value = completion_value,
             .lod_page_generation = lod_page_generation,
-            .lod_streaming_active = lod_streaming_active,
+            .lod_streaming_active = lod_streaming_active ||
+                                    (gpu_lod_select_dispatch_active &&
+                                     (!lod_feedback_received || lod_rendered_capacity != gpu_lod_select_capacity || lod_feedback_changed)),
+            .stochastic_accumulation_active = stochastic_active && !synchronize_input_upload &&
+                                              stochastic_frame.samples + 1u < static_cast<std::uint32_t>(
+                                                                                  std::clamp(request.stochastic_max_frames, 1, 1024)),
+            .custom_active = custom.active,
+            .custom_pending = request.custom_effect.has_value() && !custom.active,
         };
+    }
+
+    lfs::Result<std::vector<float>> detail::buildCustomEffectTail(
+        const lfs::rendering::ViewportRenderRequest& request, const VulkanGSRendererUniforms& camera) {
+        using State = lfs::rendering::GaussianCustomEffectState;
+        static_assert(State::kNone == LFS_VK_CUSTOM_NONE);
+        const auto invalid = [](std::string message) {
+            return lfs::make_error(lfs::ErrorInit{.code = lfs::ErrorCode::InvalidArgument,
+                                                  .domain = lfs::ErrorDomain::Rendering,
+                                                  .user_message = std::move(message),
+                                                  .detection = LFS_SOURCE_SITE_CURRENT()});
+        };
+        if (!request.custom_effect) {
+            return invalid("The draw has no custom effect");
+        }
+        const State& effect = *request.custom_effect;
+        const std::size_t binding_count = effect.bindingData().size();
+        const auto valid = [&](const std::uint32_t binding) {
+            return binding == State::kNone || binding < binding_count;
+        };
+        if (!valid(effect.global_binding) || !valid(effect.reveal_binding) ||
+            !std::ranges::all_of(effect.objects, valid, &State::Object::binding)) {
+            return invalid(std::format("A custom effect binding is out of range ({} bindings)", binding_count));
+        }
+        const std::size_t parameters = LFS_VK_CUSTOM_HEADER_SLOTS;
+        const std::size_t effects = parameters + binding_count * LFS_VK_CUSTOM_PARAMETER_SLOTS;
+        const std::size_t objects = effects + (binding_count + 3) / 4;
+        const std::size_t total = objects + effect.objects.size();
+        if (detail::VksplatTableParamCount + total > std::numeric_limits<std::uint32_t>::max() / 4u) {
+            return invalid(std::format("The custom effect table has too many slots ({})", total));
+        }
+        std::vector<float> tail(total * 4u, 0.0f);
+        const auto put = [&](const std::size_t slot, const glm::vec4& value) {
+            for (int c = 0; c < 4; ++c)
+                tail[slot * 4 + static_cast<std::size_t>(c)] = value[c];
+        };
+        const auto put_bits = [&](const std::size_t slot, const std::size_t x, const std::size_t y,
+                                  const std::size_t z, const std::size_t w) {
+            put(slot, glm::vec4(std::bit_cast<float>(static_cast<std::uint32_t>(x)),
+                                std::bit_cast<float>(static_cast<std::uint32_t>(y)),
+                                std::bit_cast<float>(static_cast<std::uint32_t>(z)),
+                                std::bit_cast<float>(static_cast<std::uint32_t>(w))));
+        };
+        put_bits(LFS_VK_CUSTOM_HEADER_SLOT, effect.objects.size(), binding_count, effect.global_binding,
+                 effect.reveal_binding);
+        glm::vec3 center = 0.5f * (effect.bounds_min + effect.bounds_max);
+        float radius = 0.5f * glm::length(effect.bounds_max - effect.bounds_min);
+        float progress = effect.reveal_progress;
+        float softness = effect.reveal_softness;
+        if (request.reveal) {
+            center = {request.reveal->center_x, 0.0f, request.reveal->center_z};
+            radius = request.reveal->radius;
+            progress = std::clamp(request.reveal->progress, 0.0f, 1.0f);
+            softness = std::clamp(request.reveal->softness, 0.001f, 1.0f);
+        } else if (effect.reveal_binding != State::kNone) {
+            center = glm::vec3(0.0f);
+            radius = glm::length(glm::vec2(std::max(std::abs(effect.bounds_min.x), std::abs(effect.bounds_max.x)),
+                                           std::max(std::abs(effect.bounds_min.z), std::abs(effect.bounds_max.z))));
+        }
+        put(LFS_VK_CUSTOM_TIMING_SLOT, glm::vec4(effect.time, progress, softness, radius));
+        put(LFS_VK_CUSTOM_BOUNDS_MIN_SLOT, glm::vec4(effect.bounds_min, 0.0f));
+        put(LFS_VK_CUSTOM_BOUNDS_MAX_SLOT, glm::vec4(effect.bounds_max, 0.0f));
+        put(LFS_VK_CUSTOM_CENTER_SLOT, glm::vec4(center, 0.0f));
+        put(LFS_VK_CUSTOM_CAMERA_POSITION_SLOT, glm::vec4(request.frame_view.translation, 0.0f));
+        put(LFS_VK_CUSTOM_INTRINSICS_SLOT, glm::vec4(camera.fx, camera.fy, camera.cx, camera.cy));
+        put(LFS_VK_CUSTOM_DISTORTION_SLOT, glm::vec4(camera.dist_coeffs[0], camera.dist_coeffs[1],
+                                                     camera.dist_coeffs[2], camera.dist_coeffs[3]));
+        // The camera model without the renderer's 3DGUT projection bit.
+        put_bits(LFS_VK_CUSTOM_IMAGE_SLOT, camera.camera_width, camera.camera_height,
+                 camera.camera_model & ((1u << kVkSplatProjectionModeShift) - 1u), 0u);
+        // world_view_transform is column-major and includes the orthographic eye setback.
+        for (std::size_t row = 0; row < 4; ++row) {
+            const auto* column = camera.world_view_transform + row;
+            put(LFS_VK_CUSTOM_WORLD_TO_VIEW_SLOT + row,
+                glm::vec4(column[0], column[4], column[8], column[12] - (row == 2 ? camera.depth_offset : 0.0f)));
+        }
+        for (std::size_t i = 0; i < binding_count; ++i) {
+            for (std::size_t slot = 0; slot < LFS_VK_CUSTOM_PARAMETER_SLOTS; ++slot) {
+                put(parameters + i * LFS_VK_CUSTOM_PARAMETER_SLOTS + slot, effect.bindingData()[i].values[slot]);
+            }
+            tail[4 * effects + i] = std::bit_cast<float>(effect.bindingData()[i].effect);
+        }
+        for (std::size_t i = 0; i < effect.objects.size(); ++i) {
+            put_bits(objects + i, effect.objects[i].binding, effect.objects[i].id, 0u, 0u);
+        }
+        return tail;
     }
 
 } // namespace lfs::vis

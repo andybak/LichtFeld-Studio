@@ -10,6 +10,7 @@
 
 #include "core/memory_pressure.hpp"
 #include "core/tensor_readback.hpp"
+#include "lfs/training/ops/popspa_portable.hpp"
 #include "lfs/training/vram_ledger.hpp"
 
 #include <algorithm>
@@ -58,6 +59,8 @@ namespace lfs::training {
         constexpr uint32_t kShStorageConstant = 67;
         constexpr uint32_t kDepthGradConstant = 68;
         constexpr uint32_t kEdgeWeightConstant = 69;
+        constexpr uint32_t kImpactScoreConstant = 70;
+        constexpr uint32_t kBlendPeakConstant = 71;
 
         // Tensors captured by forward for the backward of the same frame.
         struct Frame {
@@ -77,9 +80,10 @@ namespace lfs::training {
             int width = -1, height = -1;
             Tensor mean_box, conic_opacity, color_depth, tile_info, normals, n_touched, offsets;
             Tensor grads, normal_grads;
-            Tensor ranges, final_transmittance, n_contrib;
+            Tensor ranges, final_transmittance, n_contrib, coverage;
             Tensor block_sums, counts, histogram;
-            std::array<Tensor, 2> keys, values;
+            std::array<Tensor, 2> keys, values, depth_keys, depth_order;
+            Tensor ordered_counts, visible_count;
             // Reusable host copy of the instance count, and the instance buffers'
             // size, which lets a frame encode its raster tail before the count arrives.
             core::TensorReadback count_readback;
@@ -150,7 +154,7 @@ namespace lfs::training {
                                                                             : bases <= 9   ? 9
                                                                                            : 16; }
 
-        // Tile bits plus depth bits of the packed instance key (packed_instance_depth_bits).
+        // Number of bits required for a tile ID.
         uint32_t tile_bits(const uint32_t n_tiles) { return n_tiles <= 1 ? 0 : std::bit_width(n_tiles - 1); }
         uint32_t depth_bits(const uint32_t) { return 32; }
 
@@ -185,24 +189,28 @@ namespace lfs::training {
         };
 
         // Stable sort of the key/value pairs on bits [0, end_bit): as many as
-        // s.counts holds, dispatched for `capacity`. Returns the buffer index
+        // counts holds, dispatched for `capacity`. Returns the buffer index
         // holding the result.
-        uint32_t sort_instances(MetalFastState& s, const uint32_t capacity, const uint32_t end_bit) {
+        uint32_t sort_pairs(MetalFastState& s, std::array<Tensor, 2>& keys, std::array<Tensor, 2>& values,
+                            const Tensor& counts, const uint32_t capacity, const uint32_t end_bit,
+                            const uint32_t key_bits) {
             const uint32_t blocks = div_up(capacity, kSortBlock);
-            reserve(s.histogram, size_t{256} * blocks, DataType::UInt32, "fast.sort.histogram");
+            reserve(s.histogram, size_t{256} * blocks, DataType::UInt32, "fast.sort.histogram", false);
+            const auto histogram_kernel = std::format("fast_sort_histogram_u{}", key_bits);
+            const auto scatter_kernel = std::format("fast_sort_scatter_u{}", key_bits);
             uint32_t current = 0;
             for (uint32_t shift = 0; shift < end_bit; shift += 8) {
-                auto& keys_in = s.keys[current];
-                auto& values_in = s.values[current];
-                auto& keys_out = s.keys[current ^ 1];
-                auto& values_out = s.values[current ^ 1];
+                auto& keys_in = keys[current];
+                auto& values_in = values[current];
+                auto& keys_out = keys[current ^ 1];
+                auto& values_out = values[current ^ 1];
                 const SortParams params{mk::address(keys_in), mk::address(values_in), mk::address(keys_out),
-                                        mk::address(values_out), mk::address(s.histogram), mk::address(s.counts),
+                                        mk::address(values_out), mk::address(s.histogram), mk::address(counts),
                                         capacity, blocks, shift, 0};
-                launch("fast_sort_histogram", params, {&keys_in, &s.histogram, &s.counts}, blocks, 1, 256);
+                launch(histogram_kernel, params, {&keys_in, &s.histogram, &counts}, blocks, 1, 256);
                 exclusive_scan(s, s.histogram, s.histogram, 256 * blocks, nullptr);
-                launch("fast_sort_scatter", params,
-                       {&keys_in, &values_in, &keys_out, &values_out, &s.histogram, &s.counts}, blocks, 1, 256);
+                launch(scatter_kernel, params,
+                       {&keys_in, &values_in, &keys_out, &values_out, &s.histogram, &counts}, blocks, 1, 256);
                 current ^= 1;
             }
             return current;
@@ -210,7 +218,7 @@ namespace lfs::training {
 
         struct PreprocessParams {
             uint64_t means, scales, rotations, opacities, sh0, shN, sh_bounds, view, camera;
-            uint64_t mean_box, conic_opacity, color_depth, tile_info, n_touched, normals, max_screen_share;
+            uint64_t mean_box, conic_opacity, color_depth, tile_info, n_touched, normals, max_screen_share, visible;
             uint32_t n, grid_w, grid_h, depth_bits;
             uint32_t mip_filter;
             float dilation_scale;
@@ -220,8 +228,13 @@ namespace lfs::training {
             float near_plane, far_plane;
         };
 
+        struct DepthOrderParams {
+            uint64_t n_touched, tile_info, offsets, keys, order, counts, ordered_counts;
+            uint32_t n;
+        };
+
         struct InstanceParams {
-            uint64_t mean_box, conic_opacity, tile_info, n_touched, offsets, keys, values;
+            uint64_t mean_box, conic_opacity, tile_info, n_touched, offsets, keys, values, order, visible_count;
             uint32_t n, grid_w, depth_bits, capacity;
         };
 
@@ -231,7 +244,7 @@ namespace lfs::training {
         };
 
         struct BlendParams {
-            uint64_t ranges, values, mean_box, conic_opacity, color_depth, normals;
+            uint64_t ranges, values, coverage, mean_box, conic_opacity, color_depth, normals;
             uint64_t image, alpha, depth, normal, n_contrib, final_transmittance, bg_color, bg_image;
             uint32_t width, height, grid_w, unused;
         };
@@ -333,6 +346,9 @@ namespace lfs::training {
             const auto n_tiles = static_cast<uint32_t>(n_tiles_64);
             const size_t pixels = size_t{f.width} * f.height;
             const uint32_t key_depth_bits = depth_bits(n_tiles);
+            // Small frames do not amortize visibility compaction and the extra scan.
+            const bool depth_ordered = n >= 65536;
+            const uint32_t key_bits = depth_ordered ? (n_tiles <= 65536 ? 16 : 32) : 64;
             const bool has_bg_image = present(background_image);
             if (has_bg_image && background_image.numel() != 3 * pixels)
                 throw std::invalid_argument(std::format("background image must be [3, {}, {}], got {}", height, width,
@@ -378,6 +394,17 @@ namespace lfs::training {
                 reserve(s.n_contrib, pixels, DataType::UInt32, "fast.tiles.n_contrib");
                 reserve(s.counts, 2, DataType::UInt32, "fast.sort.counts");
 
+                if (depth_ordered) {
+                    reserve(s.ordered_counts, f.primitive_capacity, DataType::UInt32, "fast.sort.ordered_counts", false);
+                    reserve(s.visible_count, 2, DataType::UInt32, "fast.sort.visible_count");
+                    for (uint32_t i = 0; i < 2; ++i) {
+                        reserve(s.depth_keys[i], f.primitive_capacity, DataType::UInt32,
+                                i == 0 ? "fast.sort.depth_keys0" : "fast.sort.depth_keys1", false);
+                        reserve(s.depth_order[i], f.primitive_capacity, DataType::UInt32,
+                                i == 0 ? "fast.sort.depth_order0" : "fast.sort.depth_order1", false);
+                    }
+                }
+
                 const bool share = max_screen_share.is_valid() && max_screen_share.ndim() == 1 &&
                                    max_screen_share.numel() >= n;
                 const Tensor none;
@@ -400,6 +427,7 @@ namespace lfs::training {
                     .n_touched = mk::address(s.n_touched),
                     .normals = params.render_normal ? mk::address(s.normals) : 0,
                     .max_screen_share = share ? mk::address(max_screen_share) : 0,
+                    .visible = depth_ordered ? mk::address(s.ordered_counts) : 0,
                     .n = n,
                     .grid_w = f.grid_w,
                     .grid_h = f.grid_h,
@@ -422,14 +450,31 @@ namespace lfs::training {
                 launch("fast_preprocess", pre,
                        {&splats.means, &splats.raw_scales, &splats.raw_rotations, &splats.raw_opacities, &splats.sh0,
                         &splats.shN, &splats.sh_value_bounds, &view, &camera_position, &s.mean_box, &s.conic_opacity,
-                        &s.color_depth, &s.tile_info, &s.n_touched, &s.normals, &share_use},
+                        &s.color_depth, &s.tile_info, &s.n_touched, &s.normals, &share_use, &s.ordered_counts},
                        div_up(n, 256), 1, 256,
                        {{kShBasesConstant, f.sh_bases},
                         {kShLayoutRestConstant, f.sh_layout_rest},
                         {kShStorageConstant, f.sh_storage}});
-                exclusive_scan(s, s.n_touched, s.offsets, n, &s.counts);
+                uint32_t depth_sorted = 0;
+                if (depth_ordered) {
+                    exclusive_scan(s, s.ordered_counts, s.offsets, n, &s.visible_count);
+                    DepthOrderParams order{mk::address(s.n_touched), mk::address(s.tile_info), mk::address(s.offsets),
+                                           mk::address(s.depth_keys[0]), mk::address(s.depth_order[0]),
+                                           mk::address(s.visible_count), mk::address(s.ordered_counts), n};
+                    launch("fast_compact_visible", order,
+                           {&s.n_touched, &s.tile_info, &s.offsets, &s.depth_keys[0], &s.depth_order[0]},
+                           div_up(n, 256), 1, 256);
+                    depth_sorted = sort_pairs(s, s.depth_keys, s.depth_order, s.visible_count, n, 32, 32);
+                    order.order = mk::address(s.depth_order[depth_sorted]);
+                    launch("fast_gather_depth_counts", order,
+                           {&s.n_touched, &s.depth_order[depth_sorted], &s.visible_count, &s.ordered_counts},
+                           div_up(n, 256), 1, 256);
+                    exclusive_scan(s, s.ordered_counts, s.offsets, n, &s.counts);
+                } else {
+                    exclusive_scan(s, s.n_touched, s.offsets, n, &s.counts);
+                }
 
-                const uint32_t sort_bits = tile_bits(n_tiles) + key_depth_bits;
+                const uint32_t sort_bits = tile_bits(n_tiles) + (depth_ordered ? 0 : key_depth_bits);
                 const bool solid_bg = !has_bg_image && bg_color.is_valid() && bg_color.numel() >= 3;
                 const Tensor& bg_use = has_bg_image ? bg_image : (solid_bg ? bg_color : none);
                 const Tensor& normals_use = params.render_normal ? s.normals : none;
@@ -437,28 +482,38 @@ namespace lfs::training {
                 // of `capacity` instances; the kernels take the count from s.counts.
                 const auto encode_raster = [&](const uint32_t capacity) {
                     fill(s.ranges, size_t{n_tiles} * 2, 0);
+                    // instance_capacity already includes growth headroom. Keep
+                    // its sort storage at that capacity rather than adding it twice.
                     for (uint32_t i = 0; i < 2; ++i) {
-                        reserve(s.keys[i], capacity, DataType::Int64,
-                                i == 0 ? "fast.sort.keys0" : "fast.sort.keys1");
+                        // ushort keys use byte storage; Tensor has no uint16 dtype.
+                        reserve(s.keys[i], key_bits == 16 ? size_t{capacity} * 2 : capacity,
+                                key_bits == 16 ? DataType::UInt8 : key_bits == 32 ? DataType::UInt32
+                                                                                  : DataType::Int64,
+                                i == 0 ? "fast.sort.keys0" : "fast.sort.keys1", false);
                         reserve(s.values[i], capacity, DataType::UInt32,
-                                i == 0 ? "fast.sort.values0" : "fast.sort.values1");
+                                i == 0 ? "fast.sort.values0" : "fast.sort.values1", false);
                     }
+                    reserve(s.coverage, capacity, DataType::UInt8, "fast.sort.coverage", false);
                     const InstanceParams inst{mk::address(s.mean_box), mk::address(s.conic_opacity),
                                               mk::address(s.tile_info), mk::address(s.n_touched),
                                               mk::address(s.offsets), mk::address(s.keys[0]),
-                                              mk::address(s.values[0]), n, f.grid_w, key_depth_bits, capacity};
-                    launch("fast_create_instances", inst,
+                                              mk::address(s.values[0]),
+                                              depth_ordered ? mk::address(s.depth_order[depth_sorted]) : 0,
+                                              depth_ordered ? mk::address(s.visible_count) : 0,
+                                              n, f.grid_w, key_depth_bits, capacity};
+                    launch(std::format("fast_create_instances_u{}", key_bits), inst,
                            {&s.mean_box, &s.conic_opacity, &s.tile_info, &s.n_touched, &s.offsets, &s.keys[0],
-                            &s.values[0]},
+                            &s.values[0], &s.depth_order[depth_sorted], &s.visible_count},
                            div_up(n, 256), 1, 256);
-                    f.sorted = sort_instances(s, capacity, sort_bits);
+                    f.sorted = sort_pairs(s, s.keys, s.values, s.counts, capacity, sort_bits, key_bits);
                     const RangeParams range{mk::address(s.keys[f.sorted]), mk::address(s.ranges),
                                             mk::address(s.counts), capacity, n_tiles, key_depth_bits, 0};
-                    launch("fast_tile_ranges", range, {&s.keys[f.sorted], &s.ranges, &s.counts},
+                    launch(std::format("fast_tile_ranges_u{}", key_bits), range, {&s.keys[f.sorted], &s.ranges, &s.counts},
                            div_up(capacity, 256), 1, 256);
                     const BlendParams blend{
                         .ranges = mk::address(s.ranges),
                         .values = mk::address(s.values[f.sorted]),
+                        .coverage = mk::address(s.coverage),
                         .mean_box = mk::address(s.mean_box),
                         .conic_opacity = mk::address(s.conic_opacity),
                         .color_depth = mk::address(s.color_depth),
@@ -477,7 +532,7 @@ namespace lfs::training {
                         .unused = 0,
                     };
                     launch("fast_blend_forward", blend,
-                           {&s.ranges, &s.values[f.sorted], &s.mean_box, &s.conic_opacity, &s.color_depth,
+                           {&s.ranges, &s.values[f.sorted], &s.coverage, &s.mean_box, &s.conic_opacity, &s.color_depth,
                             &normals_use, &s.image, &s.alpha, &s.depth, &s.normal, &s.n_contrib,
                             &s.final_transmittance, &bg_use},
                            f.grid_w, f.grid_h, kBlendThreads,
@@ -541,7 +596,7 @@ namespace lfs::training {
 
         // FastAdamGroup of fast_backward.metal; the fields of FusedAdamParam.
         struct AdamGroupParams {
-            uint64_t param, packed, bounds, value_bounds, frozen, crop, screen_share;
+            uint64_t param, packed, bounds, value_bounds, frozen, crop, screen_share, gradient;
             int32_t frozen_n, crop_n, screen_share_n;
             int32_t joint_bits, value_bits, value_cells;
             int32_t primitives, elements, attributes;
@@ -549,12 +604,20 @@ namespace lfs::training {
             float screen_share_limit, screen_share_penalty;
             uint32_t enabled;
         };
-        static_assert(sizeof(AdamGroupParams) == 120);
+        static_assert(sizeof(AdamGroupParams) == 128);
 
         // Retain read-only storage even when parameter and moment updates are disabled.
         AdamGroupParams adam_group(const lfs::gpu_ops::BackwardAdamParam& src, std::vector<const Tensor*>& uses) {
             AdamGroupParams dst{};
             dst.param = address_if(src.parameter);
+            if (src.gradient.is_valid()) {
+                LFS_ASSERT_MSG(src.gradient.dtype() == DataType::Float32 && src.gradient.is_contiguous() &&
+                                   src.gradient.numel() >= size_t(src.elements),
+                               std::format("Fast capture needs {} contiguous float values, got {} ({})", src.elements,
+                                           src.gradient.numel(), src.gradient.shape().str()));
+                dst.gradient = mk::address(src.gradient);
+                uses.push_back(&src.gradient);
+            }
             uses.push_back(&src.parameter);
             if (src.value_bits == 16) {
                 dst.value_bits = 16;
@@ -586,7 +649,7 @@ namespace lfs::training {
             dst.attributes = src.attributes;
             dst.step_size = src.step_size;
             dst.bc2_sqrt_rcp = src.bc2_sqrt_rcp;
-            dst.enabled = src.enabled ? 1u : 0u;
+            dst.enabled = src.enabled && !src.gradient.is_valid() ? 1u : 0u;
             if (present(src.screen_share) && src.screen_share_limit > 0.f && src.screen_share_limit < 1.f) {
                 dst.screen_share = mk::address(src.screen_share);
                 dst.screen_share_n = static_cast<int32_t>(src.screen_share.numel());
@@ -598,10 +661,10 @@ namespace lfs::training {
         }
 
         struct BlendBackwardParams {
-            uint64_t counts, ranges, values, mean_box, conic_opacity, color_depth, normals;
+            uint64_t counts, ranges, values, coverage, mean_box, conic_opacity, color_depth, normals;
             uint64_t grad_image, grad_alpha, grad_depth, grad_normal, bg_color, bg_image, n_contrib,
                 final_transmittance;
-            uint64_t grads, normal_grads, densification, error_map, edge_weight, edge_score;
+            uint64_t grads, normal_grads, densification, error_map, edge_weight, edge_score, impact_sum, impact_peak;
             uint32_t n_instances, n_primitives, width, height;
             uint32_t grid_w, capacity, unused1, unused2;
         };
@@ -622,17 +685,19 @@ namespace lfs::training {
 
         struct BackwardGeometryParams {
             uint64_t counts, means, scales, rotations, opacities, view, camera, n_touched, grads, normal_grads;
-            uint64_t densification, scale_loss, opacity_loss, sparsity_sigmoid, sparsity_z, sparsity_u;
+            uint64_t densification, scale_loss, opacity_loss;
             AdamGroupParams means_adam, rotation_adam, scaling_adam, opacity_adam;
             float beta1, beta2, eps;
-            float scale_reg_weight, flatten_reg_weight, opacity_reg_weight, sparsity_rho, sparsity_grad_loss;
+            float scale_reg_weight, flatten_reg_weight, opacity_reg_weight;
             float width, height, fx, fy;
             float clip_left, clip_right, clip_top, clip_bottom;
-            uint32_t n, sparsity_n, capacity;
+            uint32_t n, capacity;
             uint32_t log_scale;
             uint64_t rendered_count, erank_loss, mean_far;
             float scale_normalizer, erank_weight, mean_median;
             uint32_t per_splat_mean_step;
+            uint64_t blend_peak;
+            uint32_t reg_rendered_only;
         };
 
         // A read-only per-pixel map given as [H, W] or [1, H, W], made contiguous.
@@ -659,9 +724,53 @@ namespace lfs::training {
             return map.contiguous();
         }
 
+        void pop_scores(const lfs::gpu_ops::FastSaved& saved, const Tensor& bg_color, const Tensor& bg_image,
+                        Tensor& scores) {
+            const auto* state = state_of(saved);
+            LFS_ASSERT_MSG(state && state->frame.live, "Fast POP scores require a live forward frame");
+            const auto& s = *state;
+            const auto& f = s.frame;
+            if (f.n_instances == 0)
+                return;
+            const Tensor image = channel_map(bg_image, f, "POP background image");
+            const Tensor color = !image.is_valid() && present(bg_color) ? bg_color.contiguous() : Tensor();
+            LFS_ASSERT_MSG(!color.is_valid() || (color.dtype() == DataType::Float32 && color.numel() == 3),
+                           std::format("Fast POP background needs 3 floats, got {}", color.numel()));
+            Tensor scratch = Tensor::zeros({f.n}, Device::GPU);
+            const BlendBackwardParams p{
+                .counts = mk::address(s.counts),
+                .ranges = mk::address(s.ranges),
+                .values = mk::address(s.values[f.sorted]),
+                .coverage = mk::address(s.coverage),
+                .mean_box = mk::address(s.mean_box),
+                .conic_opacity = mk::address(s.conic_opacity),
+                .color_depth = mk::address(s.color_depth),
+                .bg_color = address_if(color),
+                .bg_image = address_if(image),
+                .n_contrib = mk::address(s.n_contrib),
+                .final_transmittance = mk::address(s.final_transmittance),
+                .impact_sum = mk::address(scratch),
+                .n_instances = f.n_instances,
+                .n_primitives = f.n,
+                .width = f.width,
+                .height = f.height,
+                .grid_w = f.grid_w,
+                .capacity = s.pending_capacity,
+            };
+            launch("fast_blend_backward", p,
+                   {&s.counts, &s.ranges, &s.values[f.sorted], &s.coverage, &s.mean_box, &s.conic_opacity, &s.color_depth,
+                    &color, &image, &s.n_contrib, &s.final_transmittance, &scratch},
+                   f.grid_w * f.grid_h, 1, kBackwardThreads,
+                   {{kDensificationConstant, 0}, {kNormalChannelConstant, 0}, {kDepthGradConstant, 0}, {kEdgeWeightConstant, 0}, {kImpactScoreConstant, 2}, {kBlendPeakConstant, 0}});
+            accumulate_pop_view_scores(scores, scratch);
+        }
+
         void backward(lfs::gpu_ops::FastSaved& saved, const lfs::gpu_ops::RenderGradients& gradients,
                       Tensor& densification, const Tensor& error_map, const Tensor& edge_map, Tensor& edge_scores,
                       const lfs::gpu_ops::BackwardAdam& adam, const DensificationType densification_type) {
+            // Training setup rejects this before the first step (FastRasterOps::color_variance).
+            if (adam.color_variance_weight != 0.f)
+                throw std::invalid_argument("The Metal FastGS backward does not support the color variance loss");
             auto& s = state_of(saved);
             const Frame f = std::exchange(s.frame, {});
             if (!f.live)
@@ -684,6 +793,20 @@ namespace lfs::training {
                 throw std::invalid_argument(std::format("edge scores need {} contiguous values, got {}", f.n,
                                                         edge_scores.numel()));
 
+            const bool impact = present(adam.impact_sum) && present(adam.impact_peak);
+            if (impact && (adam.impact_sum.dtype() != DataType::Float32 || adam.impact_peak.dtype() != DataType::Float32 ||
+                           adam.impact_sum.numel() < f.n || adam.impact_peak.numel() < f.n ||
+                           !adam.impact_sum.is_contiguous() || !adam.impact_peak.is_contiguous()))
+                throw std::invalid_argument(std::format("impact outputs need {} contiguous float values, got {} and {}", f.n,
+                                                        adam.impact_sum.numel(), adam.impact_peak.numel()));
+            const bool blend_peak_row = present(adam.blend_peak);
+            if (blend_peak_row && (adam.blend_peak.dtype() != DataType::Float32 || adam.blend_peak.numel() < f.n ||
+                                   !adam.blend_peak.is_contiguous()))
+                throw std::invalid_argument(std::format("the blend peak needs {} contiguous float values, got {}", f.n,
+                                                        adam.blend_peak.numel()));
+            // Rendered-only regularizers read the peak as "the splat contributed", so the blend keeps it for them too.
+            const uint32_t blend_peak = blend_peak_row || adam.reg_rendered_only ? 1u : 0u;
+
             const bool update_densification = densification.is_valid() && densification.ndim() == 2 &&
                                               densification.shape()[1] >= f.n;
             if (update_densification && !densification.is_contiguous())
@@ -702,7 +825,7 @@ namespace lfs::training {
             const auto& group = [&](const AdamSlot slot) -> const lfs::gpu_ops::BackwardAdamParam& {
                 return adam.groups[static_cast<size_t>(slot)];
             };
-            if (!std::ranges::any_of(adam.groups, [](const auto& g) { return g.enabled; }))
+            if (!std::ranges::any_of(adam.groups, [](const auto& g) { return g.enabled || g.gradient.is_valid(); }))
                 throw std::runtime_error("FastGS fused Adam state is not available");
 
             reserve(s.grads, f.primitive_capacity * kGradStride, DataType::Float32,
@@ -728,6 +851,7 @@ namespace lfs::training {
                     .counts = mk::address(s.counts),
                     .ranges = mk::address(s.ranges),
                     .values = mk::address(s.values[f.sorted]),
+                    .coverage = mk::address(s.coverage),
                     .mean_box = mk::address(s.mean_box),
                     .conic_opacity = mk::address(s.conic_opacity),
                     .color_depth = mk::address(s.color_depth),
@@ -746,6 +870,8 @@ namespace lfs::training {
                     .error_map = pixel_error ? mk::address(error) : 0,
                     .edge_weight = address_if(edge_weight),
                     .edge_score = address_if(edge_scores),
+                    .impact_sum = impact ? mk::address(adam.impact_sum) : 0,
+                    .impact_peak = impact ? mk::address(adam.impact_peak) : 0,
                     .n_instances = f.n_instances,
                     .n_primitives = f.n,
                     .width = f.width,
@@ -756,16 +882,20 @@ namespace lfs::training {
                     .unused2 = 0,
                 };
                 const Tensor& normals_use = normal_channel ? s.normals : none;
+                const Tensor& impact_sum_use = impact ? adam.impact_sum : none;
+                const Tensor& impact_peak_use = impact ? adam.impact_peak : none;
                 launch("fast_blend_backward", params,
-                       {&s.counts, &s.ranges, &s.values[f.sorted], &s.mean_box, &s.conic_opacity, &s.color_depth, &normals_use,
-                        &grad_image, &grad_alpha, &grad_depth, &grad_normal, &bg_use, &s.n_contrib,
+                       {&s.counts, &s.ranges, &s.values[f.sorted], &s.coverage, &s.mean_box, &s.conic_opacity,
+                        &s.color_depth, &normals_use, &grad_image, &grad_alpha, &grad_depth, &grad_normal, &bg_use, &s.n_contrib,
                         &s.final_transmittance, &s.grads, &normal_grads_use, &densification_use, &error, &edge_weight,
-                        &edge_scores},
+                        &edge_scores, &impact_sum_use, &impact_peak_use},
                        f.grid_w * f.grid_h, 1, kBackwardThreads,
                        {{kDensificationConstant, blend_densification},
                         {kNormalChannelConstant, normal_channel ? 1u : 0u},
                         {kDepthGradConstant, present(grad_depth) ? 1u : 0u},
-                        {kEdgeWeightConstant, present(edge_weight) && present(edge_scores) ? 1u : 0u}});
+                        {kEdgeWeightConstant, present(edge_weight) && present(edge_scores) ? 1u : 0u},
+                        {kImpactScoreConstant, impact ? 1u : 0u},
+                        {kBlendPeakConstant, blend_peak}});
             }
 
             const uint32_t blocks = div_up(f.n, 256);
@@ -806,7 +936,6 @@ namespace lfs::training {
 
             const bool scale_loss = adam.scale_reg_weight > 0.f && present(adam.scale_reg_loss);
             const bool opacity_loss = adam.opacity_reg_weight > 0.f && present(adam.opacity_reg_loss);
-            const bool sparsity = present(adam.sparsity_sigmoid);
             const auto& means_group = group(AdamSlot::Means);
 
             const ClipBounds clip = clip_bounds(f);
@@ -818,9 +947,7 @@ namespace lfs::training {
                 uses.push_back(&adam.scale_reg_loss);
             if (opacity_loss)
                 uses.push_back(&adam.opacity_reg_loss);
-            if (sparsity)
-                uses.insert(uses.end(), {&adam.sparsity_sigmoid, &adam.sparsity_z, &adam.sparsity_u});
-            for (const Tensor* tensor : {&adam.rendered_count, &adam.erank_reg_loss, &adam.mean_step_far_mask})
+            for (const Tensor* tensor : {&adam.rendered_count, &adam.erank_reg_loss, &adam.mean_step_far_mask, &adam.blend_peak})
                 if (present(*tensor))
                     uses.push_back(tensor);
             const BackwardGeometryParams geometry{
@@ -838,9 +965,6 @@ namespace lfs::training {
 
                 .scale_loss = scale_loss ? mk::address(adam.scale_reg_loss) : 0,
                 .opacity_loss = opacity_loss ? mk::address(adam.opacity_reg_loss) : 0,
-                .sparsity_sigmoid = sparsity ? mk::address(adam.sparsity_sigmoid) : 0,
-                .sparsity_z = sparsity ? address_if(adam.sparsity_z) : 0,
-                .sparsity_u = sparsity ? address_if(adam.sparsity_u) : 0,
                 .means_adam = adam_group(means_group, uses),
                 .rotation_adam = adam_group(group(AdamSlot::Rotation), uses),
                 .scaling_adam = adam_group(group(AdamSlot::Scaling), uses),
@@ -851,8 +975,6 @@ namespace lfs::training {
                 .scale_reg_weight = adam.scale_reg_weight,
                 .flatten_reg_weight = adam.flatten_reg_weight,
                 .opacity_reg_weight = adam.opacity_reg_weight,
-                .sparsity_rho = adam.sparsity_rho,
-                .sparsity_grad_loss = adam.sparsity_grad_loss,
 
                 .width = static_cast<float>(f.width),
                 .height = static_cast<float>(f.height),
@@ -863,8 +985,6 @@ namespace lfs::training {
                 .clip_top = clip.top,
                 .clip_bottom = clip.bottom,
                 .n = f.n,
-
-                .sparsity_n = sparsity ? mk::count32(adam.sparsity_sigmoid.numel(), "sparsity") : 0,
                 .capacity = s.pending_capacity,
                 .log_scale = adam.scale_reg_log,
                 .rendered_count = address_if(adam.rendered_count),
@@ -874,10 +994,11 @@ namespace lfs::training {
                 .erank_weight = adam.erank_reg_weight,
                 .mean_median = adam.mean_step_median_extent,
                 .per_splat_mean_step = adam.per_splat_mean_step,
-
+                .blend_peak = blend_peak_row ? mk::address(adam.blend_peak) : 0,
+                .reg_rendered_only = adam.reg_rendered_only ? 1u : 0u,
             };
             launch("fast_backward_geometry", geometry, std::span<const Tensor* const>(uses), blocks, 1, 256,
-                   {{kMipFilterConstant, f.mip_filter ? 1u : 0u}});
+                   {{kMipFilterConstant, f.mip_filter ? 1u : 0u}, {kBlendPeakConstant, blend_peak}});
         }
 
         void release(lfs::gpu_ops::FastSaved& saved) noexcept {
@@ -951,7 +1072,9 @@ namespace lfs::training {
                 per_tile += tensor_reserved_bytes(*tensor);
             size_t sort = 0;
             for (const Tensor* tensor :
-                 {&s->keys[0], &s->keys[1], &s->values[0], &s->values[1], &s->histogram, &s->block_sums})
+                 {&s->keys[0], &s->keys[1], &s->values[0], &s->values[1], &s->histogram, &s->block_sums,
+                  &s->depth_keys[0], &s->depth_keys[1], &s->depth_order[0], &s->depth_order[1],
+                  &s->ordered_counts, &s->visible_count, &s->coverage})
                 sort += tensor_reserved_bytes(*tensor);
             record_vram_current(scope, "forward.per_primitive_buffers", per_primitive);
             record_vram_current(scope, "forward.per_tile_buffers", per_tile);
@@ -1019,9 +1142,6 @@ namespace lfs::training {
                 .groups = {off, off, off, opacity, off, off},
                 .scale_reg_loss = none,
                 .opacity_reg_loss = none,
-                .sparsity_sigmoid = none,
-                .sparsity_z = none,
-                .sparsity_u = none,
             };
             const Tensor grad = Tensor::zeros_like(image);
             backward(saved, {.image = grad, .alpha = none, .depth = none, .normal = none}, none, none, none, none,
@@ -1043,6 +1163,7 @@ namespace lfs::training {
             .set_deferred_count = set_deferred_count,
             .resolve_deferred_count = resolve_deferred_count,
             .set_instance_capacity_for_testing = set_instance_capacity_for_testing,
+            .pop_scores = pop_scores,
         };
         return ops;
     }

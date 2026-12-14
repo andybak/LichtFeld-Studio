@@ -433,11 +433,13 @@ namespace lfs::core {
         Device device = Device::GPU;
         DataType dtype = DataType::Float32;
         bool use_pinned = true;
+        bool exact_allocation = false;
         std::optional<uint64_t> random_seed;
         std::variant<
             std::monostate,
             float,
             std::tuple<float, float, float>,
+            std::tuple<int64_t, int64_t, int64_t>,
             std::pair<float, float>,
             std::pair<int, int>,
             void*,
@@ -482,7 +484,8 @@ namespace lfs::core {
         CudaExternal,
         VulkanOwned,
         VulkanExternal,
-        MetalOwned,
+        BackendOwned,
+        MetalOwned = BackendOwned,
     };
 
     struct GpuStorageDescriptor {
@@ -495,6 +498,27 @@ namespace lfs::core {
     };
     static_assert(std::is_trivial_v<GpuStorageDescriptor>);
     static_assert(std::is_standard_layout_v<GpuStorageDescriptor>);
+
+    namespace internal {
+        // Device storage whose capacity is a reservation: only the prefix a
+        // tensor has grown into is backed (zeroed, ordered on `stream`), so a
+        // reserve for a large capacity costs nothing until the rows exist.
+        // Growth maps new pages behind the same address: no copy and no
+        // pointer change. A backend that backs every allocation in full
+        // returns no reservation (TensorAllocationRequest::committed_bytes).
+        class ReservedDeviceStorage {
+        public:
+            virtual ~ReservedDeviceStorage() = default;
+            [[nodiscard]] virtual void* data() const noexcept = 0;
+            // Backs [0, bytes). Throws MemoryAllocationError when the device
+            // is out of memory.
+            virtual void commit(std::size_t bytes, cudaStream_t stream) = 0;
+            [[nodiscard]] virtual std::size_t committed_bytes() const = 0;
+            // StorageRef allocation flags (accounting kind, label); the
+            // reservation records its committed bytes itself.
+            [[nodiscard]] virtual std::uint32_t storage_flags() const noexcept = 0;
+        };
+    } // namespace internal
 
     struct StorageMeta {
         GpuBackend backend = GpuBackend::CUDA;
@@ -509,6 +533,9 @@ namespace lfs::core {
         std::shared_ptr<void> external_owner;
         mutable std::mutex vulkan_interop_mutex;
         mutable std::unordered_map<void*, std::shared_ptr<void>> vulkan_interop_owners;
+        // Physical backing of a reserved capacity larger than the rows (see
+        // Tensor::commit_rows); empty when the whole capacity is backed.
+        std::weak_ptr<internal::ReservedDeviceStorage> reserved_storage;
         // Exportable provenance lives on TensorState. Region views share this
         // descriptor (Vulkan buffer, timeline) and must not share that identity.
     };
@@ -568,9 +595,12 @@ namespace lfs::core {
     }
     LFS_CORE_API std::optional<TensorVulkanBuffer> tensor_vulkan_buffer(const Tensor& tensor);
 
+    struct LazyDeviceStorage;
+
     class LFS_CORE_API Tensor {
     private:
         friend struct internal::LazyIrTensorAccess;
+        friend struct LazyDeviceStorage;
         friend class TensorLeaf;
         friend void pin_operands(std::initializer_list<const Tensor*> tensors);
         friend bool internal::shares_storage(const Tensor& left, const Tensor& right);
@@ -741,7 +771,10 @@ namespace lfs::core {
             auto owner = std::make_shared<StorageOwner>(
                 data, StoredDeleter(std::forward<Deleter>(deleter)));
             data_owner_ = std::shared_ptr<void>(owner, data);
-            storage_meta_ = std::shared_ptr<StorageMeta>(owner, &owner->meta);
+            auto* const meta = &owner->meta;
+            // Transfer the remaining reference instead of incrementing it only
+            // to decrement it again when the local owner leaves this scope.
+            storage_meta_ = std::shared_ptr<StorageMeta>(std::move(owner), meta);
             if (device_ == Device::GPU) {
                 storage_meta_->backend = GpuBackend::CUDA;
             }
@@ -1005,6 +1038,10 @@ namespace lfs::core {
         static Tensor arange(float end);
         static Tensor arange(float start, float end, float step = 1.0f);
         static Tensor arange(float start, float end, float step, Device device);
+        static Tensor arange(int64_t start, int64_t end, int64_t step, Device device, DataType dtype);
+        template <typename Start, typename End, typename Step>
+            requires(std::floating_point<Start> || std::floating_point<End> || std::floating_point<Step>)
+        static Tensor arange(Start start, End end, Step step, Device device, DataType dtype) = delete;
         static Tensor linspace(float start, float end, size_t steps, Device device = Device::GPU);
         static Tensor eye(size_t n, Device device = Device::GPU);
         static Tensor eye(size_t m, size_t n, Device device = Device::GPU);
@@ -1386,6 +1423,16 @@ namespace lfs::core {
         static std::string storage_memory_summary();
         static std::size_t cuda_direct_storage_live_bytes();
         static std::size_t vulkan_external_storage_live_bytes();
+
+        // Backs rows [0, rows) of the reserved capacity with zeroed device memory.
+        // zeros_direct and reserve commit only the logical rows when the backend
+        // can reserve without backing; every write past shape()[0] must commit
+        // first. append_zeros, append_gather and the in-place cat do so. The zero
+        // fill is ordered on stream(). Throws MemoryAllocationError when the
+        // device is out of memory.
+        void commit_rows(size_t rows) const;
+        // Rows backed by device memory: capacity() unless the storage is a reservation.
+        [[nodiscard]] size_t committed_rows() const;
 
         // reserve() pre-allocates memory for future growth along dimension 0
         // Supports multi-dimensional tensors: [N, D1, D2, ...] reserves N "rows"
@@ -2005,6 +2052,10 @@ namespace lfs::core {
          */
         Tensor& append_zeros(size_t n_rows);
 
+        // Drops the rows past n_rows without freeing or moving them; append_zeros
+        // grows into them again. Undoes appends that a failed mutation left behind.
+        Tensor& truncate_rows(size_t n_rows);
+
         // Lazy indexing operations (returns expression template)
         auto gather_lazy(const Tensor& indices) const -> PermutationExpr<TensorLeaf, TensorLeaf>;
 
@@ -2051,6 +2102,9 @@ namespace lfs::core {
          * Returns a pair of tensors:
          * - values: Sorted values (same dtype as input)
          * - indices: Int64 tensor containing the indices that would sort the input
+         *
+         * The sort is stable on every backend: equal values keep their input order. -0 equals +0, and
+         * NaNs equal each other and come after every number (before every number when descending).
          *
          * Example:
          *   auto t = Tensor::from_vector({3.0f, 1.0f, 2.0f}, {3}, Device::CPU);

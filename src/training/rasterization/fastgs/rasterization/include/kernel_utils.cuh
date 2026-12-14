@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/cuda/sigmoid.cuh"
 #include "core/sh_value_codec.cuh"
 #include "fused_adam_types.h"
 #include "helper_math.h"
@@ -28,15 +29,7 @@ namespace fast_lfs::rasterization::kernels {
         return slots > config::sh_rest_float4_per_primitive ? config::sh_rest_float4_per_primitive : slots;
     }
 
-    __device__ __host__ __forceinline__ unsigned int shAt(
-        unsigned int primitive_idx,
-        unsigned int float4_slot,
-        unsigned int slots_per_primitive) {
-        constexpr unsigned int R = config::sh_reorder_size;
-        const unsigned int block = primitive_idx / R;
-        const unsigned int lane = primitive_idx % R;
-        return block * (slots_per_primitive * R) + float4_slot * R + lane;
-    }
+    using lfs::core::sh_value::shAtF4;
 
     // Safe normalize: returns (0,0,1) for degenerate vectors to prevent NaN
     __device__ inline float3 safe_normalize(const float3 v) {
@@ -110,7 +103,7 @@ namespace fast_lfs::rasterization::kernels {
         if (sh_value_bits == 16u) {
             const __half* sh_h = reinterpret_cast<const __half*>(sh_f4);
             auto load_half4 = [&](const uint slot) -> float4 {
-                const uint base = shAt(primitive_idx, slot, slots_per_primitive) * 4u;
+                const size_t base = shAtF4(primitive_idx, slot, slots_per_primitive) * 4u;
                 return make_float4(__half2float(sh_h[base + 0]),
                                    __half2float(sh_h[base + 1]),
                                    __half2float(sh_h[base + 2]),
@@ -151,9 +144,9 @@ namespace fast_lfs::rasterization::kernels {
         }
 
         // ---- fp32 float4 path ----
-        const float4 a0 = sh_f4[shAt(primitive_idx, 0, slots_per_primitive)];
-        const float4 a1 = sh_f4[shAt(primitive_idx, 1, slots_per_primitive)];
-        const float4 a2 = sh_f4[shAt(primitive_idx, 2, slots_per_primitive)];
+        const float4 a0 = sh_f4[shAtF4(primitive_idx, 0, slots_per_primitive)];
+        const float4 a1 = sh_f4[shAtF4(primitive_idx, 1, slots_per_primitive)];
+        const float4 a2 = sh_f4[shAtF4(primitive_idx, 2, slots_per_primitive)];
         c[0] = make_float3(a0.x, a0.y, a0.z);
         c[1] = make_float3(a0.w, a1.x, a1.y);
         c[2] = make_float3(a1.z, a1.w, a2.x);
@@ -164,9 +157,9 @@ namespace fast_lfs::rasterization::kernels {
         if (active_sh_bases <= 4)
             return;
 
-        const float4 a3 = sh_f4[shAt(primitive_idx, 3, slots_per_primitive)];
-        const float4 a4 = sh_f4[shAt(primitive_idx, 4, slots_per_primitive)];
-        const float4 a5 = sh_f4[shAt(primitive_idx, 5, slots_per_primitive)];
+        const float4 a3 = sh_f4[shAtF4(primitive_idx, 3, slots_per_primitive)];
+        const float4 a4 = sh_f4[shAtF4(primitive_idx, 4, slots_per_primitive)];
+        const float4 a5 = sh_f4[shAtF4(primitive_idx, 5, slots_per_primitive)];
         c[4] = make_float3(a3.x, a3.y, a3.z);
         c[5] = make_float3(a3.w, a4.x, a4.y);
         c[6] = make_float3(a4.z, a4.w, a5.x);
@@ -175,12 +168,12 @@ namespace fast_lfs::rasterization::kernels {
         if (active_sh_bases <= 9)
             return;
 
-        const float4 a6 = sh_f4[shAt(primitive_idx, 6, slots_per_primitive)];
-        const float4 a7 = sh_f4[shAt(primitive_idx, 7, slots_per_primitive)];
-        const float4 a8 = sh_f4[shAt(primitive_idx, 8, slots_per_primitive)];
-        const float4 a9 = sh_f4[shAt(primitive_idx, 9, slots_per_primitive)];
-        const float4 a10 = sh_f4[shAt(primitive_idx, 10, slots_per_primitive)];
-        const float4 a11 = sh_f4[shAt(primitive_idx, 11, slots_per_primitive)];
+        const float4 a6 = sh_f4[shAtF4(primitive_idx, 6, slots_per_primitive)];
+        const float4 a7 = sh_f4[shAtF4(primitive_idx, 7, slots_per_primitive)];
+        const float4 a8 = sh_f4[shAtF4(primitive_idx, 8, slots_per_primitive)];
+        const float4 a9 = sh_f4[shAtF4(primitive_idx, 9, slots_per_primitive)];
+        const float4 a10 = sh_f4[shAtF4(primitive_idx, 10, slots_per_primitive)];
+        const float4 a11 = sh_f4[shAtF4(primitive_idx, 11, slots_per_primitive)];
         c[8] = make_float3(a6.x, a6.y, a6.z);
         c[9] = make_float3(a6.w, a7.x, a7.y);
         c[10] = make_float3(a7.z, a7.w, a8.x);
@@ -216,13 +209,13 @@ namespace fast_lfs::rasterization::kernels {
         const uint sh_value_bits) {
         if (sh_value_bits == 16u) {
             const __half* sh_h = reinterpret_cast<const __half*>(sh_f4);
-            const uint base = shAt(primitive_idx, slot, slots_per_primitive) * 4u;
+            const size_t base = shAtF4(primitive_idx, slot, slots_per_primitive) * 4u;
             return make_float4(__half2float(sh_h[base + 0]),
                                __half2float(sh_h[base + 1]),
                                __half2float(sh_h[base + 2]),
                                __half2float(sh_h[base + 3]));
         }
-        return sh_f4[shAt(primitive_idx, slot, slots_per_primitive)];
+        return sh_f4[shAtF4(primitive_idx, slot, slots_per_primitive)];
     }
 
     template <int COEFF>
@@ -293,16 +286,31 @@ namespace fast_lfs::rasterization::kernels {
             const float x = direction.x;
             const float y = direction.y;
             const float z = direction.z;
-            float3 c[15];
-            load_shN_coeffs(sh_coefficients_rest, primitive_idx, active_sh_bases, sh_layout_slots, c,
-                            sh_value_bounds, sh_value_n_cells, sh_value_bits);
-            result = result + (-0.48860251190291987f * y) * c[0] + (0.48860251190291987f * z) * c[1] + (-0.48860251190291987f * x) * c[2];
+            auto coefficient = [&]<int Index>() {
+                return load_shN_coeff<Index>(sh_coefficients_rest, primitive_idx, sh_layout_slots,
+                                             sh_value_bounds, sh_value_n_cells, sh_value_bits);
+            };
+            // Consume each decoded coefficient before loading the next one.
+            // Keep the addition order and the existing storage-specific decoders.
+            result = result + (-0.48860251190291987f * y) * coefficient.template operator()<0>();
+            result = result + (0.48860251190291987f * z) * coefficient.template operator()<1>();
+            result = result + (-0.48860251190291987f * x) * coefficient.template operator()<2>();
             if (active_sh_bases > 4) {
                 const float xx = x * x, yy = y * y, zz = z * z;
                 const float xy = x * y, xz = x * z, yz = y * z;
-                result = result + (1.0925484305920792f * xy) * c[3] + (-1.0925484305920792f * yz) * c[4] + (0.94617469575755997f * zz - 0.31539156525251999f) * c[5] + (-1.0925484305920792f * xz) * c[6] + (0.54627421529603959f * xx - 0.54627421529603959f * yy) * c[7];
+                result = result + (1.0925484305920792f * xy) * coefficient.template operator()<3>();
+                result = result + (-1.0925484305920792f * yz) * coefficient.template operator()<4>();
+                result = result + (0.94617469575755997f * zz - 0.31539156525251999f) * coefficient.template operator()<5>();
+                result = result + (-1.0925484305920792f * xz) * coefficient.template operator()<6>();
+                result = result + (0.54627421529603959f * xx - 0.54627421529603959f * yy) * coefficient.template operator()<7>();
                 if (active_sh_bases > 9) {
-                    result = result + (0.59004358992664352f * y * (-3.0f * xx + yy)) * c[8] + (2.8906114426405538f * xy * z) * c[9] + (0.45704579946446572f * y * (1.0f - 5.0f * zz)) * c[10] + (0.3731763325901154f * z * (5.0f * zz - 3.0f)) * c[11] + (0.45704579946446572f * x * (1.0f - 5.0f * zz)) * c[12] + (1.4453057213202769f * z * (xx - yy)) * c[13] + (0.59004358992664352f * x * (-xx + 3.0f * yy)) * c[14];
+                    result = result + (0.59004358992664352f * y * (-3.0f * xx + yy)) * coefficient.template operator()<8>();
+                    result = result + (2.8906114426405538f * xy * z) * coefficient.template operator()<9>();
+                    result = result + (0.45704579946446572f * y * (1.0f - 5.0f * zz)) * coefficient.template operator()<10>();
+                    result = result + (0.3731763325901154f * z * (5.0f * zz - 3.0f)) * coefficient.template operator()<11>();
+                    result = result + (0.45704579946446572f * x * (1.0f - 5.0f * zz)) * coefficient.template operator()<12>();
+                    result = result + (1.4453057213202769f * z * (xx - yy)) * coefficient.template operator()<13>();
+                    result = result + (0.59004358992664352f * x * (-xx + 3.0f * yy)) * coefficient.template operator()<14>();
                 }
             }
         }
@@ -453,6 +461,13 @@ namespace fast_lfs::rasterization::kernels {
         const float beta1,
         const float beta2,
         const float eps) {
+        if (param.gradient_out != nullptr) {
+            if (primitive_idx < static_cast<uint>(param.n_primitives)) {
+                for (uint i = 0; i < row_elements; ++i)
+                    param.gradient_out[primitive_idx * row_elements + i] += grads[i];
+            }
+            return;
+        }
         if (param.joint_bits == 16) {
             adam_step_row_joint<16>(grads, param, primitive_idx, row_elements, beta1, beta2, eps);
             return;
@@ -514,19 +529,9 @@ namespace fast_lfs::rasterization::kernels {
         const uint element_idx) {
         float grad = 0.0f;
         if (fused_adam.opacity_reg_weight > 0.0f && param.n_elements > 0) {
-            const float opa = sigmoid(param.param[element_idx]);
-            grad += fused_adam.opacity_reg_weight * opa * (1.0f - opa) /
+            const float derivative = lfs::core::sigmoid_derivative_from_logit(param.param[element_idx]);
+            grad += fused_adam.opacity_reg_weight * derivative /
                     static_cast<float>(param.n_elements);
-        }
-        if (fused_adam.sparsity_opa_sigmoid != nullptr &&
-            fused_adam.sparsity_z != nullptr &&
-            fused_adam.sparsity_u != nullptr &&
-            element_idx < static_cast<uint>(fused_adam.sparsity_n)) {
-            const float opa = fused_adam.sparsity_opa_sigmoid[element_idx];
-            grad += fused_adam.sparsity_rho *
-                    (opa - fused_adam.sparsity_z[element_idx] + fused_adam.sparsity_u[element_idx]) *
-                    opa * (1.0f - opa) *
-                    fused_adam.sparsity_grad_loss;
         }
         return grad;
     }
@@ -715,7 +720,7 @@ namespace fast_lfs::rasterization::kernels {
         const float4* __restrict__ param4,
         const uint primitive_idx,
         const uint k,
-        const uint slot,
+        const size_t slot,
         const uint n_value_cells,
         const float2 old_vmm) {
         using VC = lfs::core::sh_value::DeviceCodec16;
@@ -732,7 +737,7 @@ namespace fast_lfs::rasterization::kernels {
             return make_float4(px, py, pz, pw);
         }
         if (value_f16) {
-            const uint base = slot * 4u;
+            const size_t base = slot * 4u;
             return make_float4(__half2float(param_h[base + 0]),
                                __half2float(param_h[base + 1]),
                                __half2float(param_h[base + 2]),
@@ -781,7 +786,7 @@ namespace fast_lfs::rasterization::kernels {
         __device__ __forceinline__ float4 operator()(
             const uint /*primitive_idx*/,
             const uint k,
-            const uint /*slot*/,
+            const size_t /*slot*/,
             const bool active_slot) const {
             if (!compute || !active_slot)
                 return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -797,7 +802,7 @@ namespace fast_lfs::rasterization::kernels {
         __device__ __forceinline__ float4 operator()(
             const uint /*primitive_idx*/,
             const uint /*k*/,
-            const uint slot,
+            const size_t slot,
             const bool active_slot) const {
             if (!active_slot || grad4 == nullptr)
                 return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -914,7 +919,7 @@ namespace fast_lfs::rasterization::kernels {
             for (uint k = 0; k < 12u; ++k) {
                 if (k >= sh_layout_slots)
                     break;
-                const uint slot = shAt(primitive_idx, k, sh_layout_slots);
+                const size_t slot = shAtF4(primitive_idx, k, sh_layout_slots);
                 const bool active_slot = k < N_SLOTS;
                 const float4 gk = grad_source(primitive_idx, k, slot, active_slot);
                 float4 pc = load_shN_param_slot(value_q16, value_f16, param_u16, param_h, param4,
@@ -956,7 +961,7 @@ namespace fast_lfs::rasterization::kernels {
                 }
                 if (apply_step && active_slot && !defer_value_write) {
                     if (value_f16) {
-                        const uint base = slot * 4u;
+                        const size_t base = slot * 4u;
                         param_h[base + 0] = __float2half(pc.x);
                         param_h[base + 1] = __float2half(pc.y);
                         param_h[base + 2] = __float2half(pc.z);
@@ -1014,7 +1019,7 @@ namespace fast_lfs::rasterization::kernels {
             for (uint k = 0; k < 12u; ++k) {
                 if (k >= sh_layout_slots)
                     break;
-                const uint slot = shAt(primitive_idx, k, sh_layout_slots);
+                const size_t slot = shAtF4(primitive_idx, k, sh_layout_slots);
                 const bool active_slot = k < N_SLOTS;
                 const float4 gk = grad_source(primitive_idx, k, slot, active_slot);
                 float4 pc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1061,7 +1066,7 @@ namespace fast_lfs::rasterization::kernels {
                 }
                 if (defer_value_write && apply_step && active_slot && !value_q16) {
                     if (value_f16) {
-                        const uint base = slot * 4u;
+                        const size_t base = slot * 4u;
                         param_h[base + 0] = __float2half(pc.x);
                         param_h[base + 1] = __float2half(pc.y);
                         param_h[base + 2] = __float2half(pc.z);
@@ -1097,6 +1102,19 @@ namespace fast_lfs::rasterization::kernels {
         const bool compute_sh_grads,
         const uint colour_reg_mask = 7u) {
         const FusedAdamParam& p = fused_adam.shN;
+        if (p.gradient_out != nullptr) {
+            if (primitive_idx < static_cast<uint>(p.n_primitives)) {
+                constexpr uint n_slots = (ACTIVE_SH_BASES > 9) ? 12u : (ACTIVE_SH_BASES > 4) ? 6u
+                                                                                             : 3u;
+                const ShNGradFromColor<ACTIVE_SH_BASES> source(mean3d, cam_position, grad_color, compute_sh_grads);
+                auto* out = reinterpret_cast<float4*>(p.gradient_out);
+                for (uint k = 0; k < sh_layout_slots; ++k) {
+                    const size_t slot = shAtF4(primitive_idx, k, sh_layout_slots);
+                    out[slot] += source(primitive_idx, k, slot, k < n_slots);
+                }
+            }
+            return;
+        }
         if (p.joint_bits == 8) {
             apply_shN_grads_packed_joint<ACTIVE_SH_BASES, SEPT_REGULARIZERS>(
                 fused_adam, primitive_idx, sh_layout_slots,

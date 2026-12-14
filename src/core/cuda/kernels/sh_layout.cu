@@ -5,6 +5,7 @@
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
+#include "core/sh_value_codec.cuh"
 #include <cuda_runtime.h>
 #include <limits>
 #include <stdexcept>
@@ -13,15 +14,7 @@ namespace lfs::core {
 
     namespace {
 
-        // Float4 slot index in the swizzled buffer for primitive p, float4 slot k.
-        __device__ __forceinline__ std::uint32_t shAt_device(
-            std::uint32_t p,
-            std::uint32_t k,
-            std::uint32_t slots_per_primitive) {
-            const std::uint32_t block = p / kShReorderSize;
-            const std::uint32_t lane = p % kShReorderSize;
-            return block * (slots_per_primitive * kShReorderSize) + k * kShReorderSize + lane;
-        }
+        using sh_value::shAtF4;
 
         // Packing: read 4 consecutive floats from the 45-float canonical block (c0..c14, 15
         // float3) at `float_start_offset`. Out-of-range slots (offsets 45..47) read as zero.
@@ -73,14 +66,16 @@ namespace lfs::core {
 
             const bool valid_primitive = p < n_primitives;
             const std::uint32_t active_floats = valid_primitive ? active_coeffs_rest * 3u : 0u;
-            const float* canonical_row = valid_primitive ? src + p * active_coeffs_rest * 3u : nullptr;
+            // 64-bit row start: p * 45 passes 2^32 at 95.4M primitives (SH degree 3).
+            const float* canonical_row =
+                valid_primitive ? src + static_cast<std::size_t>(p) * (active_coeffs_rest * 3u) : nullptr;
 
             for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
                 float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 if (valid_primitive) {
                     v = read_pack4(canonical_row, k * 4u, active_floats);
                 }
-                dst[shAt_device(p, k, slots_per_primitive)] = v;
+                dst[shAtF4(p, k, slots_per_primitive)] = v;
             }
         }
 
@@ -95,13 +90,14 @@ namespace lfs::core {
                 return;
 
             const std::uint32_t active_floats = active_coeffs_rest * 3u;
-            float* canonical_row = dst + p * active_floats;
+            // 64-bit row start: p * 45 passes 2^32 at 95.4M primitives (SH degree 3).
+            float* canonical_row = dst + static_cast<std::size_t>(p) * active_floats;
 
             for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
                 const std::uint32_t start_off = k * 4u;
                 if (start_off >= active_floats)
                     break;
-                const float4 v = src[shAt_device(p, k, slots_per_primitive)];
+                const float4 v = src[shAtF4(p, k, slots_per_primitive)];
                 write_unpack4(canonical_row, start_off, active_floats, v);
             }
         }
@@ -131,7 +127,7 @@ namespace lfs::core {
             const auto slot = row_offset / 4u;
             const auto component = row_offset % 4u;
             const float4 packed =
-                src[shAt_device(
+                src[shAtF4(
                     primitive, slot,
                     slots_per_primitive)];
             const float values[4] = {
@@ -151,7 +147,7 @@ namespace lfs::core {
             const std::uint32_t p = static_cast<std::uint32_t>(indices[i]);
             const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
-                buffer[shAt_device(p, k, slots_per_primitive)] = zero;
+                buffer[shAtF4(p, k, slots_per_primitive)] = zero;
             }
         }
 
@@ -169,7 +165,7 @@ namespace lfs::core {
             const std::uint32_t src_p = static_cast<std::uint32_t>(src_indices[i]);
             const std::uint32_t dst_p = dst_offset + i;
             for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
-                dst[shAt_device(dst_p, k, slots_per_primitive)] = src[shAt_device(src_p, k, slots_per_primitive)];
+                dst[shAtF4(dst_p, k, slots_per_primitive)] = src[shAtF4(src_p, k, slots_per_primitive)];
             }
         }
 
@@ -188,8 +184,8 @@ namespace lfs::core {
             const std::uint32_t dst_p = dst_offset + i;
             const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             for (std::uint32_t k = 0; k < dst_slots_per_primitive; ++k) {
-                dst[shAt_device(dst_p, k, dst_slots_per_primitive)] =
-                    k < src_slots_per_primitive ? src[shAt_device(src_p, k, src_slots_per_primitive)] : zero;
+                dst[shAtF4(dst_p, k, dst_slots_per_primitive)] =
+                    k < src_slots_per_primitive ? src[shAtF4(src_p, k, src_slots_per_primitive)] : zero;
             }
         }
 
@@ -207,12 +203,13 @@ namespace lfs::core {
 
             const std::uint32_t src_p = static_cast<std::uint32_t>(src_indices[i]);
             const std::uint32_t active_floats = active_coeffs_rest * 3u;
-            float* dst_row = dst_linear + i * active_floats;
+            // 64-bit row start: i * 45 passes 2^32 at 95.4M rows in one call (SH degree 3).
+            float* dst_row = dst_linear + static_cast<std::size_t>(i) * active_floats;
             for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
                 const std::uint32_t start_off = k * 4u;
                 if (start_off >= active_floats)
                     break;
-                const float4 v = src[shAt_device(src_p, k, slots_per_primitive)];
+                const float4 v = src[shAtF4(src_p, k, slots_per_primitive)];
                 write_unpack4(dst_row, start_off, active_floats, v);
             }
         }
@@ -229,9 +226,10 @@ namespace lfs::core {
                 return;
             const std::uint32_t dst_p = dst_offset + i;
             const std::uint32_t active_floats = active_coeffs_rest * 3u;
-            const float* canonical_row = src_linear + i * active_floats;
+            // 64-bit row start: i * 45 passes 2^32 at 95.4M rows in one call (SH degree 3).
+            const float* canonical_row = src_linear + static_cast<std::size_t>(i) * active_floats;
             for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
-                dst[shAt_device(dst_p, k, slots_per_primitive)] = read_pack4(canonical_row, k * 4u, active_floats);
+                dst[shAtF4(dst_p, k, slots_per_primitive)] = read_pack4(canonical_row, k * 4u, active_floats);
             }
         }
 
@@ -247,9 +245,10 @@ namespace lfs::core {
                 return;
             const std::uint32_t dst_p = static_cast<std::uint32_t>(dst_indices[i]);
             const std::uint32_t active_floats = active_coeffs_rest * 3u;
-            const float* canonical_row = src_linear + i * active_floats;
+            // 64-bit row start: i * 45 passes 2^32 at 95.4M rows in one call (SH degree 3).
+            const float* canonical_row = src_linear + static_cast<std::size_t>(i) * active_floats;
             for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
-                dst[shAt_device(dst_p, k, slots_per_primitive)] = read_pack4(canonical_row, k * 4u, active_floats);
+                dst[shAtF4(dst_p, k, slots_per_primitive)] = read_pack4(canonical_row, k * 4u, active_floats);
             }
         }
 

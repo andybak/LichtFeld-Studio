@@ -15,6 +15,7 @@
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/checkpoint.hpp"
+#include "training/components/popspa_controller.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/project_snapshot_chapters.hpp"
 #include "training/strategies/mcmc.hpp"
@@ -68,6 +69,37 @@ namespace {
         ASSERT_TRUE(mapped);
         EXPECT_TRUE(std::ranges::equal(
             mapped->subspan(OFFSET, source.size()), source));
+    }
+
+    // macOS fails a single pwrite of more than INT_MAX bytes with EINVAL, so
+    // the spool has to split such writes itself.
+    TEST(TrainingSnapshotStorage,
+         FileBackedSpoolTakesOneWriteOfMoreThanTwoGiB) {
+        constexpr std::size_t BYTES = 2048ull * MIB + 8192;
+        std::error_code space_error;
+        const auto space = std::filesystem::space(
+            std::filesystem::temp_directory_path(), space_error);
+        if (space_error || space.available < 2 * BYTES) {
+            GTEST_SKIP() << "needs " << 2 * BYTES
+                         << " bytes of free disk space";
+        }
+        lfs::training::TrainingSnapshotBytes storage(BYTES, true);
+        ASSERT_TRUE(storage.file_backed());
+        constexpr std::size_t marks[] = {
+            0, 2048ull * MIB, BYTES - 1};
+        std::vector<std::byte> source(BYTES);
+        for (const auto at : marks) {
+            source[at] = std::byte{0x5a};
+        }
+        storage.write_at(0, source);
+        const auto mapped = storage.mapped_data();
+        ASSERT_TRUE(mapped);
+        ASSERT_EQ(mapped->size(), BYTES);
+        for (const auto at : marks) {
+            EXPECT_EQ((*mapped)[at], std::byte{0x5a})
+                << "offset " << at;
+        }
+        EXPECT_EQ((*mapped)[1024ull * MIB], std::byte{0});
     }
 #endif
 
@@ -239,6 +271,20 @@ namespace {
         std::optional<std::string> previous_;
     };
 
+    // Pins both host-memory readings of the snapshot gate. Its autosave reserve
+    // is a fifth of the total, so pinning only the available memory left these
+    // captures depending on the host's RAM: 64 GiB available fails above 320 GiB.
+    class PinnedHostMemory {
+    public:
+        explicit PinnedHostMemory(const std::uint64_t bytes)
+            : total_("LFS_TRAINING_SNAPSHOT_HOST_MEMORY_TOTAL_BYTES", std::to_string(bytes)),
+              available_("LFS_TRAINING_SNAPSHOT_HOST_MEMORY_AVAILABLE_BYTES", std::to_string(bytes)) {}
+
+    private:
+        ScopedEnvironmentVariable total_;
+        ScopedEnvironmentVariable available_;
+    };
+
     TEST(TrainingSnapshotSerializationTest, WritesDeterministicHeaderAndReadsLegacyPadding) {
         using namespace lfs::core;
         const auto tensor = Tensor::from_vector({1.f, 2.f, 3.f}, {3}, Device::CPU);
@@ -300,7 +346,7 @@ namespace {
 
         std::ostringstream reference_stream(std::ios::binary | std::ios::out);
         const auto reference = lfs::training::serialize_checkpoint(
-            reference_stream, 500, strategy, params, nullptr, nullptr, nullptr, nullptr);
+            reference_stream, 500, strategy, params, nullptr, nullptr, nullptr);
         ASSERT_TRUE(reference.has_value())
             << lfs::format_for_developer(reference.error());
 
@@ -355,7 +401,7 @@ namespace {
 
         std::ostringstream reference_stream(std::ios::binary | std::ios::out);
         const auto reference = lfs::training::serialize_checkpoint(
-            reference_stream, 500, strategy, params, nullptr, nullptr, nullptr, nullptr);
+            reference_stream, 500, strategy, params, nullptr, nullptr, nullptr);
         ASSERT_TRUE(reference.has_value())
             << lfs::format_for_developer(reference.error());
 
@@ -380,10 +426,9 @@ namespace {
         ASSERT_TRUE(service.initialize(request));
 
         std::uint64_t requested_bytes = 0;
-        request.release_host_memory = [&](const std::uint64_t bytes) -> std::uint64_t {
+        request.release_host_memory = [&](const std::uint64_t bytes) {
             requested_bytes = bytes;
             available_memory.set(std::to_string(checkpoint_bytes + 4 * GIB));
-            return bytes;
         };
         auto released_autosave = service.prepare(request);
         ASSERT_TRUE(released_autosave.has_value())
@@ -391,11 +436,16 @@ namespace {
         EXPECT_EQ(requested_bytes, 3 * GIB);
 
         available_memory.set(std::to_string(checkpoint_bytes + GIB));
-        request.release_host_memory = [](std::uint64_t) -> std::uint64_t { return 0; };
+        request.release_host_memory = [](std::uint64_t) {};
         auto deferred_autosave = service.prepare(request);
         ASSERT_FALSE(deferred_autosave.has_value());
         EXPECT_NE(lfs::format_for_developer(deferred_autosave.error()).find("deferred"),
                   std::string::npos);
+        EXPECT_TRUE(deferred_autosave.error().user_message().starts_with(
+            "Not enough free RAM to save the project: the save copies the "))
+            << deferred_autosave.error().user_message();
+        EXPECT_NE(deferred_autosave.error().user_message().find("4.0 GiB free"), std::string::npos)
+            << deferred_autosave.error().user_message();
     }
 
 #if defined(__APPLE__)
@@ -455,9 +505,7 @@ namespace {
 
     TEST_F(TrainingSnapshotServiceTest,
            CapturesByteExactLfkpAndOwnsPostResumeBytes) {
-        const ScopedEnvironmentVariable pinned_host_memory(
-            "LFS_TRAINING_SNAPSHOT_HOST_MEMORY_AVAILABLE_BYTES",
-            std::to_string(64ull * 1024 * 1024 * 1024));
+        const PinnedHostMemory host_memory(64ull * 1024 * 1024 * 1024);
 
         constexpr std::size_t GAUSSIAN_COUNT = 8192;
         constexpr int SAVED_ITERATION = 137;
@@ -506,7 +554,7 @@ namespace {
             lfs::training::serialize_checkpoint(
                 reference_stream, SAVED_ITERATION,
                 strategy, params, nullptr, nullptr,
-                nullptr, nullptr);
+                nullptr);
         ASSERT_TRUE(reference_result.has_value())
             << lfs::format_for_developer(
                    reference_result.error());
@@ -668,7 +716,7 @@ namespace {
                 captured_stream,
                 captured->checkpoint_bytes->size(),
                 target_strategy, loaded_params,
-                nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr,
                 {}, "snapshot-service test CKPT");
         ASSERT_TRUE(loaded.has_value())
             << loaded.error();
@@ -701,9 +749,7 @@ namespace {
 
     TEST_F(TrainingSnapshotServiceTest,
            RecyclesRetiredMetalStagingWithoutRevivingWeakOwners) {
-        const ScopedEnvironmentVariable available_memory(
-            "LFS_TRAINING_SNAPSHOT_HOST_MEMORY_AVAILABLE_BYTES",
-            std::to_string(64ull * 1024 * MIB));
+        const PinnedHostMemory host_memory(64ull * 1024 * MIB);
         auto params = make_snapshot_test_params(129);
         auto model = make_snapshot_test_splat(129);
         lfs::training::MCMC strategy(*model);
@@ -711,7 +757,7 @@ namespace {
         auto service = std::make_unique<lfs::training::TrainingSnapshotService>(
             lfs::training::TrainingSnapshotServiceConfig{
                 .ring_slots = 3,
-                .band_bytes = 4096,
+                .band_bytes = 64 * 1024,
                 .calibration_bytes = 64,
                 .calibration_iterations = 4,
             });
@@ -757,12 +803,20 @@ namespace {
         };
         auto first = capture(100, 1.25f);
         ASSERT_TRUE(first);
+        // The pool retains at most ring_slots * band_bytes. Verify that the
+        // snapshot is eligible instead of relying on the heap to reuse an address.
+        ASSERT_LE(first->checkpoint_bytes->size(), 3u * 64u * 1024u);
         const auto* retired_address = first->checkpoint_bytes->data();
         std::weak_ptr<const lfs::training::TrainingSnapshotBytes> retired = first->checkpoint_bytes;
-        first.reset();
         const auto cleanup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        while (!retired.expired() && std::chrono::steady_clock::now() < cleanup_deadline)
+        // Weak expiration can be observed before another thread finishes the
+        // custom deleter that returns storage to the pool. Wait for the drain
+        // workers to release their owners, then retire synchronously here.
+        while (first->checkpoint_bytes.use_count() > 1 &&
+               std::chrono::steady_clock::now() < cleanup_deadline)
             std::this_thread::yield();
+        ASSERT_EQ(first->checkpoint_bytes.use_count(), 1);
+        first.reset();
         ASSERT_TRUE(retired.expired());
         auto second = capture(101, 2.25f);
         ASSERT_TRUE(second);
@@ -791,9 +845,7 @@ namespace {
                 lfs::training::sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt);
             }
         } quant_guard;
-        const ScopedEnvironmentVariable available_memory(
-            "LFS_TRAINING_SNAPSHOT_HOST_MEMORY_AVAILABLE_BYTES",
-            std::to_string(64ull * 1024 * MIB));
+        const PinnedHostMemory host_memory(64ull * 1024 * MIB);
         constexpr std::size_t count = 4099;
         auto params = make_snapshot_test_params(count, 3);
         auto model = make_snapshot_test_splat(count, 3);
@@ -904,7 +956,7 @@ namespace {
             lfs::training::serialize_checkpoint(
                 reference_stream, SAVED_ITERATION,
                 strategy, params, nullptr, nullptr,
-                nullptr, nullptr);
+                nullptr);
         ASSERT_TRUE(reference_result.has_value())
             << lfs::format_for_developer(
                    reference_result.error());
@@ -976,9 +1028,7 @@ namespace {
 
     TEST_F(TrainingSnapshotServiceTest,
            CpuChaptersCaptureExactSaveIterationInsideSafePoint) {
-        const ScopedEnvironmentVariable pinned_host_memory(
-            "LFS_TRAINING_SNAPSHOT_HOST_MEMORY_AVAILABLE_BYTES",
-            std::to_string(64ull * 1024 * 1024 * 1024));
+        const PinnedHostMemory host_memory(64ull * 1024 * 1024 * 1024);
 
         constexpr std::size_t GAUSSIAN_COUNT = 4096;
         constexpr int SAVED_ITERATION = 6;
@@ -1192,9 +1242,7 @@ namespace {
 
     TEST_F(TrainingSnapshotServiceTest,
            CapturesRepresentativeSceneValuesInSafePoint) {
-        const ScopedEnvironmentVariable pinned_host_memory(
-            "LFS_TRAINING_SNAPSHOT_HOST_MEMORY_AVAILABLE_BYTES",
-            std::to_string(64ull * 1024 * 1024 * 1024));
+        const PinnedHostMemory host_memory(64ull * 1024 * 1024 * 1024);
 
         constexpr std::size_t GAUSSIAN_COUNT =
             1'300'000;
@@ -1341,6 +1389,52 @@ namespace {
             metrics.regression_percent, 9.0, 1e-12);
         EXPECT_TRUE(metrics.gate_evaluated);
         EXPECT_TRUE(metrics.within_gate);
+    }
+
+    TEST_F(TrainingSnapshotServiceTest, POPSpaControllerAndDedicatedAdamUseSnapshotStaging) {
+        const PinnedHostMemory host_memory(64ull * 1024 * 1024 * 1024);
+        auto model = make_snapshot_test_splat(4);
+        auto params = make_snapshot_test_params(4);
+        auto& p = params.optimization;
+        p.enable_sparsity = true;
+        p.popspa_target_count = 4;
+        p.popspa_first_prune_count = 4;
+        lfs::training::MCMC strategy(*model);
+        lfs::training::POPSpaController controller;
+        lfs::training::POPSpaController::Config config;
+        config.target_count = 4;
+        config.first_prune_count = 4;
+        ASSERT_TRUE(controller.initialize(config, model->opacity_raw(), 2).has_value());
+        lfs::training::AdamConfig adam_config;
+        adam_config.param_lrs = {{"means", p.popspa_means_lr}, {"scaling", p.popspa_scales_lr}, {"rotation", p.popspa_quaternions_lr}, {"opacity", p.popspa_opacities_lr}, {"sh0", p.popspa_sh0_lr}, {"shN", p.popspa_shn_lr}};
+        lfs::training::AdamOptimizer optimizer(*model, adam_config);
+        optimizer.allocate_gradients();
+        const int iteration = static_cast<int>(p.iterations);
+        std::ostringstream reference(std::ios::binary);
+        ASSERT_TRUE(lfs::training::serialize_checkpoint(reference, iteration, strategy, params,
+                                                        nullptr, nullptr, nullptr, &controller, &optimizer)
+                        .has_value());
+        const auto bytes = reference.str();
+        lfs::training::TrainingSnapshotService service({.ring_slots = 2, .band_bytes = 64 * 1024, .calibration_bytes = 64, .calibration_iterations = 1});
+        const lfs::training::TrainingSnapshotCaptureRequest request{
+            .iteration = iteration,
+            .strategy = strategy,
+            .params = params,
+            .popspa_controller = &controller,
+            .popspa_optimizer = &optimizer};
+        ASSERT_TRUE(service.initialize(request).has_value());
+        auto prepared = service.prepare(request);
+        ASSERT_TRUE(prepared.has_value()) << lfs::format_for_developer(prepared.error());
+        EXPECT_EQ(prepared->checkpoint_bytes(), bytes.size());
+        auto pending = service.capture(std::move(*prepared), request);
+        ASSERT_TRUE(pending.has_value()) << lfs::format_for_developer(pending.error());
+        model->opacity_raw().fill_(3.0f);
+        ASSERT_TRUE(controller.finish_score_view().has_value());
+        auto captured = pending->wait();
+        ASSERT_TRUE(captured.has_value()) << lfs::format_for_developer(captured.error());
+        ASSERT_EQ(captured->checkpoint_bytes->size(), bytes.size());
+        EXPECT_EQ(std::memcmp(captured->checkpoint_bytes->data(), bytes.data(), bytes.size()), 0);
+        EXPECT_TRUE(captured->metrics.consistency_proven);
     }
 
 } // namespace

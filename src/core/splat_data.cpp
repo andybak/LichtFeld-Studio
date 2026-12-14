@@ -32,6 +32,7 @@
 #include <format>
 #include <ios>
 #include <limits>
+#include <stdexcept>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 #include <vector>
@@ -587,6 +588,8 @@ namespace {
             Tensor grown = Tensor::zeros_direct(TensorShape({need}), need_cap, Device::GPU,
                                                 DataType::Float16);
             if (shN.numel() > 0) {
+                // The copy runs on the grown buffer's home stream, after its zero fill
+                // there, once that stream has waited for the old buffer's writers.
                 const size_t copy_n = std::min(static_cast<size_t>(shN.numel()), need);
                 grown.slice(0, 0, copy_n).copy_from(shN.slice(0, 0, copy_n));
             }
@@ -739,6 +742,17 @@ namespace lfs::core {
         copy._deleted_count.store(_deleted_count.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
         return copy;
+    }
+
+    SplatData::DensificationRows SplatData::densification_rows(const size_t n) {
+        auto& info = _densification_info;
+        if (!info.is_valid() || info.numel() == 0 || info.dtype() != DataType::Float32 || n == 0)
+            return {};
+        if (info.ndim() == 2 && info.shape()[0] >= 2 && info.shape()[1] >= n)
+            return {info.ptr<float>(), info.ptr<float>() + info.shape()[1]};
+        if (info.ndim() == 1 && info.shape()[0] >= n)
+            return {nullptr, info.ptr<float>()};
+        return {};
     }
 
     SplatData SplatData::clone() const {
@@ -1033,6 +1047,57 @@ namespace lfs::core {
                  {.source_format = sh_storage_format(values, bounds), .destination_format = ShFormat::Canonical, .source_rows = n, .destination_rows = n, .count = n, .source_rest = uint32_t(k), .destination_rest = uint32_t(k)},
                  nullptr, shN_value_quantized() ? &bounds : nullptr);
         return out;
+    }
+
+    Tensor SplatData::shN_canonical_cpu_rows(const Tensor& row_indices) const {
+        return shN_canonical_cpu_rows(row_indices, get_max_sh_degree());
+    }
+
+    Tensor SplatData::shN_canonical_cpu_rows(const Tensor& row_indices, const int degree) const {
+        if (!row_indices.is_valid() || row_indices.device() != Device::CPU || row_indices.ndim() != 1 ||
+            (row_indices.dtype() != DataType::Int32 && row_indices.dtype() != DataType::Int64)) {
+            throw std::invalid_argument("SH rows must be a rank-1 CPU integer tensor");
+        }
+        if (degree < 0 || degree > get_max_sh_degree() || degree > MAX_SUPPORTED_SH_DEGREE) {
+            throw std::invalid_argument("SH degree is outside the model's supported range");
+        }
+        // Own the indices before validation and asynchronous device transfer.
+        const auto indices = row_indices.to(DataType::Int64).contiguous().clone();
+        const auto* rows = indices.ptr<int64_t>();
+        const size_t selected = indices.numel();
+        const size_t n = size();
+        for (size_t i = 0; i < selected; ++i) {
+            if (rows[i] < 0 || static_cast<uint64_t>(rows[i]) >= n)
+                throw std::out_of_range("SH row index is outside the model");
+        }
+        const auto k = sh_rest_coefficients_for_degree(degree);
+        if (selected == 0 || k == 0)
+            return Tensor::empty_pageable_host({selected, k, SH_CHANNELS}, DataType::Float32);
+
+        const auto layout = static_cast<uint32_t>(max_sh_coeffs_rest());
+        const bool quantized = shN_value_quantized();
+        if (!_shN.is_valid() || _shN.numel() == 0 ||
+            (_shN.dtype() != DataType::Float32 && _shN.dtype() != DataType::Float16) ||
+            (quantized && (!_shN_value_bounds.is_valid() || _shN_value_bounds.dtype() != DataType::Float32 ||
+                           _shN_value_bounds.device() != _shN.device() ||
+                           _shN_value_bounds.numel() < ((n + 255u) / 256u) * 2u))) {
+            throw std::invalid_argument("SH rows require complete resident storage");
+        }
+        // Gather-decode only the selected rows where the SH lives, then copy
+        // just those rows to the host.
+        const Tensor device_rows = indices.to(_shN.device());
+        Tensor out = Tensor::empty({selected, k, SH_CHANNELS}, _shN.device(), DataType::Float32);
+        sh_codec(_shN, out,
+                 {.source_format = sh_storage_format(_shN, _shN_value_bounds),
+                  .destination_format = ShFormat::Canonical,
+                  .source_rows = n,
+                  .destination_rows = selected,
+                  .count = selected,
+                  .source_rest = layout,
+                  .destination_rest = static_cast<uint32_t>(k),
+                  .match_cpu_rounding = true},
+                 &device_rows, quantized ? &_shN_value_bounds : nullptr);
+        return out.device() == Device::CPU ? out : out.to_pageable_host();
     }
 
     Tensor SplatData::shN_ply_rest_cpu() const {
@@ -1353,16 +1418,15 @@ namespace lfs::core {
         if (!_deleted.is_valid()) {
             return size();
         }
-        return size() - static_cast<unsigned long>(_deleted.sum_scalar());
+        // An exact count: a float sum is exact only to 2^24.
+        return size() - static_cast<unsigned long>(_deleted.count_nonzero());
     }
 
     void SplatData::refresh_deleted_count() {
-        // sum_scalar() reduces + syncs, so this must run on the thread that owns the
+        // count_nonzero() reduces + syncs, so this must run on the thread that owns the
         // mask (the trainer), never the render thread. Re-deriving from the live mask
         // each call keeps the cache correct regardless of which path mutated _deleted.
-        _deleted_count.store(
-            _deleted.is_valid() ? static_cast<std::size_t>(_deleted.sum_scalar()) : 0,
-            std::memory_order_relaxed);
+        _deleted_count.store(_deleted.is_valid() ? _deleted.count_nonzero() : 0, std::memory_order_relaxed);
     }
 
     Tensor SplatData::soft_delete(const Tensor& mask) {
@@ -1506,7 +1570,7 @@ namespace lfs::core {
         }
 
         const auto keep_mask = _deleted.logical_not();
-        const size_t new_size = static_cast<size_t>(keep_mask.sum_scalar());
+        const size_t new_size = keep_mask.count_nonzero();
 
         // Nothing to delete
         if (new_size == old_size) {
@@ -1993,23 +2057,20 @@ namespace lfs::core {
         }
 
         Tensor loaded_deleted;
+        size_t loaded_deleted_count = 0;
         if (has_deleted) {
             Tensor deleted_host = deleted.device() == Device::CPU ? deleted : deleted.cpu();
             if (!deleted_host.is_contiguous()) {
                 deleted_host = deleted_host.contiguous();
             }
-            bool any_deleted = false;
             if (deleted_host.numel() > 0) {
                 const auto* const bytes =
                     static_cast<const unsigned char*>(deleted_host.data_ptr());
                 for (size_t i = 0, count = deleted_host.numel(); i < count; ++i) {
-                    if (bytes[i] != 0) {
-                        any_deleted = true;
-                        break;
-                    }
+                    loaded_deleted_count += bytes[i] != 0;
                 }
             }
-            if (any_deleted) {
+            if (loaded_deleted_count > 0) {
                 upload_keep_alive.push_back(deleted_host.to(DataType::Bool));
                 loaded_deleted = upload_keep_alive.back().to(Device::GPU, upload_stream);
                 if (!loaded_deleted.is_contiguous()) {
@@ -2047,6 +2108,7 @@ namespace lfs::core {
         _opacity = std::move(loaded_opacity);
         _shN = std::move(loaded_shN);
         _deleted = std::move(loaded_deleted);
+        _deleted_count.store(loaded_deleted_count, std::memory_order_relaxed);
         _densification_info = std::move(loaded_densification);
         _frozen_ranges = std::move(loaded_frozen_ranges);
         _max_sh_degree = max_sh;
@@ -2266,8 +2328,11 @@ namespace lfs::core {
                     shN_canonical.gpu(), result->_shN, n,
                     static_cast<std::size_t>(sh_rest_coefficients_for_degree(max_sh_degree)),
                     static_cast<std::size_t>(sh_rest_coefficients_for_degree(max_sh_degree)));
-            if (deleted.is_valid())
-                result->_deleted = std::move(deleted).to(DataType::Bool).gpu();
+            if (deleted.is_valid()) {
+                auto deleted_bool = std::move(deleted).to(DataType::Bool);
+                result->_deleted_count.store(deleted_bool.count_nonzero(), std::memory_order_relaxed);
+                result->_deleted = std::move(deleted_bool).gpu();
+            }
             if (densification.is_valid() && densification.numel() > 0)
                 result->_densification_info = std::move(densification).gpu();
             result->_frozen_ranges = std::move(frozen_ranges);
@@ -2482,7 +2547,7 @@ namespace lfs::core {
                 } else {
                     auto nn_dist = compute_mean_neighbor_distances(means_).clamp_min(1e-7f);
                     std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};
-                    scaling_.copy_from(nn_dist.sqrt()
+                    scaling_.copy_from(nn_dist
                                            .mul(params.optimization.init_scaling)
                                            .log()
                                            .unsqueeze(-1)
@@ -2514,7 +2579,7 @@ namespace lfs::core {
                 } else {
                     auto nn_dist = compute_mean_neighbor_distances(means_temp).clamp_min(1e-7f);
                     std::vector<int> scale_expand_shape = {static_cast<int>(num_points), 3};
-                    scaling_temp = nn_dist.sqrt()
+                    scaling_temp = nn_dist
                                        .mul(params.optimization.init_scaling)
                                        .log()
                                        .unsqueeze(-1)

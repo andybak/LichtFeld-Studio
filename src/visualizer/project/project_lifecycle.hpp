@@ -7,12 +7,14 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
+#include "core/move_only_function.hpp"
 #include "core/uuid.hpp"
 #include "io/project_document.hpp"
 #include "io/project_recovery.hpp"
 #include "visualizer/core/job_registry.hpp"
 #include "visualizer/visualizer.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -22,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -31,7 +34,13 @@ namespace lfs::training {
 }
 
 namespace lfs::vis {
+    namespace op {
+        struct CameraMaskAssetSnapshot;
+    }
     class VisualizerImpl;
+    class CollisionProjectOpenTest;
+    class PayloadRecaptureTest;
+    class StoredSessionRestoreTest_CompletionPublishesOnViewerThread_Test;
     class VisualizerImplResetTest_AsyncViewerTrainingStartCanBeCanceledBeforeInitialization_Test;
     class VisualizerImplResetTest_AsyncTrainingBindCancelDoesNotStart_Test;
     class VisualizerImplResetTest_AsyncTrainingBoundProjectPropagatesStartRejection_Test;
@@ -64,7 +73,8 @@ namespace lfs::vis {
     class VisualizerImplResetTest_PendingCloseSuppressesBackgroundAutosave_Test;
     class VisualizerImplResetTest_StoppingTrainerBlocksAutosave_Test;
     class VisualizerImplResetTest_IdleMaintenanceKeepsEverySave_Test;
-    class VisualizerImplResetTest_SessionSoftDirtyDoesNotPromptOrArmAutosave_Test;
+    class VisualizerImplResetTest_NavigationVerticalRoundTripPreservesPosesAndGridChoices_Test;
+    class VisualizerImplResetTest_SessionSoftDirtyDoesNotPromptButArmsAutosave_Test;
     class VisualizerImplResetTest_SceneEditStillPromptsAndArmsAutosave_Test;
     class VisualizerImplResetTest_ParametersUnchangedRoundTripStaysClean_Test;
     class VisualizerImplResetTest_ParametersValueChangeIsHardDirty_Test;
@@ -112,6 +122,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_BoundCheckpointIterationCacheSkipsHeaderWhenWarm_Test;
     class VisualizerImplResetTest_ForceExitDiscardDeletesAutosaveSidecarOnTeardown_Test;
     class VisualizerImplResetTest_EmergencyForceExitKeepsAutosaveSidecarOnTeardown_Test;
+    class VisualizerImplResetTest_CleanCloseDeletesAutosaveSidecarOnTeardown_Test;
     class VisualizerImplResetTest_DiscardSwitchDeletesOldProjectAutosaveSidecar_Test;
     class VisualizerImplResetTest_DiscardSamePathReopenSkipsRecoveryPromptAndDeletesSidecar_Test;
     class VisualizerImplResetTest_DirtyRequireCleanSwitchKeepsAutosaveSidecar_Test;
@@ -128,6 +139,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_RecoverThenCleanQuitDoesNotReoffer_Test;
     class VisualizerImplResetTest_RecoverThenDiscardExitRemovesMasterSidecar_Test;
     class VisualizerImplResetTest_RecoverThenCrashStillOffersRecovery_Test;
+    class VisualizerImplResetTest_RecoverThenAutosaveEditsForNextRecovery_Test;
     class VisualizerImplResetTest_StartupOffersScratchRecoveryAsUntitled_Test;
     class VisualizerImplResetTest_StartupSweepsEmptyScratchAndDoesNotOffer_Test;
     class VisualizerImplResetTest_RecoverTempWithSidecarThenDiscardExitLeavesNoTempFiles_Test;
@@ -148,7 +160,12 @@ namespace lfs::vis {
     class VisualizerImplResetTest_ProjectCreateOnDirtyEmitsCreatePath_Test;
     class VisualizerImplResetTest_StartupScansLegacyWorkingTmpDirectory_Test;
     class VisualizerImplResetTest_StartupPruneNeverTouchesProjectLocation_Test;
-    class VisualizerImplResetTest_ScratchDirectoryIsFixedUnderRootRegardlessOfPreferences_Test;
+    class VisualizerImplResetTest_ScratchDirectoryFollowsProjectLocationPreference_Test;
+    class VisualizerImplResetTest_ScratchDirectoryFallsBackToRootWhenProjectLocationUnusable_Test;
+    class VisualizerImplResetTest_StartupRecoveryScansRootAndProjectLocationScratch_Test;
+    class VisualizerImplResetTest_UntitledAutosaveDiskFullToastNamesFolder_Test;
+    class VisualizerImplResetTest_AutosaveDiskFullToastShowsOncePerFailureStreak_Test;
+    class VisualizerImplResetTest_ScratchLocationProbeRunsOffCallingThread_Test;
     class VisualizerImplResetTest_ProjectCreateWhileTrainingPromptsWithCreatePath_Test;
     class VisualizerImplResetTest_RecoveredScratchSaveStillRefusesAndStaysOutOfMru_Test;
 } // namespace lfs::vis
@@ -203,6 +220,7 @@ namespace lfs::vis::project {
 
     class LFS_VIS_API ProjectLifecycle {
     public:
+        friend class lfs::vis::StoredSessionRestoreTest_CompletionPublishesOnViewerThread_Test;
         enum class CloseSaveStatus {
             NotDirty,
             NeedsPrompt,
@@ -259,6 +277,14 @@ namespace lfs::vis::project {
         boundDocument() const noexcept {
             return document_;
         }
+        [[nodiscard]] std::uint64_t documentEpoch() const noexcept {
+            return epoch_.load(std::memory_order_acquire);
+        }
+        [[nodiscard]] std::array<std::uint64_t, 2> documentSceneRevision() const noexcept {
+            return {documentEpoch(), scene_mutation_serial_.load(std::memory_order_acquire)};
+        }
+        void recoverDeferredPayloadsAfterUndo(
+            std::vector<lfs::core::Uuid> node_uuids);
         [[nodiscard]] bool isScratchBoundSession() const;
         [[nodiscard]] bool isBlankProject() const;
         [[nodiscard]] bool isHydrating() const;
@@ -277,6 +303,10 @@ namespace lfs::vis::project {
                    const std::filesystem::path& expected_path = {},
                    std::string expected_project_uuid = {});
         [[nodiscard]] ProjectWritePoll pollWrite();
+        [[nodiscard]] lfs::Result<void> applyCameraMask(const lfs::core::Uuid& camera_uuid, const std::filesystem::path& image, std::shared_ptr<const std::vector<std::byte>> png, int mask_width, int mask_height);
+        [[nodiscard]] lfs::Result<lfs::io::project::ResolvedCameraMask> materializeCameraMask(const lfs::core::Uuid& asset_uuid) const;
+        [[nodiscard]] std::shared_ptr<op::CameraMaskAssetSnapshot> retainCameraMaskAsset(const lfs::core::Uuid& asset_uuid);
+        [[nodiscard]] lfs::Result<ProjectTrainingSource> trainingSource();
         void joinPendingWrite();
         [[nodiscard]] ProjectMenuInfo menuInfo() const;
         [[nodiscard]] lfs::Result<void>
@@ -289,9 +319,13 @@ namespace lfs::vis::project {
             bool defer_recovery_scan = false);
         void runStartupRecoveryScan();
         void markSceneMutation(std::uint32_t mutation_flags);
+        void markSessionChapterCommitted(std::string_view chapter);
         void updateMaintenance();
         void noteProjectFrameRendered(double render_ms);
         [[nodiscard]] bool hasDirtyProject();
+        [[nodiscard]] bool isOpenPending() const noexcept {
+            return pending_collision_open_ != nullptr;
+        }
         [[nodiscard]] lfs::Result<void>
         setReopenLastProject(bool enabled);
         [[nodiscard]] lfs::Result<void>
@@ -315,6 +349,7 @@ namespace lfs::vis::project {
         closeSaveError() const;
         void markApplicationClosePending();
         void markCloseDiscardRequested();
+        [[nodiscard]] bool isApplicationClosePending() const;
         void setSuppressTrainingAdoption(bool suppress);
         void bindTrainerSnapshotTarget(
             std::optional<std::filesystem::path> destination =
@@ -365,6 +400,7 @@ namespace lfs::vis::project {
             std::string* error_message = nullptr);
 
     private:
+        friend class lfs::vis::CollisionProjectOpenTest;
         friend class lfs::vis::VisualizerImplResetTest_ActiveProjectPreviewWritePreservesEditsAndQueuesSave_Test;
         friend class lfs::vis::VisualizerImplResetTest_AsyncTrainingBindReturnsBeforeSlowWriteAndCoalescesStarts_Test;
         friend class lfs::vis::VisualizerImplResetTest_AsyncTrainingBindFailureDoesNotStart_Test;
@@ -382,6 +418,7 @@ namespace lfs::vis::project {
         friend class lfs::vis::VisualizerImplResetTest_AutosaveStartsAfterFirstSaveAsWithoutReopen_Test;
         friend class lfs::vis::VisualizerImplResetTest_SaveAsSettlesCompletedSidecarAutosave_Test;
         friend class lfs::vis::VisualizerImplResetTest_AsyncCaptureKeepsNewerSceneDirty_Test;
+        friend class lfs::vis::PayloadRecaptureTest;
         friend class lfs::vis::VisualizerImplResetTest_AutosaveSkipsWhileManualProjectWriteJobIsRunning_Test;
         friend class lfs::vis::VisualizerImplResetTest_RecoveryDeclineKeepsSidecarSuppressesRepeatAndExplicitSaveDeletesIt_Test;
         friend class lfs::vis::VisualizerImplResetTest_NewProjectClearsRecoveryPromptPendingSoNextOpenProceeds_Test;
@@ -397,7 +434,8 @@ namespace lfs::vis::project {
         friend class lfs::vis::VisualizerImplResetTest_PendingCloseSuppressesBackgroundAutosave_Test;
         friend class lfs::vis::VisualizerImplResetTest_StoppingTrainerBlocksAutosave_Test;
         friend class lfs::vis::VisualizerImplResetTest_IdleMaintenanceKeepsEverySave_Test;
-        friend class lfs::vis::VisualizerImplResetTest_SessionSoftDirtyDoesNotPromptOrArmAutosave_Test;
+        friend class lfs::vis::VisualizerImplResetTest_NavigationVerticalRoundTripPreservesPosesAndGridChoices_Test;
+        friend class lfs::vis::VisualizerImplResetTest_SessionSoftDirtyDoesNotPromptButArmsAutosave_Test;
         friend class lfs::vis::VisualizerImplResetTest_SceneEditStillPromptsAndArmsAutosave_Test;
         friend class lfs::vis::VisualizerImplResetTest_ParametersUnchangedRoundTripStaysClean_Test;
         friend class lfs::vis::VisualizerImplResetTest_ParametersValueChangeIsHardDirty_Test;
@@ -445,6 +483,7 @@ namespace lfs::vis::project {
         friend class lfs::vis::VisualizerImplResetTest_BoundCheckpointIterationCacheSkipsHeaderWhenWarm_Test;
         friend class lfs::vis::VisualizerImplResetTest_ForceExitDiscardDeletesAutosaveSidecarOnTeardown_Test;
         friend class lfs::vis::VisualizerImplResetTest_EmergencyForceExitKeepsAutosaveSidecarOnTeardown_Test;
+        friend class lfs::vis::VisualizerImplResetTest_CleanCloseDeletesAutosaveSidecarOnTeardown_Test;
         friend class lfs::vis::VisualizerImplResetTest_DiscardSwitchDeletesOldProjectAutosaveSidecar_Test;
         friend class lfs::vis::VisualizerImplResetTest_DiscardSamePathReopenSkipsRecoveryPromptAndDeletesSidecar_Test;
         friend class lfs::vis::VisualizerImplResetTest_DirtyRequireCleanSwitchKeepsAutosaveSidecar_Test;
@@ -461,6 +500,7 @@ namespace lfs::vis::project {
         friend class lfs::vis::VisualizerImplResetTest_RecoverThenCleanQuitDoesNotReoffer_Test;
         friend class lfs::vis::VisualizerImplResetTest_RecoverThenDiscardExitRemovesMasterSidecar_Test;
         friend class lfs::vis::VisualizerImplResetTest_RecoverThenCrashStillOffersRecovery_Test;
+        friend class lfs::vis::VisualizerImplResetTest_RecoverThenAutosaveEditsForNextRecovery_Test;
         friend class lfs::vis::VisualizerImplResetTest_StartupOffersScratchRecoveryAsUntitled_Test;
         friend class lfs::vis::VisualizerImplResetTest_StartupSweepsEmptyScratchAndDoesNotOffer_Test;
         friend class lfs::vis::VisualizerImplResetTest_RecoverTempWithSidecarThenDiscardExitLeavesNoTempFiles_Test;
@@ -481,7 +521,12 @@ namespace lfs::vis::project {
         friend class lfs::vis::VisualizerImplResetTest_ProjectCreateOnDirtyEmitsCreatePath_Test;
         friend class lfs::vis::VisualizerImplResetTest_StartupScansLegacyWorkingTmpDirectory_Test;
         friend class lfs::vis::VisualizerImplResetTest_StartupPruneNeverTouchesProjectLocation_Test;
-        friend class lfs::vis::VisualizerImplResetTest_ScratchDirectoryIsFixedUnderRootRegardlessOfPreferences_Test;
+        friend class lfs::vis::VisualizerImplResetTest_ScratchDirectoryFollowsProjectLocationPreference_Test;
+        friend class lfs::vis::VisualizerImplResetTest_ScratchDirectoryFallsBackToRootWhenProjectLocationUnusable_Test;
+        friend class lfs::vis::VisualizerImplResetTest_StartupRecoveryScansRootAndProjectLocationScratch_Test;
+        friend class lfs::vis::VisualizerImplResetTest_UntitledAutosaveDiskFullToastNamesFolder_Test;
+        friend class lfs::vis::VisualizerImplResetTest_AutosaveDiskFullToastShowsOncePerFailureStreak_Test;
+        friend class lfs::vis::VisualizerImplResetTest_ScratchLocationProbeRunsOffCallingThread_Test;
         friend class lfs::vis::VisualizerImplResetTest_ProjectCreateWhileTrainingPromptsWithCreatePath_Test;
         friend class lfs::vis::VisualizerImplResetTest_RecoveredScratchSaveStillRefusesAndStaysOutOfMru_Test;
         enum class Hydration {
@@ -534,14 +579,14 @@ namespace lfs::vis::project {
 
         struct PendingSplatCapture {
             lfs::core::Uuid uuid;
-            std::uint64_t scene_serial = 0;
+            std::uint64_t payload_serial = 0;
             std::unique_ptr<lfs::io::project::AsyncSplatCapture>
                 capture;
         };
 
         struct CompletedSplatCapture {
             lfs::core::Uuid uuid;
-            std::uint64_t scene_serial = 0;
+            std::uint64_t payload_serial = 0;
             lfs::io::project::SplatChapterPayload payload;
         };
 
@@ -571,9 +616,13 @@ namespace lfs::vis::project {
         scratchAutosaveDirectory() const;
         [[nodiscard]] bool isScratchPath(
             const std::filesystem::path& path) const;
+        [[nodiscard]] std::vector<std::filesystem::path>
+        scratchDirectories() const;
         void freezeTempProjectDirectory();
+        void settleScratchLocationCheck();
         void pruneUnlockedScratchFilesExcept(
             const std::optional<std::filesystem::path>& keep);
+        void joinScratchPrune();
         [[nodiscard]] std::optional<
             lfs::io::project::WriterLockLease>
         snapshotWriterLease(
@@ -593,7 +642,29 @@ namespace lfs::vis::project {
         [[nodiscard]] lfs::Result<void>
         openMaster(
             const std::filesystem::path& path,
-            ProjectSwitchDisposition disposition);
+            ProjectSwitchDisposition disposition,
+            lfs::core::MoveOnlyFunction<lfs::Result<void>()> after_open = {});
+        lfs::Result<void> finishScratchRecovery();
+        struct PreparedOpen;
+        struct PendingCollisionOpen {
+            std::atomic<bool> done{false};
+            lfs::Result<void> result;
+            lfs::core::MoveOnlyFunction<lfs::Result<void>()> install;
+            JobHandle job;
+            std::uint64_t epoch = 0;
+            std::uint64_t scene_serial = 0;
+            std::uint64_t parameter_serial = 0;
+            std::array<std::uint64_t, 2> shader_token{};
+            std::jthread worker;
+        };
+        std::unique_ptr<PendingCollisionOpen> pending_collision_open_;
+        void settleCollisionOpen();
+        lfs::Result<void> commitOpen(PreparedOpen&& prepared);
+        lfs::Result<void> finishRecovered(
+            const std::filesystem::path& master, const std::filesystem::path& sidecar,
+            const std::filesystem::path& temporary, lfs::io::project::RecoverySession session);
+        bool deferCollisionSwitch(lfs::core::MoveOnlyFunction<lfs::Result<void>()>&& retry);
+        [[nodiscard]] bool collisionSwitchPending() const;
         [[nodiscard]] lfs::Result<void>
         openRecovered(
             const std::filesystem::path& master_path,
@@ -633,6 +704,9 @@ namespace lfs::vis::project {
         isTrainingCheckpointStale() const;
         [[nodiscard]] bool
         canFlushFinishedTrainerSnapshot() const;
+        // The loaded dataset's folder: the scene's, else the trainer's; empty
+        // without a dataset.
+        [[nodiscard]] std::filesystem::path loadedDatasetPath() const;
         // Keep these guards before snapshot adoption, without duplicating them
         // in the display reader. nullopt means the document needs further checks.
         [[nodiscard]] std::optional<bool> dirtyProjectPreflight() const;
@@ -703,7 +777,8 @@ namespace lfs::vis::project {
         void stopHydrationThreads(bool cancel_open_job = true);
         void markHydrationFailed(
             std::uint64_t epoch,
-            const std::string& detail);
+            const std::string& detail,
+            std::string user_message = {});
         [[nodiscard]] static std::string
         hydrationName(Hydration state);
 
@@ -718,7 +793,9 @@ namespace lfs::vis::project {
             SceneManager& scene_manager,
             lfs::io::project::ProjectDocument& document,
             const lfs::io::project::ProjectDocumentHydrationReport&
-                report);
+                report,
+            const std::function<void(const std::string&)>&
+                on_failure = {});
         // Returns whether a dataset-only session can build its trainer now.
         bool captureStoredTrainingSession(
             const lfs::io::project::ProjectDocumentHydrationReport&
@@ -733,7 +810,8 @@ namespace lfs::vis::project {
                 retry);
         void armMissingDatasetReload(
             std::filesystem::path missing_path,
-            std::filesystem::path output_path);
+            std::filesystem::path output_path,
+            std::filesystem::path rebase_from);
         void armMissingCheckpointDataset(
             std::filesystem::path missing_path,
             lfs::core::Uuid checkpoint_uuid,
@@ -759,12 +837,24 @@ namespace lfs::vis::project {
         mutable std::mutex settings_mutex_;
         std::filesystem::path settings_path_;
         std::filesystem::path temp_project_directory_;
+        std::filesystem::path root_temp_project_directory_;
+        std::filesystem::path location_temp_project_directory_;
+        struct ScratchLocationCheck {
+            std::atomic<bool> done{false};
+            lfs::Status status;
+        };
+        // Write probe of the project location; runs off the UI thread.
+        std::function<lfs::Status(const std::filesystem::path&)>
+            scratch_location_probe_;
+        std::shared_ptr<ScratchLocationCheck> scratch_location_check_;
         std::filesystem::path legacy_recovery_directory_;
         std::filesystem::path legacy_working_tmp_directory_;
         bool isolated_scratch_storage_ = false;
         bool settings_persistence_enabled_ = true;
         std::atomic<std::uint64_t> epoch_{0};
         std::atomic<std::uint64_t> scene_mutation_serial_{0};
+        // Advances only on MODEL_CHANGED, the mutations that alter payload bytes.
+        std::atomic<std::uint64_t> payload_mutation_serial_{0};
         std::uint64_t active_restore_ticket_ = 0;
         std::atomic<std::uint64_t>
             selection_mutation_serial_{0};
@@ -797,6 +887,7 @@ namespace lfs::vis::project {
         bool autosave_quiesce_logged_ = false;
         std::uint64_t autosave_sequence_ = 0;
         bool autosave_memory_warning_published_ = false;
+        std::optional<std::filesystem::path> autosave_disk_full_destination_;
         std::atomic<bool> pending_training_start_active_{false};
         std::function<lfs::Result<void>()> pending_training_start_;
         std::weak_ptr<lfs::io::project::ProjectDocument> pending_training_document_;
@@ -821,8 +912,10 @@ namespace lfs::vis::project {
         std::mutex pending_splat_capture_mutex_;
         std::vector<CompletedSplatCapture>
             completed_splat_captures_;
+        // payload_mutation_serial_ at each node's last SPLT capture.
         std::unordered_map<lfs::core::Uuid, std::uint64_t>
             captured_splat_serials_;
+        std::array<std::uint64_t, 2> captured_shader_token_{}, project_write_shader_token_{}, last_autosaved_shader_token_{};
         std::uint64_t
             project_write_dirty_epoch_ = 0;
         std::uint64_t
@@ -854,6 +947,8 @@ namespace lfs::vis::project {
             startup_recovery_scan_candidates_;
         std::atomic<bool> startup_recovery_scan_ready_{false};
         std::jthread startup_recovery_scan_thread_;
+        std::atomic<bool> scratch_prune_running_{false};
+        std::jthread scratch_prune_thread_;
         std::uint64_t recovery_prompt_generation_ = 0;
         std::optional<RecoveryCandidate>
             pending_recovery_candidate_;

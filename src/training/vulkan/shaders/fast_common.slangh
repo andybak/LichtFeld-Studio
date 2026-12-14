@@ -1,5 +1,6 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "../../../core/include/core/gpu_address.slangh"
 #include "../../../core/tensor/backend/vulkan/shaders/sh_decode.slangh"
 struct FastPush {
     uint64_t means, scales, rotations, opacities, sh0, sh, view, camera;
@@ -12,6 +13,7 @@ struct FastPush {
     float fx, fy, cx, cy, clipLeft, clipRight, clipTop, clipBottom;
     uint64_t shBounds;
     uint shFormat, padding;
+    uint64_t depthOrder, orderedCounts, contributors;
 };
 void specializeFast(inout FastPush p, uint bits) {
     p.stage = bits & 15;
@@ -32,7 +34,7 @@ struct Projected {
     uint xmin, xmax, ymin, ymax, depthKey;
 };
 Projected projectedAt(FastPush p, uint work) {
-    return ((Ptr<Projected, Access.Read>)p.projected)[work];
+    return elementAt<Projected>(p.projected, work)[0];
 }
 // Closed pixel-center rectangle test, conservative at the contribution boundary.
 bool overlapsSubtile(Projected o, float2 origin) {
@@ -73,16 +75,21 @@ Projected broadcastProjected(Projected o, uint lane, bool depth, bool normal) {
     }
     return result;
 }
-float loadFloat(uint64_t a, uint i) { return ((Ptr<float, Access.Read>)a)[i]; }
-float3 load3(uint64_t a, uint i) { return float3(loadFloat(a, 3 * i), loadFloat(a, 3 * i + 1), loadFloat(a, 3 * i + 2)); }
-void storeFloat(uint64_t a, uint i, float v) { ((Ptr<float, Access.ReadWrite>)a)[i] = v; }
+float loadFloat(uint64_t a, uint i) { return elementAt<float>(a, i)[0]; }
+float3 load3(uint64_t a, uint i) { return loadFloat3(a, i); }
+float4 load4(uint64_t a, uint i) { return elementAt<float4>(a, i)[0]; }
+void storeFloat(uint64_t a, uint i, float v) { elementAt<float>(a, i)[0] = v; }
 void store3(uint64_t a, uint i, float3 v) {
-    storeFloat(a, 3 * i, v.x);
-    storeFloat(a, 3 * i + 1, v.y);
-    storeFloat(a, 3 * i + 2, v.z);
+    Ptr<float, Access.ReadWrite> o = rowAt<float>(a, i, 3);
+    o[0] = v.x;
+    o[1] = v.y;
+    o[2] = v.z;
 }
 uint loadUint(uint64_t a, uint i) { return ((Ptr<uint, Access.Read>)a)[i]; }
 void storeUint(uint64_t a, uint i, uint v) { ((Ptr<uint, Access.ReadWrite>)a)[i] = v; }
+uint instanceTile(FastPush p, uint i) {
+    return p.depthOrder != 0 ? loadUint(p.keys, i) : uint(((Ptr<uint64_t, Access.Read>)p.keys)[i] >> 32);
+}
 // Bit test, immune to fast-math NaN folding.
 bool finiteValue(float x) { return (asuint(x) & 0x7fffffffu) < 0x7f800000u; }
 float minNumber(float a, float b) { return isnan(a) ? b : isnan(b) ? a
@@ -151,4 +158,42 @@ float3 background(FastPush p, uint pixel) {
     uint n = p.width * p.height;
     return p.backgroundImage != 0 ? float3(loadFloat(p.backgroundImage, pixel), loadFloat(p.backgroundImage, n + pixel), loadFloat(p.backgroundImage, 2 * n + pixel)) : p.background != 0 ? load3(p.background, 0)
                                                                                                                                                                                           : float3(0);
+}
+
+// Set on every Fast pipeline when wave32 can be required (dispatch.cpp). The
+// blend then runs as four 32-lane subgroups, each owning an 8x8 quadrant of a
+// 16x16 tile with two vertically adjacent pixels per lane; without it all
+// stages keep the subgroup-size independent layout.
+static const uint kFastQuadrants = 1u << 25;
+uint quadrantRank(uint thread, uint row) {
+    uint warp = thread / 32, lane = thread % 32;
+    return ((warp / 2) * 8 + 2 * (lane / 8) + row) * 16 + (warp % 2) * 8 + lane % 8;
+}
+uint quadrantPixel(FastPush p, uint tile, uint rank) {
+    uint x = (tile % p.gridWidth) * 16 + rank % 16;
+    uint y = (tile / p.gridWidth) * 16 + rank / 16;
+    return x < p.width && y < p.height ? y * p.width + x : 0xffffffffu;
+}
+// Rows are evaluated in base 2, exp(-q) = exp2(-log2(e) q), through these two
+// functions only, so the forward and backward blends accept the same splats.
+// Terms that depend on the pixel column are shared by both rows of a lane.
+struct AlphaColumn {
+    float constant, slope, c, opacity;
+};
+AlphaColumn alphaColumn(Projected o, float dx) {
+    AlphaColumn v;
+    v.constant = ((-0.7213475204444817f * o.a) * dx) * dx;
+    v.slope = (-1.4426950408889634f * o.b) * dx;
+    v.c = -0.7213475204444817f * o.c;
+    v.opacity = o.opacity;
+    return v;
+}
+float columnAlpha(AlphaColumn v, float dy) {
+    return v.opacity * exp2(fma(fma(v.c, dy, v.slope), dy, v.constant));
+}
+// Shared staging is private to a subgroup; make its writes visible before reuse.
+void subgroupBarrier() {
+    spirv_asm {
+        OpControlBarrier Subgroup Subgroup AcquireRelease|WorkgroupMemory;
+    };
 }

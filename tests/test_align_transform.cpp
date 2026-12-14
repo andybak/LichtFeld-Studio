@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/event_bridge/event_bridge.hpp"
-#include "core/event_bus.hpp"
 #include "core/point_cloud.hpp"
 #include "core/services.hpp"
 #include "operation/undo_history.hpp"
@@ -14,6 +13,7 @@
 #endif
 #include "rendering/rendering_manager.hpp"
 #include "rendering/viewport_artifact_service.hpp"
+#include "rendering/viewport_request_builder.hpp"
 #include "scene/scene_manager.hpp"
 #include "screen/screen_service.hpp"
 #include "visualizer/app_store.hpp"
@@ -25,10 +25,170 @@
 #include <gtest/gtest.h>
 #include <limits>
 
+#include "gui/gizmo_manager.hpp"
+#include "gui/ui_context.hpp"
+#include "licht_test_support.hpp"
+#include "tools/align_tool.hpp"
+#include "tools/unified_tool_registry.hpp"
+#include "visualizer/visualizer_impl.hpp"
+#include <cstdlib>
+
+namespace lfs::vis {
+    class AlignDepthIntegrationTest : public ::testing::Test {
+    protected:
+        void SetUp() override {
+            if (const auto* home = std::getenv("LFS_HOME"))
+                old_home_ = home;
+            setHome(temporary_.path.string());
+        }
+        void TearDown() override {
+            setHome(old_home_.value_or(""));
+            lfs::event::EventBridge::instance().clear_all();
+        }
+        static void setHome(const std::string& home) {
+#ifdef _WIN32
+            (void)_putenv_s("LFS_HOME", home.c_str());
+#else
+            if (home.empty())
+                (void)unsetenv("LFS_HOME");
+            else
+                (void)setenv("LFS_HOME", home.c_str(), 1);
+#endif
+        }
+        void initialize(VisualizerImpl& viewer) { viewer.initializeTools(); }
+        static void clearDirty(RenderingManager& manager) { manager.state().dirty_mask_.store(0); }
+        lfs::test::licht::TemporaryDirectory temporary_{"lfs-align-enabled-depth"};
+        std::optional<std::string> old_home_;
+    };
+
+    TEST_F(AlignDepthIntegrationTest, EnabledToolPublishesPickingAndInvalidatesViewport) {
+        ViewerOptions options;
+        options.show_startup_overlay = false;
+        options.project_lifecycle_settings_path = temporary_.path / "lifecycle.json";
+        VisualizerImpl viewer(options);
+        initialize(viewer);
+        auto* rm = viewer.getRenderingManager();
+        auto* sm = viewer.getSceneManager();
+        ASSERT_TRUE(viewer.getAlignTool());
+        gui::GizmoManager gizmos(&viewer);
+        gui::UIContext ui{.viewer = &viewer};
+        Viewport viewport(640, 480);
+        const ViewportRegion region{0, 0, 640, 480};
+        FrameContext frame{.viewport = viewport, .viewport_region = &region, .scene_manager = sm, .settings = {}, .render_size = {640, 480}};
+        int wakes = 0;
+        rm->setWakeCallback([&] { ++wakes; });
+        auto check = [&](const bool enabled, const bool hidden = false) {
+            SCOPED_TRACE(::testing::Message() << "tool=" << UnifiedToolRegistry::instance().getActiveTool()
+                                              << " selected=" << sm->getSelectedNodeName() << " hidden=" << hidden);
+            gizmos.updateToolState(ui, hidden);
+            EXPECT_EQ(viewer.getAlignTool()->isEnabled(), enabled);
+            rm->configureSurfacePicking(frame);
+            EXPECT_EQ(frame.exact_surface_picking, enabled);
+            EXPECT_EQ(buildViewportRenderRequest(frame, {640, 480}).require_exact_depth, enabled);
+        };
+        auto& registry = UnifiedToolRegistry::instance();
+        registry.setActiveTool("builtin.align");
+        check(false); // Active tool, but no selected node.
+        const auto group = sm->addGroupNode("align-target");
+        sm->selectNode(group);
+        clearDirty(*rm);
+        const int before_enable = wakes;
+        check(true);
+        EXPECT_GT(wakes, before_enable);
+        EXPECT_NE(rm->pendingDirtyMask() & DirtyFlag::VIEWPORT, 0u);
+        clearDirty(*rm);
+        const int settled = wakes;
+        check(true);
+        EXPECT_EQ(wakes, settled); // An unchanged tool does not request work.
+        EXPECT_EQ(rm->pendingDirtyMask(), 0u);
+        frame.frame_dirty = DirtyFlag::CAMERA | DirtyFlag::OVERLAY;
+        rm->configureSurfacePicking(frame);
+        EXPECT_FALSE(buildViewportRenderRequest(frame, {640, 480}).require_exact_depth);
+        frame.frame_dirty |= DirtyFlag::VIEWPORT; // Explicit point request during motion.
+        rm->configureSurfacePicking(frame);
+        EXPECT_TRUE(buildViewportRenderRequest(frame, {640, 480}).require_exact_depth);
+        frame.frame_dirty = 0;
+        rm->configureSurfacePicking(frame);
+        EXPECT_TRUE(buildViewportRenderRequest(frame, {640, 480}).require_exact_depth);
+        const auto crop = sm->getScene().addCropBox("crop", sm->getScene().getNode(group)->id);
+        sm->selectNode(crop);
+        registry.setActiveTool("builtin.align");
+        check(false);
+        sm->selectNode(group);
+        registry.setActiveTool("builtin.align");
+        check(true);
+        check(false, true); // Hidden UI disables picking as well.
+        check(true);
+        registry.setActiveTool("builtin.select");
+        check(false);
+        registry.setActiveTool("builtin.align");
+        check(true);
+        sm->clearSelection();
+        check(false);
+        rm->setWakeCallback({});
+    }
+} // namespace lfs::vis
+
 namespace {
 
     [[nodiscard]] glm::vec3 applyRot(const glm::mat4& m, const glm::vec3& v) {
         return glm::mat3(m) * v;
+    }
+
+    TEST(AlignDepth, RequestsExactDepthOutsideFrustumCoverage) {
+        using namespace lfs::vis;
+        struct EventGuard {
+            EventGuard() { clear(); }
+            ~EventGuard() { clear(); }
+            static void clear() {
+                lfs::event::EventBridge::instance().clear_all();
+            }
+        } event_guard;
+        Viewport viewport(640, 480);
+        const ViewportRegion region{0, 0, 640, 480};
+        SceneManager manager;
+        FrameContext ctx{.viewport = viewport,
+                         .viewport_region = &region,
+                         .scene_manager = &manager,
+                         .settings = {},
+                         .render_size = {640, 480}};
+        auto& scene = manager.getScene();
+        const auto volume = collision_test::box({}, glm::ivec3(1), .05f);
+        scene.addCollision("First", volume);
+        scene.addCollision("Second", volume);
+        scene.addGroup("Other");
+        const auto transform = glm::scale(glm::rotate(glm::translate(glm::mat4(1), {3, -2, 5}), .7f, {0, 1, 0}), {-2, 3, .5f});
+        scene.setNodeTransform("First", transform);
+        EXPECT_FLOAT_EQ(ctx.settings.collision_preview_opacity, .4f);
+        for (const auto [name, visible, opacity] : {std::tuple{"First", true, .4f}, {"Other", true, .4f}, {"", true, .4f}, {"Other", false, 0.f}, {"Other", false, .25f}, {"Other", false, 1.f}, {"", true, 1.f}}) {
+            manager.clearSelection();
+            if (*name)
+                manager.selectNode(name);
+            scene.setNodeVisibility("First", visible);
+            ctx.settings.collision_preview_opacity = opacity;
+            ctx.scene_state = manager.buildRenderState({.metadata_only = true});
+            const auto items = buildViewportMeshDrawItems(ctx.scene_state, ctx.settings, {0, 0, 1});
+            ASSERT_EQ(items.size(), visible ? 2 : 1);
+            if (visible)
+                EXPECT_EQ(items[0].model, lfs::rendering::dataWorldTransformToVisualizerWorld(transform));
+            for (const auto& item : items) {
+                EXPECT_EQ(item.collision, volume);
+                EXPECT_FLOAT_EQ(item.collision_opacity, opacity);
+            }
+        }
+        EXPECT_FALSE(buildViewportRenderRequest(ctx, {640, 480}).require_exact_depth);
+        ctx.settings.show_camera_frustums = true;
+        auto request = buildViewportRenderRequest(ctx, {640, 480});
+        EXPECT_TRUE(request.require_exact_depth);
+        ASSERT_FALSE(request.exact_depth_sample_mask.empty());
+        ctx.exact_surface_picking = true;
+        request = buildViewportRenderRequest(ctx, {640, 480});
+        EXPECT_TRUE(request.require_exact_depth);
+        EXPECT_TRUE(request.exact_depth_sample_mask.empty());
+        ctx.settings.show_camera_frustums = false;
+        EXPECT_TRUE(buildViewportRenderRequest(ctx, {640, 480}).require_exact_depth);
+        ctx.exact_surface_picking = false;
+        EXPECT_FALSE(buildViewportRenderRequest(ctx, {640, 480}).require_exact_depth);
     }
 
     TEST(AlignDepth, PointDepthSamplerFollowsPublishedOutput) {
@@ -159,11 +319,11 @@ namespace {
             settings.orthographic = true;
             settings.ortho_scale = 400.0f;
         });
-        EXPECT_FLOAT_EQ(op::alignPanelOrthoScale(renderer, first.value), 100.0f);
-        EXPECT_FLOAT_EQ(op::alignPanelOrthoScale(renderer, second.value), 400.0f);
+        EXPECT_FLOAT_EQ(op::pointPickPanelOrthoScale(renderer, first.value), 100.0f);
+        EXPECT_FLOAT_EQ(op::pointPickPanelOrthoScale(renderer, second.value), 400.0f);
         source.screen().setActiveView(second);
-        EXPECT_FLOAT_EQ(op::alignPanelOrthoScale(renderer, first.value), 100.0f);
-        EXPECT_FLOAT_EQ(op::alignPanelOrthoScale(renderer, renderer.activeViewId()), 400.0f);
+        EXPECT_FLOAT_EQ(op::pointPickPanelOrthoScale(renderer, first.value), 100.0f);
+        EXPECT_FLOAT_EQ(op::pointPickPanelOrthoScale(renderer, renderer.activeViewId()), 400.0f);
     }
 
     TEST(AlignEdgeToWorldX, IdentityUpMapsPositiveZEdgeToPlusX) {
@@ -386,13 +546,37 @@ namespace lfs::vis::op {
             context_.reset();
             manager_.reset();
             lfs::event::EventBridge::instance().clear_all();
-            lfs::core::event::bus().clear_all();
         }
 
-        OperatorResult action(Services::AlignUiAction action) {
-            services().requestAlignUiAction(action);
+        OperatorResult action(PointPickState::UiAction action) {
+            services().alignPointPick().requestUiAction(action);
             OperatorProperties properties;
             return operation_.modal(*context_, properties);
+        }
+
+        OperatorResult send(ModalEvent event) {
+            context_->setModalEvent(event);
+            OperatorProperties properties;
+            return operation_.modal(*context_, properties);
+        }
+
+        OperatorResult mouse(const int action, const glm::dvec2 position, const bool over_gui = false) {
+            return send({.type = ModalEvent::Type::MOUSE_BUTTON,
+                         .over_gui = over_gui,
+                         .data = MouseButtonEvent{.button = operation_.pick_button_, .action = action, .mods = 0, .position = position}});
+        }
+
+        OperatorResult key(const int key) {
+            return send({.type = ModalEvent::Type::KEY, .data = KeyEvent{key, 0, input::ACTION_PRESS, 0}});
+        }
+
+        OperatorResult bound(const input::Action bound_action) {
+            return send({.type = ModalEvent::Type::ACTION, .data = ActionEvent{.action = bound_action}});
+        }
+
+        void selectPoint(const int index) {
+            operation_.selected_point_ = index;
+            operation_.syncPickedPointsToServices();
         }
 
         glm::mat4 transform() const { return manager_->getScene().getNode("target")->transform(); }
@@ -402,6 +586,23 @@ namespace lfs::vis::op {
         AlignPickPointOperator operation_;
     };
 
+    TEST_F(AlignPreviewTest, MousePressPassesThroughAndClickReleaseIsConsumed) {
+        EXPECT_EQ(mouse(input::ACTION_PRESS, {10, 20}), OperatorResult::PASS_THROUGH);
+        EXPECT_EQ(mouse(input::ACTION_RELEASE, {10, 20}), OperatorResult::RUNNING_MODAL);
+        EXPECT_EQ(services().alignPointPick().getPickedPoints().size(), 3u);
+        EXPECT_EQ(mouse(input::ACTION_PRESS, {10, 20}), OperatorResult::PASS_THROUGH);
+        EXPECT_EQ(mouse(input::ACTION_RELEASE, {30, 20}), OperatorResult::PASS_THROUGH);
+    }
+
+    TEST_F(AlignPreviewTest, PreviewAndGuiMousePressesPassThrough) {
+        EXPECT_EQ(mouse(input::ACTION_PRESS, {10, 20}, true), OperatorResult::PASS_THROUGH);
+        action(PointPickState::UiAction::TogglePreview);
+        EXPECT_TRUE(services().getAlignPreviewEnabled());
+        EXPECT_EQ(mouse(input::ACTION_PRESS, {10, 20}), OperatorResult::PASS_THROUGH);
+        EXPECT_EQ(mouse(input::ACTION_RELEASE, {10, 20}), OperatorResult::PASS_THROUGH);
+        EXPECT_EQ(services().alignPointPick().getPickedPoints().size(), 3u);
+    }
+
     TEST_F(AlignPreviewTest, AlignmentChangesNotifyUiOncePerFrame) {
         auto& store = app_store();
         (void)store.store().drain_dirty_into_frame();
@@ -410,13 +611,13 @@ namespace lfs::vis::op {
         const auto generation = store.align_state_generation.get();
 
         // Repeated synchronization of the same triangle must not keep the UI awake.
-        services().setAlignPickedPoints(services().getAlignPickedPoints());
+        services().alignPointPick().setPickedPoints(services().alignPointPick().getPickedPoints());
         services().setAlignPreviewEnabled(services().getAlignPreviewEnabled());
         services().setAlignAxisSnapEnabled(services().getAlignAxisSnapEnabled());
         services().setAlignEdgeToAxisEnabled(services().getAlignEdgeToAxisEnabled());
         EXPECT_EQ(store.align_state_generation.get(), generation);
 
-        services().setAlignPickedPoints({{0, 0, 0}, {1, 0, 0}, {0, 0, 1}});
+        services().alignPointPick().setPickedPoints({{0, 0, 0}, {1, 0, 0}, {0, 0, 1}});
         services().setAlignPreviewEnabled(true);
         services().setAlignAxisSnapEnabled(true);
         services().setAlignEdgeToAxisEnabled(true);
@@ -424,28 +625,28 @@ namespace lfs::vis::op {
         EXPECT_TRUE(store.store().drain_dirty_into_frame());
         EXPECT_EQ(notifications, 1);
 
-        services().clearAlignPickedPoints();
+        services().alignPointPick().clearPickedPoints();
         EXPECT_TRUE(store.store().drain_dirty_into_frame());
         EXPECT_EQ(notifications, 2);
-        services().clearAlignPickedPoints();
+        services().alignPointPick().clearPickedPoints();
         EXPECT_FALSE(store.store().drain_dirty_into_frame());
         EXPECT_EQ(notifications, 2);
     }
 
     TEST_F(AlignPreviewTest, ClearingStatusWithoutPickedPointsNotifiesUi) {
-        services().clearAlignPickedPoints();
-        services().setAlignStatusMessage("No surface at the selected point", 5.0);
+        services().alignPointPick().clearPickedPoints();
+        services().alignPointPick().setStatusMessage("No surface at the selected point", 5.0);
         auto& store = app_store();
         (void)store.store().drain_dirty_into_frame();
         const auto generation = store.align_state_generation.get();
-        ASSERT_NE(services().getAlignStatusMessage(), nullptr);
+        ASSERT_NE(services().alignPointPick().getStatusMessage(), nullptr);
 
-        services().clearAlignPickedPoints();
-        EXPECT_EQ(services().getAlignStatusMessage(), nullptr);
+        services().alignPointPick().clearPickedPoints();
+        EXPECT_EQ(services().alignPointPick().getStatusMessage(), nullptr);
         EXPECT_EQ(store.align_state_generation.get(), generation + 1);
         EXPECT_TRUE(store.store().drain_dirty_into_frame());
 
-        services().clearAlignPickedPoints();
+        services().alignPointPick().clearPickedPoints();
         EXPECT_EQ(store.align_state_generation.get(), generation + 1);
         EXPECT_FALSE(store.store().drain_dirty_into_frame());
     }
@@ -462,7 +663,7 @@ namespace lfs::vis::op {
         ASSERT_EQ(scene.getTotalGaussianCount(), 0u);
         ASSERT_TRUE(operation_.poll(*context_));
         const auto original = scene.getNode("points")->transform();
-        EXPECT_EQ(action(Services::AlignUiAction::Apply), OperatorResult::FINISHED);
+        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::FINISHED);
         EXPECT_NE(scene.getNode("points")->transform(), original);
         ASSERT_TRUE(undoHistory().undo().success);
         EXPECT_EQ(scene.getNode("points")->transform(), original);
@@ -476,7 +677,7 @@ namespace lfs::vis::op {
 
     TEST_F(AlignPreviewTest, CancelRestoresOriginalTransformAfterTargetIsLocked) {
         const auto original = transform();
-        action(Services::AlignUiAction::TogglePreview);
+        action(PointPickState::UiAction::TogglePreview);
         ASSERT_NE(transform(), original);
         manager_->getScene().setNodeLocked("target", true);
         operation_.cancel(*context_);
@@ -487,26 +688,26 @@ namespace lfs::vis::op {
 
     TEST_F(AlignPreviewTest, OptionTogglesUseOriginalTransformWithoutDrift) {
         const auto original = transform();
-        action(Services::AlignUiAction::TogglePreview);
+        action(PointPickState::UiAction::TogglePreview);
         const auto without_axis = transform();
         services().setAlignEdgeToAxisEnabled(true);
-        action(Services::AlignUiAction::RefreshPreview);
+        action(PointPickState::UiAction::RefreshPreview);
         EXPECT_NE(transform(), without_axis);
         services().setAlignEdgeToAxisEnabled(false);
-        action(Services::AlignUiAction::RefreshPreview);
+        action(PointPickState::UiAction::RefreshPreview);
         EXPECT_EQ(transform(), without_axis);
-        action(Services::AlignUiAction::TogglePreview);
+        action(PointPickState::UiAction::TogglePreview);
         EXPECT_EQ(transform(), original);
         EXPECT_EQ(undoHistory().undoCount(), 0u);
     }
 
     TEST_F(AlignPreviewTest, ApplyWithoutPreviewMatchesPreviewAndCreatesOneUndoStep) {
         const auto original = transform();
-        action(Services::AlignUiAction::TogglePreview);
+        action(PointPickState::UiAction::TogglePreview);
         const auto preview = transform();
-        action(Services::AlignUiAction::TogglePreview);
+        action(PointPickState::UiAction::TogglePreview);
         ASSERT_EQ(transform(), original);
-        EXPECT_EQ(action(Services::AlignUiAction::Apply), OperatorResult::FINISHED);
+        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::FINISHED);
         EXPECT_EQ(transform(), preview);
         EXPECT_FALSE(services().getAlignPreviewEnabled());
         EXPECT_EQ(undoHistory().undoCount(), 1u);
@@ -514,11 +715,38 @@ namespace lfs::vis::op {
         EXPECT_EQ(transform(), original);
     }
 
+    TEST_F(AlignPreviewTest, PointControlsFollowTheKeyMap) {
+        const auto original = transform();
+        for (const int fixed_key : {input::KEY_BACKSPACE, input::KEY_DELETE, input::KEY_ENTER,
+                                    input::KEY_KP_ENTER, input::KEY_ESCAPE}) {
+            EXPECT_EQ(key(fixed_key), OperatorResult::PASS_THROUGH) << fixed_key;
+        }
+        EXPECT_EQ(services().alignPointPick().getPickedPoints().size(), 3u);
+        EXPECT_EQ(transform(), original);
+
+        selectPoint(0);
+        EXPECT_EQ(bound(input::Action::DELETE_SELECTED), OperatorResult::RUNNING_MODAL);
+        EXPECT_EQ(services().alignPointPick().getPickedPoints().size(), 2u);
+        EXPECT_EQ(bound(input::Action::REMOVE_LAST_POINT), OperatorResult::RUNNING_MODAL);
+        EXPECT_EQ(services().alignPointPick().getPickedPoints().size(), 1u);
+        EXPECT_EQ(bound(input::Action::APPLY_ALIGNMENT), OperatorResult::RUNNING_MODAL);
+        EXPECT_EQ(bound(input::Action::UNDO), OperatorResult::PASS_THROUGH);
+        EXPECT_EQ(bound(input::Action::CANCEL_POLYGON), OperatorResult::CANCELLED);
+        EXPECT_EQ(transform(), original);
+    }
+
+    TEST_F(AlignPreviewTest, BoundApplyCommitsOneUndoStep) {
+        const auto original = transform();
+        EXPECT_EQ(bound(input::Action::APPLY_ALIGNMENT), OperatorResult::FINISHED);
+        EXPECT_NE(transform(), original);
+        EXPECT_EQ(undoHistory().undoCount(), 1u);
+    }
+
     TEST_F(AlignPreviewTest, ApplyCommitsOneUndoStepMatchingThePreview) {
         const auto original = transform();
-        action(Services::AlignUiAction::TogglePreview);
+        action(PointPickState::UiAction::TogglePreview);
         const auto preview = transform();
-        EXPECT_EQ(action(Services::AlignUiAction::Apply), OperatorResult::FINISHED);
+        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::FINISHED);
         EXPECT_EQ(transform(), preview);
         EXPECT_EQ(undoHistory().undoCount(), 1u);
         EXPECT_TRUE(undoHistory().undo().success);

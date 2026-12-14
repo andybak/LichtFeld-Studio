@@ -6,8 +6,12 @@
 
 #include "core/error.hpp"
 #include "core/export.hpp"
+#include <cstddef>
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
+#include <span>
+#include <string>
 
 namespace lfs::geometry {
     class BoundingBox;
@@ -19,6 +23,7 @@ namespace lfs::core {
     class SplatData;
     class Tensor;
     struct PointCloud;
+    struct CropPolygonData;
 
     /**
      * @brief Apply a transformation matrix to SplatData
@@ -59,6 +64,13 @@ namespace lfs::core {
                                              const glm::vec3& crop_max,
                                              const glm::mat4& points_to_cropbox);
 
+    // Rows of means (first three columns) inside the extruded polygon: |z| <= half_depth in the
+    // polygon frame and the even-odd rule over the outline, the test crop_polygon::containsPoint makes.
+    LFS_CORE_API Tensor compute_crop_polygon_mask(const Tensor& means,
+                                                  std::span<const glm::vec2> vertices,
+                                                  float half_depth,
+                                                  const glm::mat4& points_to_polygon);
+
     // Soft crop: mark gaussians as deleted in-place (for undo/redo support)
     // Returns the applied deletion mask
     LFS_CORE_API Tensor soft_crop_by_cropbox(SplatData& splat_data,
@@ -73,12 +85,35 @@ namespace lfs::core {
                                                const glm::vec3& radii,
                                                bool inverse = false);
 
+    // Soft crop by an extruded polygon: mark gaussians as deleted if outside the prism
+    // world_to_local: world-to-polygon-local transform (combined with node world transform)
+    // Inside means |z| <= half_depth and the even-odd rule holds for (x, y).
+    LFS_CORE_API Tensor soft_crop_by_polygon(SplatData& splat_data,
+                                             const glm::mat4& world_to_local,
+                                             const CropPolygonData& polygon);
+
     /**
      * @brief Randomly select a subset of splats
      * @param splat_data The splat data to modify (modified in-place)
      * @param num_required_splat Number of splats to keep
      * @param seed Random seed for reproducibility (default: 0)
      */
+    // A noise infill leads a model in training: opaque Gaussians in a frozen range at row 0. Frozen rows never train and are
+    // never removed, so the range stays first and whole and these raw opacities tell it from other frozen rows: a row that
+    // renders invisible until the noise appears, and a noise row, the logit of 0.99.
+    inline constexpr float kHiddenOpacity = -40.0f;
+    inline constexpr float kShownNoiseOpacity = 4.59512f;
+    struct NoiseInfillRange {
+        std::size_t count;
+        bool hidden;
+    };
+    [[nodiscard]] LFS_CORE_API std::optional<NoiseInfillRange> find_noise_infill(const SplatData& model);
+    // Rows [0, count) of a model with a noise infill; 0 without one.
+    [[nodiscard]] LFS_CORE_API std::size_t noise_infill_rows(const SplatData& model);
+    // A copy of `model` without its noise infill and its deleted rows, for an export, which never carries the noise; none if
+    // it has no noise.
+    [[nodiscard]] LFS_CORE_API std::optional<SplatData> without_noise_infill(const SplatData& model);
+
     LFS_CORE_API void random_choose(SplatData& splat_data, int num_required_splat, int seed = 0);
 
     /**

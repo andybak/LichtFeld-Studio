@@ -18,7 +18,10 @@
 #include "io/pipelined_image_loader.hpp"
 #include "lfs/training/ops/fast_services.hpp"
 #include "lfs/training/ops/registry.hpp"
+#include "training/components/calibration_correction.hpp"
 #include "training/dataset.hpp"
+#include "training/metrics/eval_image_labels.hpp"
+#include "training/metrics/eval_mask.hpp"
 #include "training/metrics/metrics.hpp"
 
 #include <algorithm>
@@ -31,12 +34,16 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <numeric>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <torch/torch.h>
@@ -176,7 +183,8 @@ namespace {
                 {.resize_factor = p.resize_factor,
                  .max_width = p.max_width,
                  .cuda_stream = p.stream,
-                 .output_uint8 = p.output_uint8});
+                 .output_uint8 = p.output_uint8,
+                 .mask_grayscale = p.mask_grayscale});
         });
         initialized = true;
     }
@@ -240,6 +248,25 @@ TEST(EvalMetricsCsv, HeaderAppendsGeometryColumnsWithoutRenamingExisting) {
     present.bias_b = 0.003f;
     present.flip = 0.125f;
     EXPECT_EQ(present.to_csv_row(), "200,1.000000,0.500000,,0.010000,10,12.500000,0.250000,0.001000,-0.002000,0.003000,0.000000,0.000000,0.000000,0.125000");
+}
+
+// Images for a Vulkan run decode on CPU threads, so its report must not name nvImageCodec.
+TEST(MetricsReporter, VulkanRunRecordsCpuJpegDecoding) {
+    if (!lfs::core::gpu_backend_available(lfs::core::GpuBackend::Vulkan))
+        GTEST_SKIP() << "Vulkan device unavailable";
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_metrics_report_decoder";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    {
+        const lfs::test::DefaultGpuBackendForTesting vulkan(lfs::core::GpuBackend::Vulkan);
+        ASSERT_TRUE(vulkan.switched());
+        lfs::training::MetricsReporter(tmp).save_report();
+    }
+    std::ifstream report(tmp / "metrics_report.txt");
+    const std::string text{std::istreambuf_iterator<char>(report), std::istreambuf_iterator<char>()};
+    EXPECT_NE(text.find("JPEG Decoder: CPU\n"), std::string::npos) << text;
+    report.close(); // Windows cannot remove a file that is still open.
+    std::filesystem::remove_all(tmp);
 }
 
 TEST(EvalMetricsEvent, ZeroLpipsRemainsPresent) {
@@ -502,7 +529,7 @@ TEST(MetricsEvaluator, FlipIsReportedAndSavedOnlyWhenEnabled) {
         const auto metrics = evaluator.evaluate(1, splat, dataset, background);
         ASSERT_TRUE(metrics.valid);
         ASSERT_EQ(metrics.views.size(), 1u);
-        const auto flip_png = params.dataset.output_path / "eval_step_1" / "_DSC8679_flip.png";
+        const auto flip_png = params.dataset.output_path / "eval_step_1" / "flip" / "_DSC8679.png";
         EXPECT_EQ(metrics.views[0].flip.has_value(), enabled);
         EXPECT_EQ(metrics.flip.has_value(), enabled);
         EXPECT_EQ(std::filesystem::exists(flip_png), enabled);
@@ -572,19 +599,21 @@ TEST(MetricsEvaluator, MaskedEvaluationSavesGridNamedAfterTheCamera) {
         EXPECT_FALSE(std::filesystem::exists(dir / "_DSC8679_unmasked.png"));
         EXPECT_FALSE(std::filesystem::exists(dir / "_DSC8679_metric_mask.png"));
         const auto saved = read_rgb(dir / "_DSC8679.png");
+        const int band = lfs::training::caption_band_height(height);
         ASSERT_EQ(saved.width, 2 * width + 4);
-        ASSERT_EQ(saved.height, masked ? 3 * height + 8 : height);
+        ASSERT_EQ(saved.height, masked ? 3 * (band + height) + 8 : band + height);
         if (!masked)
             continue;
 
         // Every pixel shows in exactly one of the two lower rows, unchanged, and the box splits the view.
+        const auto row_top = [&](const int row) { return row * (band + height + 4) + band; };
         size_t inside = 0, outside = 0, mismatches = 0;
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
                 for (const int half : {0, width + 4}) {
-                    const uint8_t* rendered = saved.at(half + x, y);
-                    const uint8_t* applied = saved.at(half + x, y + height + 4);
-                    const uint8_t* inverted = saved.at(half + x, y + 2 * (height + 4));
+                    const uint8_t* rendered = saved.at(half + x, y + row_top(0));
+                    const uint8_t* applied = saved.at(half + x, y + row_top(1));
+                    const uint8_t* inverted = saved.at(half + x, y + row_top(2));
                     const bool in_applied = applied[0] | applied[1] | applied[2];
                     const bool in_inverted = inverted[0] | inverted[1] | inverted[2];
                     inside += in_applied;
@@ -598,6 +627,157 @@ TEST(MetricsEvaluator, MaskedEvaluationSavesGridNamedAfterTheCamera) {
         EXPECT_GT(inside, 0u);
         EXPECT_GT(outside, 0u);
         EXPECT_EQ(mismatches, 0u);
+    }
+    std::filesystem::remove_all(tmp);
+}
+
+// Catches captions drawn outside the band's middle, a long caption running into the next tile's caption, and a missing
+// font that changes the band's size instead of leaving it empty.
+TEST(EvalImageCaptions, TextStaysInItsTileAndAMissingFontLeavesTheBandEmpty) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    const int height = lfs::training::caption_band_height(1000);
+    ASSERT_EQ(height, 50);
+    const auto font = std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/assets/fonts/Inter-SemiBold.ttf";
+    const auto text_columns = [height](const std::vector<float>& band, const int width) {
+        std::vector<int> columns(static_cast<size_t>(width), 0);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                columns[x] += band[static_cast<size_t>(y) * width + x] > band[0] + 0.25f;
+        return columns;
+    };
+
+    constexpr int kWide = 804;
+    const std::array wide{lfs::training::ImageCaption{0, "Ground Truth, Mask"},
+                          lfs::training::ImageCaption{404, "Render, Mask"}};
+    const auto band = lfs::training::caption_band(wide, kWide, height, font).cpu().to_vector();
+    ASSERT_EQ(band.size(), static_cast<size_t>(3 * height * kWide));
+    const auto wide_columns = text_columns(band, kWide);
+    EXPECT_GT(std::accumulate(wide_columns.begin(), wide_columns.begin() + 404, 0), 300);
+    EXPECT_GT(std::accumulate(wide_columns.begin() + 404, wide_columns.end(), 0), 300);
+    for (int y : {0, 1, height - 2, height - 1})
+        for (int x = 0; x < kWide; ++x)
+            ASSERT_EQ(band[static_cast<size_t>(y) * kWide + x], band[0]) << x << "," << y;
+
+    constexpr int kNarrow = 244;
+    const std::array narrow{lfs::training::ImageCaption{0, "Ground Truth, Inverted"},
+                            lfs::training::ImageCaption{122, "Render, Inverted"}};
+    const auto clipped = text_columns(lfs::training::caption_band(narrow, kNarrow, height, font).cpu().to_vector(),
+                                      kNarrow);
+    EXPECT_GT(std::accumulate(clipped.begin(), clipped.begin() + 100, 0), 100);
+    EXPECT_EQ(std::accumulate(clipped.begin() + 107, clipped.begin() + 137, 0), 0);
+    EXPECT_GT(std::accumulate(clipped.begin() + 137, clipped.end(), 0), 100);
+
+    const auto empty = lfs::training::caption_band(wide, kWide, height, font.parent_path() / "missing.ttf")
+                           .cpu()
+                           .to_vector();
+    ASSERT_EQ(empty.size(), band.size());
+    EXPECT_TRUE(std::ranges::all_of(empty, [&band](const float value) { return value == band[0]; }));
+}
+
+// Catches pixel sets that score anything but the evaluations they stand for: an unmasked set that keeps the mask or
+// drops the valid view, an inverted set that is not the complement inside the valid view, an SSIM map shared across
+// sets that belongs to another set, or headline scores that are not the first listed set's. In every order, a box
+// mask must give the same scores as separate evaluations with the mask, without it and with it inverted, on a pinhole
+// and on a distorted camera.
+TEST(MetricsEvaluator, MaskReportSetsMatchSeparateEvaluations) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    ensure_image_loader();
+
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_mask_report";
+    std::filesystem::remove_all(tmp);
+    const auto image_path = std::filesystem::path(TEST_DATA_DIR) / "bicycle" / "images_8" / "_DSC8679.JPG";
+    const auto [width, height, channels] = lfs::core::get_image_info(image_path);
+    ASSERT_GT(width, 0);
+    const auto lpips_weights = [] {
+        if (const char* env = std::getenv("LFS_LPIPS_WEIGHTS"); env && env[0])
+            return std::filesystem::path(env);
+        if (const char* home = std::getenv("HOME"); home && home[0])
+            return std::filesystem::path(home) / ".lichtfeld/onnx/lpips-vgg16-v0.1.lfw";
+        return std::filesystem::path{};
+    }();
+    auto splat = make_front_facing_splat();
+    auto background = Tensor::zeros({3}, Device::CUDA);
+    const auto box = lfs::training::axis_aligned_box_corners({-1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f});
+
+    for (const bool distorted : {false, true}) {
+        SCOPED_TRACE(distorted ? "distorted" : "pinhole");
+        auto camera = distorted ? make_distorted_eval_camera(image_path, {}, width, height)
+                                : make_eval_camera(image_path, {}, width, height);
+        auto dataset = std::make_shared<CameraDataset>(std::vector<std::shared_ptr<Camera>>{camera}, DatasetConfig{},
+                                                       CameraDataset::Split::ALL);
+        const auto evaluate = [&](const std::optional<bool> invert, const std::string& report) {
+            auto params = make_eval_params(tmp / "out");
+            params.optimization.undistort = distorted;
+            params.optimization.eval_flip = true;
+            params.optimization.eval_mask_report = report;
+            MetricsEvaluator evaluator(params);
+            if (std::filesystem::is_regular_file(lpips_weights))
+                evaluator.set_lpips_weights_preparer([lpips_weights]() -> std::optional<lfs::core::nn::WeightFile> {
+                    auto file = lfs::core::nn::WeightFile::open(lpips_weights);
+                    if (!file)
+                        return std::nullopt;
+                    return std::move(*file);
+                });
+            if (invert)
+                evaluator.set_eval_mesh(lfs::training::make_evaluation_box(box, *invert));
+            auto metrics = evaluator.evaluate(1, splat, dataset, background);
+            EXPECT_TRUE(metrics.valid);
+            EXPECT_EQ(metrics.views.size(), 1u);
+            return metrics;
+        };
+        const auto masked = evaluate(false, "");
+        const auto plain = evaluate(std::nullopt, "");
+        const auto inverted = evaluate(true, "");
+        ASSERT_TRUE(masked.valid && plain.valid && inverted.valid);
+        EXPECT_FALSE(masked.sets.any() || masked.views[0].sets.any());
+        const std::array separate{&masked, &plain, &inverted};
+        const auto expect_same = [](const auto& set, const lfs::training::ViewMetrics& alone) {
+            EXPECT_TRUE(set.skipped_reason.empty()) << set.skipped_reason;
+            EXPECT_EQ(set.psnr, alone.psnr);
+            EXPECT_EQ(set.ssim, alone.ssim);
+            // LPIPS convolutions are not bitwise reproducible between runs, even for the same inputs.
+            ASSERT_EQ(set.lpips.has_value(), alone.lpips.has_value());
+            if (set.lpips)
+                EXPECT_NEAR(*set.lpips, *alone.lpips, 1.0e-5f);
+            EXPECT_EQ(set.flip, alone.flip);
+            EXPECT_EQ(set.evaluated_pixel_fraction, alone.evaluated_pixel_fraction);
+        };
+
+        for (const std::string report : {"mask,unmasked,inverted", "inverted,mask,unmasked", "unmasked,inverted"}) {
+            SCOPED_TRACE(report);
+            const auto listed = *lfs::core::param::parse_eval_pixel_sets(report);
+            const auto reported = evaluate(false, report);
+            ASSERT_TRUE(reported.valid);
+            const auto& view = reported.views[0];
+            const auto& headline = *separate[static_cast<size_t>(listed.front())];
+            EXPECT_EQ(reported.headline, listed.front());
+            expect_same(view, headline.views[0]);
+            EXPECT_EQ(reported.psnr, headline.psnr);
+            EXPECT_EQ(reported.ssim, headline.ssim);
+            for (const auto set : lfs::core::param::kEvalPixelSets) {
+                SCOPED_TRACE(lfs::core::param::eval_pixel_set_name(set));
+                const bool scored = std::ranges::find(listed, set) != listed.end();
+                ASSERT_EQ(view.sets[set].has_value(), scored);
+                ASSERT_EQ(reported.sets[set].has_value(), scored);
+                if (!scored)
+                    continue;
+                const auto& alone = *separate[static_cast<size_t>(set)];
+                expect_same(*view.sets[set], alone.views[0]);
+                EXPECT_EQ(reported.sets[set]->psnr, alone.psnr);
+                EXPECT_EQ(reported.sets[set]->ssim, alone.ssim);
+            }
+            EXPECT_EQ(reported.mask_set_summaries().size(), listed.size() - 1);
+        }
+
+        EXPECT_GT(masked.views[0].evaluated_pixel_fraction, 0.0f);
+        EXPECT_GT(inverted.views[0].evaluated_pixel_fraction, 0.0f);
+        EXPECT_NEAR(masked.views[0].evaluated_pixel_fraction + inverted.views[0].evaluated_pixel_fraction,
+                    plain.views[0].evaluated_pixel_fraction, 1.0e-6f);
+        EXPECT_EQ(plain.views[0].evaluated_pixel_fraction < 1.0f, distorted);
     }
     std::filesystem::remove_all(tmp);
 }
@@ -1183,8 +1363,7 @@ TEST(MetricsEvaluatorUndistort, ThinMaskFallsBackToPartialSsimWindows) {
 // Catches geometric masks projected through a pinhole when GUT renders a distorted camera natively,
 // without --undistort: they must select the same pixels as the source-lens path of --undistort.
 // Catches the splat mask scoring anything but what the splat covers when rendered with all its information:
-// the mask must equal the pixels whose rendered opacity reaches the cutoff, a higher cutoff a part of it, and the
-// inverse the rest.
+// the mask must equal the pixels whose rendered opacity reaches the cutoff, and a higher cutoff a part of it.
 TEST(MetricsEvaluator, SplatMaskSelectsTheRenderedCoverage) {
     if (!torch::cuda::is_available()) {
         GTEST_SKIP() << "CUDA not available";
@@ -1241,10 +1420,56 @@ TEST(MetricsEvaluator, SplatMaskSelectsTheRenderedCoverage) {
     ASSERT_GT(covered, 0);
     ASSERT_LT(covered, std::ranges::count(wide, uint8_t{1}));
     EXPECT_EQ(mask_of(), expected);
-    splat.invert = true;
-    const auto inverted = mask_of();
+    std::filesystem::remove_all(tmp);
+}
+
+// Catches the splat mask render replacing the scored render: the rasterizer reuses its output buffers on every
+// render, so the scored image must still be the evaluated model's own render after the mask is rendered.
+TEST(MetricsEvaluator, SplatMaskKeepsTheScoredRender) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    ensure_image_loader();
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_splat_mask_scored_render";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    constexpr int kW = 64;
+    constexpr int kH = 48;
+    const auto image_path = tmp / "gt.png";
+    write_rgb_png(image_path, 130, 130, 130, kH, kW);
+    auto camera = make_eval_camera(image_path, {}, kW, kH);
+    const float opaque = std::log(0.99f / 0.01f);
+    const auto make_splat = [opaque](const std::vector<float>& mean, const float sh_dc) {
+        return SplatData(0, Tensor::from_vector(mean, {1, 3}, Device::GPU), Tensor::full({1, 1, 3}, sh_dc, Device::GPU),
+                         Tensor::zeros({1, 0, 3}, Device::GPU),
+                         Tensor::from_vector({-0.4f, -1.2f, -3.0f}, {1, 3}, Device::GPU),
+                         Tensor::from_vector({0.92f, 0.0f, 0.0f, 0.39f}, {1, 4}, Device::GPU),
+                         Tensor::full({1}, opaque, Device::GPU), 1.0f);
+    };
+    auto scored = make_splat({-0.3f, 0.2f, 1.0f}, 1.0f);
+    const lfs::training::EvaluationSplat mask{.model = make_splat({0.3f, -0.2f, 1.0f}, 0.0f)};
+    auto background = Tensor::zeros({3}, Device::GPU);
+    const auto params = make_eval_params(tmp / "out");
+    const auto& ops = *lfs::training::training_ops(lfs::core::default_gpu_backend()).fast;
+    lfs::gpu_ops::FastSaved saved{.backend = ops.create()};
+    const auto render = [&](Camera& render_camera,
+                            const float dilation_scale) -> lfs::Result<lfs::training::EvaluationRenderResult> {
+        return lfs::training::EvaluationRenderResult{
+            .output = lfs::training::fast_infer(ops, saved, render_camera, scored, background,
+                                                params.optimization.mip_filter, {}, false, dilation_scale)};
+    };
+    const auto expected = lfs::training::fast_infer(ops, saved, *camera, scored, background, params.optimization.mip_filter)
+                              .image.cpu()
+                              .to_vector();
+
+    const auto prepared = prepare_evaluation_view(*camera, params, render, nullptr, nullptr, {.splat = &mask});
+    ASSERT_TRUE(prepared.has_value()) << prepared.error().detail();
+    ASSERT_GT(prepared->metric_mask.to(DataType::Float32).sum().item<float>(), 0.0f);
+    const auto scored_image = prepared->output.image.cpu().to_vector();
+    ASSERT_EQ(scored_image.size(), expected.size());
+    // The scored render is put on the 8-bit grid of the reference.
     for (size_t i = 0; i < expected.size(); ++i)
-        ASSERT_EQ(inverted[i], 1 - expected[i]) << i;
+        ASSERT_NEAR(scored_image[i], expected[i], 0.5f / 255.0f + 1.0e-6f) << i;
     std::filesystem::remove_all(tmp);
 }
 
@@ -1526,10 +1751,10 @@ TEST(ViewEvaluationJson, AddsStepsInOrderAndReplacesARepeatedStep) {
         .image_name = "a.png",
         .skipped_reason = "failed to load ground truth image: gone"};
 
-    auto document = lfs::training::add_view_evaluation({}, measured, 7000, "test");
-    document = lfs::training::add_view_evaluation(std::move(document), skipped, 3000, "test");
-    document = lfs::training::add_view_evaluation(std::move(document), remeasured, 7000, "test");
-    document = lfs::training::add_view_evaluation(std::move(document), measured, 7000, "train");
+    auto document = lfs::training::add_view_evaluation({}, measured, 7000, "test", false);
+    document = lfs::training::add_view_evaluation(std::move(document), skipped, 3000, "test", false);
+    document = lfs::training::add_view_evaluation(std::move(document), remeasured, 7000, "test", false);
+    document = lfs::training::add_view_evaluation(std::move(document), measured, 7000, "train", false);
 
     ASSERT_EQ(document.size(), 1u);
     const auto& record = document.at("a.png");
@@ -1579,6 +1804,7 @@ TEST(ViewEvaluationJson, OneFileKeyedByImageNameInTheOutputFolder) {
     }
     EXPECT_FALSE(std::filesystem::exists(tmp / "eval"));
     EXPECT_FALSE(std::filesystem::exists(tmp / "per_image_metrics.json.tmp"));
+    in.close(); // Windows cannot remove a file that is still open.
     std::filesystem::remove_all(tmp);
 }
 
@@ -1637,8 +1863,8 @@ TEST_F(MetricsEvaluatorJson, WritesTheTrainingConfigAndPerImageMetricsNextToTheC
     const auto per_image = read(out_dir / "per_image_metrics.json");
     ASSERT_EQ(per_image.size(), 2u);
     const auto& close = per_image.at("close.png");
-    const auto& far = per_image.at("far.png");
-    for (const auto& document : {close, far}) {
+    const auto& far_metrics = per_image.at("far.png");
+    for (const auto& document : {close, far_metrics}) {
         EXPECT_EQ(document.at("width"), kW);
         EXPECT_EQ(document.at("height"), kH);
         ASSERT_EQ(document.at("evaluations").size(), 2u);
@@ -1648,10 +1874,126 @@ TEST_F(MetricsEvaluatorJson, WritesTheTrainingConfigAndPerImageMetricsNextToTheC
         EXPECT_EQ(document.at("evaluations")[1].at("masked"), false);
     }
     EXPECT_FLOAT_EQ(close.at("evaluations")[1].at("psnr").get<float>(), *final_step.views[0].psnr);
-    EXPECT_FLOAT_EQ(far.at("evaluations")[1].at("psnr").get<float>(), *final_step.views[1].psnr);
+    EXPECT_FLOAT_EQ(far_metrics.at("evaluations")[1].at("psnr").get<float>(), *final_step.views[1].psnr);
     EXPECT_GT(close.at("evaluations")[1].at("psnr").get<float>(),
-              far.at("evaluations")[1].at("psnr").get<float>() + 10.0f);
+              far_metrics.at("evaluations")[1].at("psnr").get<float>() + 10.0f);
 
+    std::filesystem::remove_all(tmp);
+}
+
+TEST(MetricsEvaluatorControlTest, CallsControlBetweenViewsWithoutChangingScores) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    ensure_image_loader();
+
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_control";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 12;
+    const auto first_path = tmp / "first.png";
+    const auto second_path = tmp / "second.png";
+    write_rgb_png(first_path, 126, 126, 126, kHeight, kWidth);
+    write_rgb_png(second_path, 20, 200, 60, kHeight, kWidth);
+    auto dataset = std::make_shared<CameraDataset>(
+        std::vector<std::shared_ptr<Camera>>{
+            make_eval_camera(first_path, {}, kWidth, kHeight),
+            make_eval_camera(second_path, {}, kWidth, kHeight)},
+        DatasetConfig{}, CameraDataset::Split::ALL);
+    auto splat = make_front_facing_splat();
+    auto background = Tensor::zeros({3}, Device::CUDA);
+
+    auto plain_params = make_eval_params(tmp / "plain");
+    auto controlled_params = make_eval_params(tmp / "controlled");
+    std::filesystem::create_directories(plain_params.dataset.output_path);
+    std::filesystem::create_directories(controlled_params.dataset.output_path);
+    MetricsEvaluator plain(plain_params);
+    MetricsEvaluator controlled(controlled_params);
+    std::size_t preparations = 0;
+    controlled.set_lpips_weights_preparer([&]() -> std::optional<lfs::core::nn::WeightFile> {
+        ++preparations;
+        return std::nullopt;
+    });
+    EXPECT_EQ(preparations, 0u);
+    const auto reference = plain.evaluate(1, splat, dataset, background);
+    std::size_t boundaries = 0;
+    const auto actual = controlled.evaluate(
+        1, splat, dataset, background, nullptr,
+        [&] {
+            ++boundaries;
+            return true;
+        });
+
+    ASSERT_TRUE(reference.valid);
+    ASSERT_TRUE(actual.valid);
+    ASSERT_EQ(reference.views.size(), 2u);
+    ASSERT_EQ(actual.views.size(), reference.views.size());
+    EXPECT_EQ(boundaries, 3u);
+    EXPECT_EQ(preparations, 1u); // Preparation is deferred and shared across the evaluated views.
+    for (std::size_t i = 0; i < actual.views.size(); ++i) {
+        ASSERT_TRUE(actual.views[i].psnr.has_value());
+        ASSERT_TRUE(reference.views[i].psnr.has_value());
+        ASSERT_TRUE(actual.views[i].ssim.has_value());
+        ASSERT_TRUE(reference.views[i].ssim.has_value());
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(*actual.views[i].psnr),
+                  std::bit_cast<std::uint32_t>(*reference.views[i].psnr));
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(*actual.views[i].ssim),
+                  std::bit_cast<std::uint32_t>(*reference.views[i].ssim));
+    }
+    std::filesystem::remove_all(tmp);
+}
+
+TEST(MetricsEvaluatorControlTest, StopDuringPausedFinalEvaluationCancelsWithoutPartialMetrics) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    ensure_image_loader();
+
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_stop_control";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 12;
+    const auto first_path = tmp / "first.png";
+    const auto second_path = tmp / "second.png";
+    write_rgb_png(first_path, 126, 126, 126, kHeight, kWidth);
+    write_rgb_png(second_path, 20, 200, 60, kHeight, kWidth);
+    auto dataset = std::make_shared<CameraDataset>(
+        std::vector<std::shared_ptr<Camera>>{
+            make_eval_camera(first_path, {}, kWidth, kHeight),
+            make_eval_camera(second_path, {}, kWidth, kHeight)},
+        DatasetConfig{}, CameraDataset::Split::ALL);
+    auto splat = make_front_facing_splat();
+    auto background = Tensor::zeros({3}, Device::CUDA);
+
+    auto params = make_eval_params(tmp / "output");
+    std::filesystem::create_directories(params.dataset.output_path);
+    MetricsEvaluator evaluator(params);
+    std::size_t boundaries = 0;
+    bool paused = true;
+    bool stop_requested = false;
+    const auto result = evaluator.evaluate(
+        1, splat, dataset, background, nullptr,
+        [&] {
+            ++boundaries;
+            if (boundaries == 2) {
+                stop_requested = true;
+                paused = false;
+            }
+            return !stop_requested;
+        });
+
+    EXPECT_EQ(boundaries, 2u);
+    EXPECT_TRUE(stop_requested);
+    EXPECT_FALSE(paused);
+    EXPECT_FALSE(result.valid);
+    EXPECT_EQ(result.views.size(), 1u);
+    EXPECT_FALSE(std::filesystem::exists(params.dataset.output_path / "per_image_metrics.json"));
+    std::ifstream csv(params.dataset.output_path / "metrics.csv");
+    ASSERT_TRUE(csv.good());
+    EXPECT_EQ(std::count(std::istreambuf_iterator<char>(csv), std::istreambuf_iterator<char>(), '\n'), 1);
+    csv.close(); // Windows cannot remove a file that is still open.
     std::filesystem::remove_all(tmp);
 }
 
@@ -1680,8 +2022,8 @@ TEST(ViewEvaluationJson, FileFormatStaysFixed) {
         .index = 3,
         .image_name = "cam/frame.png",
         .skipped_reason = "failed to load mask: gone"};
-    auto document = lfs::training::add_view_evaluation({}, measured, 7000, "test");
-    document = lfs::training::add_view_evaluation(std::move(document), skipped, 30000, "test");
+    auto document = lfs::training::add_view_evaluation({}, measured, 7000, "test", false);
+    document = lfs::training::add_view_evaluation(std::move(document), skipped, 30000, "test", false);
 
     const auto keys = [](const nlohmann::json& object) {
         std::vector<std::string> names;
@@ -1738,7 +2080,12 @@ TEST(MetricsEvaluatorVulkan, ConcurrentLpipsPreservesPerImageMetricsAndWaitsBefo
     auto params = make_eval_params(tmp / "output");
     std::filesystem::create_directories(params.dataset.output_path);
     MetricsEvaluator evaluator(params);
-    evaluator.set_lpips_weights_path(weights);
+    evaluator.set_lpips_weights_preparer([weights]() -> std::optional<lfs::core::nn::WeightFile> {
+        auto file = lfs::core::nn::WeightFile::open(weights);
+        if (!file)
+            return std::nullopt;
+        return std::move(*file);
+    });
     for (int repeat = 0; repeat < 2; ++repeat) {
         SCOPED_TRACE(repeat);
         const auto metrics = evaluator.evaluate(repeat + 1, model, dataset, background);
@@ -1776,8 +2123,55 @@ TEST(MetricsEvaluatorInference, PreservesScreenShareWhileTrainingStillUpdatesIt)
     EXPECT_GT(model._max_screen_share.item<float>(), 0.0f);
 }
 
+// Catches extra pixel sets written flat into the evaluation, where they would overwrite the mask's scores, and
+// a mask set left flat beside them.
+TEST(ViewEvaluationJson, PixelSetsAreNestedUnderTheirNames) {
+    using lfs::core::param::EvalPixelSet;
+    lfs::training::ViewMetrics view{.image_name = "frame.png", .flip = 0.1f};
+    view.sets[EvalPixelSet::Mask] =
+        lfs::training::MaskSetMetrics{.psnr = 24.0f, .ssim = 0.8f, .flip = 0.1f, .evaluated_pixel_fraction = 0.25f};
+    view.sets[EvalPixelSet::Unmasked] =
+        lfs::training::MaskSetMetrics{.psnr = 21.0f, .ssim = 0.7f, .flip = 0.2f, .evaluated_pixel_fraction = 1.0f};
+    view.sets[EvalPixelSet::Inverted] =
+        lfs::training::MaskSetMetrics{.evaluated_pixel_fraction = 0.0f, .skipped_reason = "no pixel in this set"};
+    const lfs::training::ViewMetrics skipped{.image_name = "frame.png", .skipped_reason = "failed to load mask: gone"};
+    lfs::training::ViewMetrics inverted_only{.image_name = "frame.png"};
+    inverted_only.sets[EvalPixelSet::Inverted] = lfs::training::MaskSetMetrics{.psnr = 22.0f, .evaluated_pixel_fraction = 0.75f};
+    auto document = lfs::training::add_view_evaluation({}, view, 7000, "test", true);
+    document = lfs::training::add_view_evaluation(std::move(document), skipped, 30000, "test", true);
+    document = lfs::training::add_view_evaluation(std::move(document), inverted_only, 40000, "test", true);
+
+    const auto keys = [](const nlohmann::json& object) {
+        std::vector<std::string> names;
+        for (const auto& item : object.items())
+            names.push_back(item.key());
+        return names;
+    };
+    const auto& evaluations = document.at("frame.png").at("evaluations");
+    ASSERT_EQ(evaluations.size(), 3u);
+    const auto& evaluation = evaluations[0];
+    EXPECT_EQ(keys(evaluation), (std::vector<std::string>{"bit_depth", "inverted", "masked", "split", "step", "unmasked", "validity_mask_applied"}));
+    const auto& masked = evaluation.at("masked");
+    EXPECT_EQ(keys(masked), (std::vector<std::string>{"evaluated_pixel_fraction", "flip", "lpips", "psnr", "ssim"}));
+    EXPECT_FLOAT_EQ(masked.at("psnr"), 24.0f);
+    EXPECT_FLOAT_EQ(masked.at("flip"), 0.1f);
+    EXPECT_FLOAT_EQ(masked.at("evaluated_pixel_fraction"), 0.25f);
+    const auto& unmasked = evaluation.at("unmasked");
+    EXPECT_FLOAT_EQ(unmasked.at("psnr"), 21.0f);
+    EXPECT_FLOAT_EQ(unmasked.at("flip"), 0.2f);
+    EXPECT_TRUE(unmasked.at("lpips").is_null());
+    EXPECT_FLOAT_EQ(unmasked.at("evaluated_pixel_fraction"), 1.0f);
+    EXPECT_FALSE(unmasked.contains("skipped_reason"));
+    const auto& inverted = evaluation.at("inverted");
+    EXPECT_TRUE(inverted.at("psnr").is_null());
+    EXPECT_EQ(inverted.at("skipped_reason"), "no pixel in this set");
+    EXPECT_EQ(keys(evaluations[1]), (std::vector<std::string>{"bit_depth", "skipped_reason", "split", "step", "validity_mask_applied"}));
+    EXPECT_EQ(keys(evaluations[2]), (std::vector<std::string>{"bit_depth", "inverted", "split", "step", "validity_mask_applied"}));
+    EXPECT_FLOAT_EQ(evaluations[2].at("inverted").at("psnr"), 22.0f);
+}
+
 // Catches a depth mask that compares accumulated instead of expected depth, keeps faint pixels,
-// excludes the range bounds, or loses inversion.
+// or excludes the range bounds.
 TEST(MetricsEvaluator, DepthMaskSelectsSolidPixelsInsideTheRange) {
     if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend())) {
         GTEST_SKIP() << "CUDA not available";
@@ -1812,16 +2206,259 @@ TEST(MetricsEvaluator, DepthMaskSelectsSolidPixelsInsideTheRange) {
 
     for (const bool gut : {false, true}) {
         params.optimization.gut = gut;
-        for (const bool invert : {false, true}) {
-            params.optimization.eval_mask_invert = invert;
-            const auto prepared = prepare_evaluation_view(*camera, params, render);
-            ASSERT_TRUE(prepared.has_value()) << prepared.error().detail();
-            const auto mask = prepared->metric_mask.cpu().contiguous().to_vector_uint8();
-            ASSERT_EQ(mask.size(), static_cast<size_t>(kW) * kH);
-            for (size_t i = 0; i < mask.size(); ++i)
-                EXPECT_EQ(mask[i], invert ? 1 - expected_row[i % kW] : expected_row[i % kW])
-                    << i << " invert " << invert << " gut " << gut;
+        const auto prepared = prepare_evaluation_view(*camera, params, render);
+        ASSERT_TRUE(prepared.has_value()) << prepared.error().detail();
+        const auto mask = prepared->metric_mask.cpu().contiguous().to_vector_uint8();
+        ASSERT_EQ(mask.size(), static_cast<size_t>(kW) * kH);
+        for (size_t i = 0; i < mask.size(); ++i)
+            EXPECT_EQ(mask[i], expected_row[i % kW]) << i << " gut " << gut;
+    }
+    std::filesystem::remove_all(tmp);
+}
+
+TEST(MetricsEvaluator, IgnoredPaintCannotChangeSidecarAlphaOrFolderScores) {
+    if (!torch::cuda::is_available())
+        GTEST_SKIP() << "CUDA not available";
+    ensure_image_loader();
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_masked_windows";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp / "masks");
+    constexpr int h = 48, w = 64;
+    for (const bool thin : {false, true}) {
+        for (const int source : {0, 1, 2}) {
+            SCOPED_TRACE(::testing::Message() << "thin=" << thin << " source=" << source);
+            std::vector<float> scores;
+            std::vector<float> psnrs;
+            for (const bool painted : {false, true}) {
+                const auto stem = std::to_string(thin) + "_" + std::to_string(source) + "_" + std::to_string(painted);
+                const auto image_path = tmp / (stem + ".png");
+                const auto mask_path = tmp / "masks" / (stem + ".png");
+                const int channels = source == 1 ? 4 : 3;
+                std::vector<uint8_t> pixels(h * w * channels, 128), weights(h * w, 255);
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const int p = y * w + x;
+                        const bool keep = thin ? (x >= 30 && x < 34) : !(x >= 20 && x < 44 && y >= 14 && y < 34);
+                        weights[p] = keep ? 255 : 0;
+                        if (channels == 4)
+                            pixels[p * channels + 3] = weights[p];
+                        if (painted && !keep) {
+                            pixels[p * channels] = 255;
+                            pixels[p * channels + 1] = pixels[p * channels + 2] = 0;
+                        }
+                    }
+                }
+                ASSERT_TRUE(lfs::core::save_png(image_path, pixels.data(), w, h, channels, 8, 0));
+                ASSERT_TRUE(lfs::core::save_png(mask_path, weights.data(), w, h, 1, 8, 0));
+                auto cam = std::make_shared<Camera>(
+                    Tensor::eye(3, Device::CUDA), Tensor::zeros({3}, Device::CUDA),
+                    64.0f, 64.0f, 32.0f, 24.0f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+                    image_path.filename().string(), image_path,
+                    source == 0 ? mask_path : std::filesystem::path{}, w, h, 0);
+                if (source == 1)
+                    cam->set_has_alpha(true);
+                auto dataset = std::make_shared<CameraDataset>(std::vector<std::shared_ptr<Camera>>{cam},
+                                                               DatasetConfig{}, CameraDataset::Split::ALL);
+                auto params = make_eval_params(tmp / ("out_" + stem));
+                params.optimization.mask_mode = lfs::core::param::MaskMode::Ignore;
+                params.optimization.mask_threshold = 0.5f;
+                params.optimization.use_alpha_as_mask = source == 1;
+                if (source == 2)
+                    params.optimization.eval_mask = "masks:" + (tmp / "masks").string();
+                if (source == 1) {
+                    ASSERT_TRUE(cam->has_alpha());
+                    auto gt = Tensor::full({3, h, w}, 128.0f / 255.0f, Device::CUDA);
+                    const auto direct_mask = lfs::training::load_eval_mask(
+                        cam.get(), gt, true, lfs::training::metrics_mask_config_from(params));
+                    ASSERT_TRUE(direct_mask.is_valid());
+                    EXPECT_LT(direct_mask.to(DataType::Float32).mean().item<float>(), 1.0f);
+                }
+                std::filesystem::create_directories(params.dataset.output_path);
+                MetricsEvaluator evaluator(params);
+                if (source == 2)
+                    ASSERT_TRUE(evaluator.install_eval_mask_source({0, 0, 0}).has_value());
+                const auto render = [](Camera&, Camera&, float) -> lfs::Result<lfs::training::EvaluationRenderResult> {
+                    lfs::training::RenderOutput output;
+                    output.image = Tensor::full({3, h, w}, 128.0f / 255.0f, Device::CUDA);
+                    return lfs::training::EvaluationRenderResult{.output = std::move(output)};
+                };
+                const auto result = evaluator.evaluate_views(1, dataset, {.render = render}, Tensor::zeros({3}, Device::CUDA));
+                ASSERT_TRUE(result.valid);
+                ASSERT_EQ(result.views.size(), 1u);
+                ASSERT_TRUE(result.views[0].masked);
+                ASSERT_TRUE(std::isfinite(result.ssim));
+                scores.push_back(result.ssim);
+                psnrs.push_back(result.psnr);
+            }
+            ASSERT_EQ(scores.size(), 2u);
+            EXPECT_NEAR(scores[0], scores[1], 1e-6f);
+            EXPECT_EQ(psnrs[0], psnrs[1]);
         }
     }
+    std::filesystem::remove_all(tmp);
+}
+
+TEST(MetricsEvaluator, CalibrationCorrectionAddsAlignedScoresBesideThePlainOnes) {
+    ensure_image_loader();
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_calibration_scoring";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    constexpr int w = 128, h = 96;
+    const auto signal = [](int x, int y, int c) {
+        return uint8_t(std::lround(128 + 54 * std::sin(.17 * x + .04 * y + c) + 36 * std::cos(.06 * x - .14 * y + c)));
+    };
+    std::vector<uint8_t> reference(w * h * 3);
+    std::vector<float> prediction(w * h * 3), expected(w * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            for (int c = 0; c < 3; ++c) {
+                const auto value = signal(x + 2, y, c);
+                reference[(y * w + x) * 3 + c] = value;
+                expected[(c * h + y) * w + x] = float(value) / 255.f;
+                // Off the 8-bit grid, so rounding the render twice would change the aligned scores.
+                prediction[(c * h + y) * w + x] = (float(signal(x, y, c)) + .45f * float(std::sin(.9 * x + 1.3 * y + c))) / 255.f;
+            }
+    const auto path = tmp / "frame.png";
+    ASSERT_TRUE(lfs::core::save_png(path, reference.data(), w, h, 3, 8, 0));
+    auto camera = make_eval_camera(path, {}, w, h);
+    auto dataset = std::make_shared<CameraDataset>(std::vector{camera}, DatasetConfig{}, CameraDataset::Split::ALL);
+    auto source = Tensor::from_vector(prediction, {3, h, w}, Device::CUDA);
+    auto target = Tensor::from_vector(expected, {3, h, w}, Device::CUDA);
+    const auto photo = lfs::training::image_for_metrics(target, 8);
+    const float nominal = lfs::training::PSNR{}.compute(lfs::training::image_for_metrics(source, 8), photo);
+    auto render = [&](Camera&, Camera&, float) -> lfs::Result<lfs::training::EvaluationRenderResult> {
+        return lfs::training::EvaluationRenderResult{.output = {.image = source}};
+    };
+    const auto read_text = [](const std::filesystem::path& file) {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const auto csv_lines = [&](const std::filesystem::path& dir) {
+        std::vector<std::string> lines;
+        std::istringstream text(read_text(dir / "metrics.csv"));
+        for (std::string line; std::getline(text, line);)
+            lines.push_back(line);
+        return lines;
+    };
+    const auto fields = [](const std::string& line) {
+        std::vector<std::string> out;
+        std::istringstream text(line);
+        for (std::string field; std::getline(text, field, ',');)
+            out.push_back(field);
+        if (line.ends_with(','))
+            out.emplace_back();
+        return out;
+    };
+
+    std::array<EvalMetrics, 2> results;
+    for (const bool enabled : {false, true}) {
+        auto params = make_eval_params(tmp / (enabled ? "on" : "off"));
+        params.optimization.calibration_correction = enabled;
+        std::filesystem::create_directories(params.dataset.output_path);
+        MetricsEvaluator evaluator(params);
+        results[enabled] = evaluator.evaluate_views(1, dataset, {.render = render}, Tensor::zeros({3}, Device::CUDA));
+        evaluator.save_report();
+        ASSERT_TRUE(results[enabled].valid);
+        ASSERT_EQ(results[enabled].views.size(), 1u);
+        EXPECT_EQ(results[enabled].alignment_summary.empty(), !enabled);
+    }
+    const auto& off = results[0];
+    const auto& on = results[1];
+
+    // The headline scores are the plain ones, bit for bit.
+    EXPECT_FLOAT_EQ(off.psnr, nominal);
+    EXPECT_EQ(std::bit_cast<uint32_t>(on.psnr), std::bit_cast<uint32_t>(off.psnr));
+    EXPECT_EQ(std::bit_cast<uint32_t>(on.ssim), std::bit_cast<uint32_t>(off.ssim));
+    EXPECT_EQ(on.lpips, off.lpips);
+    EXPECT_EQ(on.views[0].psnr, off.views[0].psnr);
+    EXPECT_EQ(on.views[0].ssim, off.views[0].ssim);
+    EXPECT_FALSE(off.psnr_aligned || off.ssim_aligned || off.lpips_aligned);
+    EXPECT_FALSE(off.views[0].psnr_aligned || off.views[0].ssim_aligned);
+
+    // The aligned scores are those of the render as rendered, aligned onto the photograph and rounded onto its grid
+    // once; rounding before the alignment as well gives other scores.
+    const auto aligned_scores = [&](const Tensor& render_image) {
+        lfs::core::Tensor displacement;
+        const auto aligned = lfs::training::image_for_metrics(
+            lfs::training::CalibrationCorrection::align_for_scoring(render_image, photo, {}, displacement), 8);
+        return std::pair{lfs::training::PSNR{1.0f}.compute(aligned, photo),
+                         lfs::training::SSIM{true}.compute_evaluation(aligned, photo, {}, false, "frame.png")};
+    };
+    const auto [rounded_once_psnr, rounded_once_ssim] = aligned_scores(source);
+    const float rounded_twice_psnr = aligned_scores(lfs::training::image_for_metrics(source, 8)).first;
+    ASSERT_TRUE(on.psnr_aligned && on.ssim_aligned);
+    EXPECT_EQ(*on.psnr_aligned, rounded_once_psnr);
+    EXPECT_NE(*on.psnr_aligned, rounded_twice_psnr);
+    // The SSIM reduction is not bitwise reproducible across separately computed maps.
+    EXPECT_NEAR(*on.ssim_aligned, rounded_once_ssim, 2e-6f);
+    EXPECT_GT(*on.psnr_aligned, nominal + 10.f);
+    EXPECT_GT(*on.ssim_aligned, on.ssim);
+    EXPECT_EQ(on.views[0].psnr_aligned, on.psnr_aligned);
+    EXPECT_EQ(on.views[0].ssim_aligned, on.ssim_aligned);
+    EXPECT_NE(on.alignment_summary.find(std::format("PSNR: {:.4f}", *on.psnr_aligned)), std::string::npos);
+
+    // metrics.csv gains exactly the three aligned columns at its end.
+    const auto off_csv = csv_lines(tmp / "off");
+    const auto on_csv = csv_lines(tmp / "on");
+    ASSERT_EQ(off_csv.size(), 2u);
+    ASSERT_EQ(on_csv.size(), 2u);
+    EXPECT_EQ(off_csv[0], EvalMetrics::to_csv_header());
+    EXPECT_EQ(on_csv[0], off_csv[0] + ",psnr_aligned,ssim_aligned,lpips_aligned");
+    const auto off_row = fields(off_csv[1]);
+    const auto on_row = fields(on_csv[1]);
+    ASSERT_EQ(on_row.size(), off_row.size() + 3);
+    for (size_t i = 0; i < off_row.size(); ++i)
+        if (i != 4) // time_per_image
+            EXPECT_EQ(on_row[i], off_row[i]) << i;
+    EXPECT_EQ(on_row[off_row.size()], std::format("{:.6f}", *on.psnr_aligned));
+    EXPECT_EQ(on_row[off_row.size() + 1], std::format("{:.6f}", *on.ssim_aligned));
+
+    // The per-image record and the report carry them too; without the option nothing mentions them.
+    const auto on_json = nlohmann::json::parse(read_text(tmp / "on" / "per_image_metrics.json"));
+    const auto& evaluation = on_json.at("frame.png").at("evaluations").at(0);
+    EXPECT_FLOAT_EQ(evaluation.at("psnr").get<float>(), on.psnr);
+    EXPECT_FLOAT_EQ(evaluation.at("psnr_aligned").get<float>(), *on.psnr_aligned);
+    EXPECT_FLOAT_EQ(evaluation.at("ssim_aligned").get<float>(), *on.ssim_aligned);
+    EXPECT_TRUE(evaluation.contains("lpips_aligned"));
+    EXPECT_EQ(read_text(tmp / "off" / "per_image_metrics.json").find("aligned"), std::string::npos);
+    EXPECT_NE(read_text(tmp / "on" / "metrics_report.txt").find("Aligned PSNR: "), std::string::npos);
+    EXPECT_EQ(read_text(tmp / "off" / "metrics_report.txt").find("Aligned"), std::string::npos);
+
+    // With pixel sets, only the headline set gets aligned scores, and every set's plain scores, FLIP among them,
+    // are those of the plain render.
+    std::filesystem::create_directories(tmp / "masks");
+    std::vector<uint8_t> keep(w * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            keep[y * w + x] = x < 80 ? 255 : 0;
+    ASSERT_TRUE(lfs::core::save_png(tmp / "masks" / "frame.png", keep.data(), w, h, 1, 8, 0));
+    std::array<EvalMetrics, 2> sets;
+    for (const bool enabled : {false, true}) {
+        auto params = make_eval_params(tmp / (enabled ? "sets_on" : "sets_off"));
+        params.optimization.calibration_correction = enabled;
+        params.optimization.eval_flip = true;
+        params.optimization.eval_mask = "masks:" + (tmp / "masks").string();
+        params.optimization.eval_mask_report = "mask,unmasked,inverted";
+        std::filesystem::create_directories(params.dataset.output_path);
+        MetricsEvaluator evaluator(params);
+        ASSERT_TRUE(evaluator.install_eval_mask_source({0, 0, 0}).has_value());
+        sets[enabled] = evaluator.evaluate_views(1, dataset, {.render = render}, Tensor::zeros({3}, Device::CUDA));
+        ASSERT_TRUE(sets[enabled].valid);
+        ASSERT_EQ(sets[enabled].views.size(), 1u);
+    }
+    for (const auto set : lfs::core::param::kEvalPixelSets) {
+        SCOPED_TRACE(lfs::core::param::eval_pixel_set_name(set));
+        const auto& plain = sets[0].views[0].sets[set];
+        const auto& with_alignment = sets[1].views[0].sets[set];
+        ASSERT_TRUE(plain && with_alignment);
+        EXPECT_EQ(with_alignment->psnr, plain->psnr);
+        EXPECT_EQ(with_alignment->ssim, plain->ssim);
+        EXPECT_EQ(with_alignment->flip, plain->flip);
+        EXPECT_FALSE(plain->psnr_aligned);
+        EXPECT_EQ(with_alignment->psnr_aligned.has_value(), set == lfs::core::param::EvalPixelSet::Mask);
+        EXPECT_EQ(with_alignment->ssim_aligned.has_value(), set == lfs::core::param::EvalPixelSet::Mask);
+    }
+    ASSERT_TRUE(sets[1].views[0].psnr_aligned);
+    EXPECT_GT(*sets[1].views[0].psnr_aligned, *sets[1].views[0].psnr + 10.f);
     std::filesystem::remove_all(tmp);
 }

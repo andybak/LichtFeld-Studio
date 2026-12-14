@@ -15,6 +15,8 @@
 using lfs::core::param::apply_explicit_training_overrides;
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -34,6 +36,31 @@ namespace {
     }
 
 } // namespace
+
+TEST(ArgumentParserTest, HeadlessScriptsWithoutDatasetPreserveOrderAndUtf8Paths) {
+    const char* argv[]{"LichtFeld-Studio", "--headless", "--python-script", "local check.py",
+                       "--python-script", "caf\xc3\xa9.py"};
+    const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_TRUE((*parsed)->optimization.headless);
+    EXPECT_TRUE((*parsed)->dataset.data_path.empty());
+    ASSERT_EQ((*parsed)->python_scripts.size(), 2);
+    EXPECT_EQ(lfs::core::path_to_utf8((*parsed)->python_scripts[0]), "local check.py");
+    EXPECT_EQ(lfs::core::path_to_utf8((*parsed)->python_scripts[1]), "caf\xc3\xa9.py");
+}
+
+TEST(ArgumentParserTest, HeadlessStillRequiresSourceWithoutScriptsOrWithTcp) {
+    const auto initial = (std::filesystem::path(make_test_path("lfs_headless_script_init")) / "initial.ply").string();
+    std::ofstream(initial).put('\n');
+    for (const std::vector<const char*> argv : {
+             std::vector<const char*>{"LichtFeld-Studio", "--headless"},
+             {"LichtFeld-Studio", "--headless", "--python-script", "check.py", "--tcp-connection"},
+             {"LichtFeld-Studio", "--headless", "--python-script", "check.py", "--init", initial.c_str()}}) {
+        const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("requires --data-path or --resume"), std::string::npos) << parsed.error();
+    }
+}
 
 // An untrained .licht on --data-path is its own destination, so
 // --output-path is optional and the project stays bound for the run.
@@ -246,6 +273,164 @@ TEST(ArgumentParserTest, ViewerBackendSelectionSurvivesParameterDefaults) {
     }
 }
 
+// Catches input paths stored as typed: a project trained from paths relative to the launch folder could not find its
+// images or initial splats when evaluated or resumed from another folder.
+TEST(ArgumentParserTest, RelativeInputPathsAreStoredAbsolute) {
+    const auto launch = std::filesystem::path(make_test_path("lfs_arg_parser_relative_inputs"));
+    std::filesystem::create_directories(launch / "scene");
+    std::ofstream(launch / "scene" / "init.ply").put('\n');
+    std::ofstream(launch / "scene" / "extra.ply").put('\n');
+    std::ofstream(launch / "scene" / "scan.obj").put('\n');
+    const auto output = make_test_path("lfs_arg_parser_relative_inputs_output");
+
+    const auto previous = std::filesystem::current_path();
+    std::filesystem::current_path(launch);
+    const auto cwd = std::filesystem::current_path();
+    const char* argv[] = {
+        "LichtFeld-Studio", "--headless", "-d", "scene", "-o", output.c_str(),
+        "--init", "./scene/init.ply", "--add-splat", "scene/../scene/extra.ply",
+        "--noise-infill-mesh", "./scene/scan.obj"};
+    auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    std::filesystem::current_path(previous);
+
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_EQ((*parsed)->dataset.data_path, cwd / "scene");
+    ASSERT_TRUE((*parsed)->init_path);
+    EXPECT_EQ(lfs::core::utf8_to_path(*(*parsed)->init_path), cwd / "scene" / "init.ply");
+    ASSERT_EQ((*parsed)->add_splat_paths.size(), 1u);
+    EXPECT_EQ((*parsed)->add_splat_paths[0], cwd / "scene" / "extra.ply");
+    EXPECT_EQ(lfs::core::utf8_to_path((*parsed)->optimization.noise_infill_mesh), cwd / "scene" / "scan.obj");
+}
+
+// Catches the flag not reaching the optimization parameters or values the converter cannot allocate passing parse.
+TEST(ArgumentParserTest, InitMeshResolutionIsParsedAndBounded) {
+    const auto data_path = make_test_path("lfs_arg_parser_mesh_resolution_data");
+    const auto output_path = make_test_path("lfs_arg_parser_mesh_resolution_output");
+    for (const auto& [value, accepted] : {std::pair{"512", true}, std::pair{"15", false}, std::pair{"2049", false}}) {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+            "--output-path", output_path.c_str(), "--init-mesh-resolution", value};
+        const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_EQ(parsed.has_value(), accepted) << value;
+        if (accepted)
+            EXPECT_EQ((*parsed)->optimization.init_mesh_resolution, 512);
+        else
+            EXPECT_NE(parsed.error().find("init_mesh_resolution"), std::string::npos) << parsed.error();
+    }
+}
+
+// Catches the flag not reaching the optimization parameters, or a missing mesh passing parse.
+TEST(ArgumentParserTest, NoiseInfillMeshIsParsedAndMustExist) {
+    const auto data_path = make_test_path("lfs_arg_parser_noise_infill_data");
+    const auto output_path = make_test_path("lfs_arg_parser_noise_infill_output");
+    const auto mesh_path = (std::filesystem::path(make_test_path("lfs_arg_parser_noise_infill_mesh")) / "scan.obj").string();
+    std::filesystem::remove(mesh_path);
+    const char* argv[] = {
+        "LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+        "--output-path", output_path.c_str(), "--noise-infill-mesh", mesh_path.c_str()};
+    const auto missing = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_FALSE(missing);
+    EXPECT_NE(missing.error().find("Noise infill mesh does not exist"), std::string::npos) << missing.error();
+
+    std::ofstream(mesh_path).put('\n');
+    const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_EQ((*parsed)->optimization.noise_infill_mesh, mesh_path);
+    std::filesystem::remove(mesh_path);
+}
+
+// Catches an evaluation that would run without the mesh the green infill needs and only warn at its end, or a stop whose
+// message does not name the flags to add.
+TEST(ArgumentParserTest, EvalGreenInfillWithoutAMeshStopsNamingTheFlagsToAdd) {
+    const auto data_path = make_test_path("lfs_arg_parser_green_infill_data");
+    const auto output_path = make_test_path("lfs_arg_parser_green_infill_output");
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                              "--output-path", output_path.c_str(), "--eval-green-infill"};
+        const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("--noise-infill-mesh"), std::string::npos) << parsed.error();
+        EXPECT_NE(parsed.error().find("--eval-mask mesh:"), std::string::npos) << parsed.error();
+    }
+    {
+        const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                              "--output-path", output_path.c_str(), "--eval-green-infill", "--eval-mask", "bbox:0,0,0,1,1,1"};
+        const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed) << "a box is no mesh";
+        EXPECT_NE(parsed.error().find("needs a mesh"), std::string::npos) << parsed.error();
+    }
+}
+
+// Catches the mesh check running before the config file is read, which rejects a mesh only the config names, and a config
+// that turns the option on without a mesh passing the check.
+TEST(ArgumentParserTest, EvalGreenInfillTakesItsMeshFromTheConfigFile) {
+    const auto dir = std::filesystem::path(make_test_path("lfs_arg_parser_green_infill_config"));
+    const auto data_path = (dir / "data").string();
+    const auto output_path = (dir / "output").string();
+    const auto config_path = (dir / "optimization.json").string();
+    const auto mesh_path = (dir / "scan.obj").string();
+    std::filesystem::create_directories(data_path);
+    std::filesystem::create_directories(output_path);
+    std::ofstream(mesh_path).put('\n');
+    const auto parse_with = [&](const nlohmann::json& fields) {
+        auto config = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
+        config.update(fields);
+        std::ofstream(config_path) << config.dump(2);
+        const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                              "--output-path", output_path.c_str(), "--config", config_path.c_str(), "--eval-green-infill"};
+        return lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    };
+    for (const nlohmann::json& fields : {nlohmann::json{{"noise_infill_mesh", mesh_path}},
+                                         nlohmann::json{{"enable_eval", true}, {"eval_mask", "mesh:" + mesh_path}}}) {
+        SCOPED_TRACE(fields.dump());
+        const auto parsed = parse_with(fields);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->optimization.eval_green_infill);
+    }
+    const auto without_mesh = parse_with(nlohmann::json::object());
+    ASSERT_FALSE(without_mesh);
+    EXPECT_NE(without_mesh.error().find("needs a mesh"), std::string::npos) << without_mesh.error();
+}
+
+// Catches the flag not turning the evaluation on, or one of the two meshes not being taken.
+TEST(ArgumentParserTest, EvalGreenInfillTakesEitherMesh) {
+    const auto data_path = make_test_path("lfs_arg_parser_green_infill_data");
+    const auto output_path = make_test_path("lfs_arg_parser_green_infill_output");
+    const auto mesh_path = (std::filesystem::path(make_test_path("lfs_arg_parser_green_infill_mesh")) / "scan.obj").string();
+    std::ofstream(mesh_path).put('\n');
+    const auto eval_mask = "mesh:" + mesh_path;
+    for (const std::array<const char*, 2> mesh : {std::array<const char*, 2>{"--noise-infill-mesh", mesh_path.c_str()},
+                                                  std::array<const char*, 2>{"--eval-mask", eval_mask.c_str()}}) {
+        SCOPED_TRACE(mesh[0]);
+        const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                              "--output-path", output_path.c_str(), "--eval-green-infill", mesh[0], mesh[1]};
+        const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->optimization.eval_green_infill);
+        EXPECT_TRUE((*parsed)->optimization.enable_eval);
+        const auto found = lfs::core::param::eval_green_infill_mesh((*parsed)->optimization);
+        ASSERT_TRUE(found);
+        EXPECT_EQ(lfs::core::utf8_to_path(std::string(*found)), std::filesystem::path(mesh_path));
+    }
+    std::filesystem::remove(mesh_path);
+}
+
+// Catches an evaluation option missing from the eval command's help, or one without its description.
+TEST(ArgumentParserTest, EvalHelpDescribesTheEvaluationOptions) {
+    const char* argv[] = {"LichtFeld-Studio", "eval", "--help"};
+    testing::internal::CaptureStdout();
+    const auto parsed = lfs::io::args::parse_args(static_cast<int>(std::size(argv)), argv);
+    std::fflush(stdout);
+    const std::string help = testing::internal::GetCapturedStdout();
+    ASSERT_TRUE(parsed);
+    EXPECT_TRUE(std::holds_alternative<lfs::io::args::HelpMode>(*parsed));
+    for (const char* flag : {"--eval-all", "--eval-mask", "--eval-mask-report", "--eval-mask-opacity", "--eval-flip",
+                             "--eval-green-infill", "--noise-infill-mesh", "--no-save-eval-images",
+                             "--no-calibration-correction"})
+        EXPECT_NE(help.find(flag), std::string::npos) << flag;
+    EXPECT_NE(help.find("opaque green filling the inside of a mesh"), std::string::npos) << help;
+}
+
 TEST(ArgumentParserTest, RejectsUnknownLogLevels) {
     const auto data_path = make_test_path("lfs_arg_parser_log_level_data");
     const auto output_path = make_test_path("lfs_arg_parser_log_level_output");
@@ -319,6 +504,46 @@ TEST(ArgumentParserTest,
         project);
     EXPECT_FALSE(
         (*resume_parsed)->resume_checkpoint);
+}
+
+// Catches the compare subcommand falling through to training, losing its flags, or accepting masks it cannot
+// build without a trained model.
+TEST(ArgumentParserTest, CompareSubcommandParsesAndRejectsTrainedModelMasks) {
+    const auto directory = std::filesystem::path(make_test_path("lfs_arg_parser_compare"));
+    std::filesystem::create_directories(directory / "reference");
+    std::filesystem::create_directories(directory / "test");
+    const auto reference = (directory / "reference").string();
+    const auto test = (directory / "test").string();
+    const auto splat = (directory / "init.ply").string();
+    std::ofstream(splat).put('\n');
+    const auto splat_spec = "splat:" + splat;
+
+    const char* argv[] = {"LichtFeld-Studio", "compare", reference.c_str(), test.c_str(), "--eval-mask",
+                          splat_spec.c_str(), "--eval-mask-opacity", "0.5", "--eval-space", "undistorted",
+                          "--eval-flip", "--eval-bit-depth", "16", "--save-images"};
+    const auto parsed = lfs::io::args::parse_args(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed) << parsed.error();
+    const auto* mode = std::get_if<lfs::io::args::CompareMode>(&*parsed);
+    ASSERT_NE(mode, nullptr);
+    const auto& evaluation = mode->params.evaluation;
+    EXPECT_EQ(evaluation.eval_mask, "splat:" + lfs::core::path_to_utf8(std::filesystem::weakly_canonical(splat)));
+    EXPECT_FLOAT_EQ(evaluation.eval_mask_opacity, 0.5f);
+    EXPECT_EQ(evaluation.eval_space, lfs::core::param::EvalSpace::Undistorted);
+    EXPECT_TRUE(evaluation.eval_flip);
+    EXPECT_TRUE(evaluation.enable_save_eval_images);
+    EXPECT_EQ(evaluation.eval_bit_depth, lfs::core::param::EvalBitDepth::Sixteen);
+    EXPECT_FALSE(evaluation.calibration_correction);
+    EXPECT_EQ(mode->params.output_path, std::filesystem::weakly_canonical(directory) / "test_compare");
+
+    for (const std::vector<const char*>& bad : std::vector<std::vector<const char*>>{
+             {"LichtFeld-Studio", "compare", reference.c_str(), test.c_str(), "--eval-mask", "cropbox"},
+             {"LichtFeld-Studio", "compare", reference.c_str(), test.c_str(), "--eval-mask", "depth:1,2"},
+             {"LichtFeld-Studio", "compare", reference.c_str(), test.c_str(), "--eval-mask", "points:2,3"},
+             {"LichtFeld-Studio", "compare", reference.c_str(), test.c_str(), "--eval-mask", splat_spec.c_str(),
+              "--eval-mask-opacity", "1.5"},
+             {"LichtFeld-Studio", "compare", reference.c_str(), splat.c_str()}}) {
+        EXPECT_FALSE(lfs::io::args::parse_args(static_cast<int>(bad.size()), bad.data())) << bad.back();
+    }
 }
 
 // Catches rejecting --eval-space on a resume, where --undistort comes from the project.
@@ -482,7 +707,7 @@ TEST(ArgumentParserTest,
 
     EXPECT_EQ(
         (*parsed)->save_project_at_iteration,
-        std::optional<size_t>(7000));
+        std::vector<size_t>{7000});
     EXPECT_TRUE((*parsed)->save_project_path.empty());
 }
 
@@ -509,7 +734,7 @@ TEST(ArgumentParserTest,
 
     EXPECT_EQ(
         (*parsed)->save_project_at_iteration,
-        std::optional<size_t>(7000));
+        std::vector<size_t>{7000});
     EXPECT_TRUE((*parsed)->save_project_path.empty());
     EXPECT_NE(
         (*parsed)->save_project_path,
@@ -1288,6 +1513,63 @@ TEST(ArgumentParserTest, LichtRejectsMissingArgumentsAndAcceptsHelp) {
     }
 }
 
+TEST(ArgumentParserTest, LichtParsesCheckpointActions) {
+    const auto root = std::filesystem::path(
+        make_test_path("lfs_arg_parser_licht_checkpoints"));
+    const auto project = root / "project.licht";
+    std::ofstream(project).put('\n');
+    const auto project_text = project.string();
+    using Action = lfs::io::args::LichtMode::Action;
+    const auto parse = [&](std::vector<const char*> arguments) {
+        arguments.insert(arguments.begin(), {"LichtFeld-Studio", "licht", project_text.c_str()});
+        return lfs::io::args::parse_args(static_cast<int>(arguments.size()), arguments.data());
+    };
+    const auto mode = [](const auto& parsed) {
+        return std::get_if<lfs::io::args::LichtMode>(&*parsed);
+    };
+    {
+        const auto parsed = parse({"--checkpoints"});
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_NE(mode(parsed), nullptr);
+        EXPECT_EQ(mode(parsed)->action, Action::LIST_CHECKPOINTS);
+    }
+    {
+        const auto parsed = parse({"--prune-checkpoints"});
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_NE(mode(parsed), nullptr);
+        EXPECT_EQ(mode(parsed)->action, Action::PRUNE_CHECKPOINTS);
+        EXPECT_EQ(mode(parsed)->keep_checkpoints, 0u);
+    }
+    {
+        const auto parsed = parse({"--prune-checkpoints", "--keep", "2"});
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_NE(mode(parsed), nullptr);
+        EXPECT_EQ(mode(parsed)->keep_checkpoints, 2u);
+    }
+    {
+        const auto parsed = parse({"--remove-checkpoints", "15000,7000,15000"});
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_NE(mode(parsed), nullptr);
+        EXPECT_EQ(mode(parsed)->action, Action::REMOVE_CHECKPOINTS);
+        EXPECT_EQ(mode(parsed)->checkpoint_iterations, (std::vector<std::int32_t>{7000, 15000}));
+    }
+    for (const auto& arguments : std::vector<std::vector<const char*>>{
+             {"--prune-checkpoints", "--keep"},
+             {"--prune-checkpoints", "--keep", "-1"},
+             {"--prune-checkpoints", "--keep", "two"},
+             {"--prune-checkpoints", "--keep", "1", "extra"},
+             {"--prune-checkpoints", "7000"},
+             {"--remove-checkpoints"},
+             {"--remove-checkpoints", "7000,,15000"},
+             {"--remove-checkpoints", "7000x"},
+             {"--checkpoints", "extra"},
+             {"--compact"},
+         }) {
+        const auto parsed = parse(arguments);
+        EXPECT_FALSE(parsed) << arguments.front();
+    }
+}
+
 TEST(ArgumentParserTest, Mesh2SplatRejectsOutputSuffixThatConflictsWithFormat) {
     const auto directory = std::filesystem::path(
         make_test_path("lfs_arg_parser_mesh2splat_suffix"));
@@ -1386,8 +1668,20 @@ TEST(ArgumentParserTest, ConvertHelpListsLichtProjectInput) {
 
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     EXPECT_TRUE(std::holds_alternative<lfs::io::args::HelpMode>(*parsed));
-    EXPECT_NE(help.find(".licht (project)"), std::string::npos);
+    EXPECT_NE(help.find(".licht (visible splat nodes of a project"), std::string::npos);
     EXPECT_NE(help.find("LichtFeld-Studio convert project.licht output.ply"), std::string::npos);
+}
+
+TEST(ArgumentParserTest, ConvertCapabilitiesPrintsStableIdentifiersWithoutInput) {
+    // The Blender plugin matches this line exactly before downloading a Portal project.
+    const char* argv[] = {"LichtFeld-Studio", "convert", "--capabilities"};
+    testing::internal::CaptureStdout();
+    auto parsed = lfs::io::args::parse_args(static_cast<int>(std::size(argv)), argv);
+    const auto output = testing::internal::GetCapturedStdout();
+
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    EXPECT_TRUE(std::holds_alternative<lfs::io::args::HelpMode>(*parsed));
+    EXPECT_EQ(output, "visible-project-splats-v1\n");
 }
 
 TEST(ArgumentParserTest, TrainingParsesAddSplats) {
@@ -1561,6 +1855,166 @@ TEST(ArgumentParserTest, TrainingParsesCropBoxLossWeight) {
     auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     EXPECT_FLOAT_EQ((*parsed)->optimization.cropbox_loss_weight, 0.4f);
+}
+
+// Catches the color variance flags not reaching the training parameters, also beside the
+// exposure correction MRNF turns on by default.
+TEST(ArgumentParserTest, TrainingParsesColorVarianceLoss) {
+    const auto data_path = make_test_path("lfs_arg_parser_color_variance_data");
+    const auto output_path = make_test_path("lfs_arg_parser_color_variance_output");
+    const auto parse = [&](const char* warmup) {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(), "--output-path", output_path.c_str(),
+            "--color-variance-weight", "0.5", warmup};
+        return lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    };
+
+    auto parsed = parse("--color-variance-warmup-iters=15000");
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    EXPECT_TRUE((*parsed)->optimization.use_exposure_correction);
+    EXPECT_FLOAT_EQ((*parsed)->optimization.color_variance_weight, 0.5f);
+    EXPECT_EQ((*parsed)->optimization.color_variance_warmup_iters, 15000u);
+    EXPECT_TRUE((*parsed)->cli_step_values_set);
+    EXPECT_FALSE(parse("--color-variance-warmup-iters=-1").has_value());
+}
+
+TEST(ArgumentParserTest, TrainingParsesCropBoxRegionOfInterest) {
+    const auto data_path = make_test_path("lfs_arg_parser_cropbox_data");
+    const auto output_path = make_test_path("lfs_arg_parser_cropbox_output");
+
+    const char* argv[] = {
+        "LichtFeld-Studio",
+        "--headless",
+        "--data-path",
+        data_path.c_str(),
+        "--output-path",
+        output_path.c_str(),
+        "--cropbox",
+        "-0.5, -0.25,0,0.5,0.25 ,1.75",
+        "--cropbox-loss-weight",
+        "0"};
+
+    auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    ASSERT_TRUE((*parsed)->cropbox.has_value());
+    EXPECT_EQ(*(*parsed)->cropbox, (std::array<float, 6>{-0.5f, -0.25f, 0.f, 0.5f, 0.25f, 1.75f}));
+    EXPECT_FLOAT_EQ((*parsed)->optimization.cropbox_loss_weight, 0.f);
+}
+
+// Catches --crop not reaching the training parameters, or being on without the flag.
+TEST(ArgumentParserTest, TrainingParsesCropAtTheEnd) {
+    const auto data_path = make_test_path("lfs_arg_parser_crop_data");
+    const auto output_path = make_test_path("lfs_arg_parser_crop_output");
+    const auto parse = [&](const bool crop) {
+        std::vector<const char*> argv{"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                                      "--output-path", output_path.c_str(), "--cropbox", "-1,-1,-1,1,1,1"};
+        if (crop)
+            argv.push_back("--crop");
+        return lfs::io::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+    };
+
+    const auto cropped = parse(true);
+    ASSERT_TRUE(cropped.has_value()) << cropped.error();
+    EXPECT_TRUE((*cropped)->optimization.crop_to_cropbox);
+
+    const auto kept = parse(false);
+    ASSERT_TRUE(kept.has_value()) << kept.error();
+    EXPECT_FALSE((*kept)->optimization.crop_to_cropbox);
+}
+
+// Catches --crop accepted without a region of interest to crop to.
+TEST(ArgumentParserTest, TrainingRejectsCropWithoutCropBox) {
+    const auto data_path = make_test_path("lfs_arg_parser_crop_without_box_data");
+    const auto output_path = make_test_path("lfs_arg_parser_crop_without_box_output");
+    const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                          "--output-path", output_path.c_str(), "--crop"};
+
+    const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_NE(parsed.error().find("--cropbox"), std::string::npos);
+}
+
+TEST(ArgumentParserTest, TrainingRejectsCropBoxWithoutVolume) {
+    const auto data_path = make_test_path("lfs_arg_parser_invalid_cropbox_data");
+    const auto output_path = make_test_path("lfs_arg_parser_invalid_cropbox_output");
+
+    for (const char* box : {"0,0,0,1,1", "0,0,0,1,1,1,1", "0,0,1,1,1,1", "a,0,0,1,1,1"}) {
+        SCOPED_TRACE(box);
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "--headless",
+            "--data-path",
+            data_path.c_str(),
+            "--output-path",
+            output_path.c_str(),
+            "--cropbox",
+            box};
+
+        auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed.has_value());
+        EXPECT_NE(parsed.error().find("Invalid --cropbox"), std::string::npos) << parsed.error();
+    }
+}
+
+// Catches --cropbox-rotation not reaching the parameters or training_config.json, or set without the flag.
+TEST(ArgumentParserTest, TrainingParsesCropBoxRotation) {
+    const auto data_path = make_test_path("lfs_arg_parser_cropbox_rotation_data");
+    const auto output_path = make_test_path("lfs_arg_parser_cropbox_rotation_output");
+    const auto parse = [&](const char* rotation) {
+        std::vector<const char*> argv{"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                                      "--output-path", output_path.c_str(), "--cropbox", "-1,-2,-3,1,2,3"};
+        if (rotation) {
+            argv.push_back("--cropbox-rotation");
+            argv.push_back(rotation);
+        }
+        return lfs::io::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+    };
+
+    const auto rotated = parse("-30, 45.5 ,400");
+    ASSERT_TRUE(rotated.has_value()) << rotated.error();
+    ASSERT_TRUE((*rotated)->cropbox_rotation.has_value());
+    EXPECT_EQ(*(*rotated)->cropbox_rotation, (std::array<float, 3>{-30.f, 45.5f, 400.f}));
+
+    const auto config_path = std::filesystem::path(make_test_path("lfs_arg_parser_cropbox_rotation_config")) /
+                             "training_config.json";
+    const auto saved = lfs::core::param::save_training_parameters_to_json(**rotated, config_path);
+    ASSERT_TRUE(saved.has_value()) << saved.error();
+    std::ifstream config_file(config_path);
+    const auto config = nlohmann::json::parse(config_file);
+    EXPECT_EQ(config.at("cropbox"), nlohmann::json::parse("[-1, -2, -3, 1, 2, 3]"));
+    EXPECT_EQ(config.at("cropbox_rotation"), nlohmann::json::parse("[-30, 45.5, 400]"));
+
+    const auto unrotated = parse(nullptr);
+    ASSERT_TRUE(unrotated.has_value()) << unrotated.error();
+    EXPECT_FALSE((*unrotated)->cropbox_rotation.has_value());
+}
+
+TEST(ArgumentParserTest, TrainingRejectsCropBoxRotationWithoutCropBox) {
+    const auto data_path = make_test_path("lfs_arg_parser_cropbox_rotation_without_box_data");
+    const auto output_path = make_test_path("lfs_arg_parser_cropbox_rotation_without_box_output");
+    const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                          "--output-path", output_path.c_str(), "--cropbox-rotation", "0,0,30"};
+
+    const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_FALSE(parsed.has_value());
+    EXPECT_NE(parsed.error().find("--cropbox-rotation"), std::string::npos) << parsed.error();
+    EXPECT_NE(parsed.error().find("needs --cropbox"), std::string::npos) << parsed.error();
+}
+
+TEST(ArgumentParserTest, TrainingRejectsCropBoxRotationWithoutThreeFiniteNumbers) {
+    const auto data_path = make_test_path("lfs_arg_parser_invalid_cropbox_rotation_data");
+    const auto output_path = make_test_path("lfs_arg_parser_invalid_cropbox_rotation_output");
+
+    for (const char* rotation : {"0,30", "0,0,30,0", "0,,30", "a,0,0", "nan,0,0", "0,inf,0", "0,0,1e40"}) {
+        SCOPED_TRACE(rotation);
+        const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                              "--output-path", output_path.c_str(), "--cropbox", "-1,-1,-1,1,1,1",
+                              "--cropbox-rotation", rotation};
+
+        const auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_FALSE(parsed.has_value());
+        EXPECT_NE(parsed.error().find("Invalid --cropbox-rotation"), std::string::npos) << parsed.error();
+    }
 }
 
 TEST(ArgumentParserTest, TrainingRejectsCropBoxLossWeightOutsideUnitInterval) {
@@ -1741,6 +2195,41 @@ TEST(ArgumentParserTest, TrainingRejectsOutOfRangeNumericFlags) {
         static_cast<int>(zero_warmup_argv.size()), zero_warmup_argv.data());
     ASSERT_TRUE(parsed.has_value()) << parsed.error();
     EXPECT_EQ((*parsed)->optimization.perf_bench_warmup, 0);
+}
+
+// Sharpen flags reach LoadingParams and the --resume overlay; out-of-range values and unknown kernels are rejected.
+TEST(ArgumentParserTest, SharpenFlagsLandInLoadingParamsAndRejectOutOfRangeValues) {
+    const auto data_path = make_test_path("lfs_arg_parser_sharpen_data");
+    const auto output_path = make_test_path("lfs_arg_parser_sharpen_output");
+    const auto parse = [&](const std::vector<std::string>& extra) {
+        std::vector<std::string> args{"LichtFeld-Studio", "--headless", "--data-path", data_path, "--output-path", output_path};
+        args.insert(args.end(), extra.begin(), extra.end());
+        std::vector<const char*> argv;
+        for (const auto& arg : args)
+            argv.push_back(arg.c_str());
+        return lfs::io::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+    };
+
+    auto parsed = parse({"--sharpen-kernel", "laplacian8", "--sharpen-amount", "1.5", "--sharpen-threshold", "0.02"});
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    const auto& sharpen = (*parsed)->dataset.loading_params.sharpen;
+    EXPECT_EQ(sharpen.kernel, lfs::core::SharpenKernel::Laplacian8);
+    EXPECT_FLOAT_EQ(sharpen.amount, 1.5f);
+    EXPECT_FLOAT_EQ(sharpen.radius, 1.0f);
+    EXPECT_FLOAT_EQ(sharpen.threshold, 0.02f);
+    const auto overlay = nlohmann::json::parse((*parsed)->overrides.dataset_json);
+    EXPECT_EQ(overlay["loading_params"]["sharpen_kernel"], "laplacian8");
+    EXPECT_FLOAT_EQ(overlay["loading_params"]["sharpen_amount"].get<float>(), 1.5f);
+    EXPECT_FALSE(overlay["loading_params"].contains("sharpen_radius"));
+
+    for (const auto& [flag, value, field] : {std::array<std::string, 3>{"--sharpen-amount", "5.5", "sharpen_amount"},
+                                             std::array<std::string, 3>{"--sharpen-radius", "0.1", "sharpen_radius"},
+                                             std::array<std::string, 3>{"--sharpen-threshold", "1.5", "sharpen_threshold"},
+                                             std::array<std::string, 3>{"--sharpen-kernel", "box", "'box'"}}) {
+        const auto rejected = parse({flag, value});
+        ASSERT_FALSE(rejected.has_value()) << flag;
+        EXPECT_NE(rejected.error().find(field), std::string::npos) << rejected.error();
+    }
 }
 
 TEST(ArgumentParserTest, NegativeShDegreeIntervalReportsSuppliedValue) {
@@ -2433,6 +2922,38 @@ TEST(ArgumentParserTest, EvalStepsAcceptCommaListsAndRepeats) {
     EXPECT_EQ((*parsed)->optimization.eval_steps, (std::vector<size_t>{1000, 7000, 30000}));
 }
 
+// Catches --save-project-at-iter dropping a value of its comma list or accepting something that is not
+// an iteration of the run or several iterations without --save-project-path, and --save-project-path being
+// accepted without it or without .licht.
+TEST(ArgumentParserTest, SaveProjectAtIterAcceptsCommaListsAndRejectsBadValues) {
+    const auto data_path = make_test_path("lfs_arg_parser_save_project_list_data");
+    const auto output_path = make_test_path("lfs_arg_parser_save_project_list_output");
+    const auto parse = [&](std::vector<const char*> extra) {
+        std::vector<const char*> argv = {"LichtFeld-Studio", "-d", data_path.c_str(), "-o", output_path.c_str()};
+        argv.insert(argv.end(), extra.begin(), extra.end());
+        return lfs::io::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+    };
+
+    auto parsed = parse({"--save-project-at-iter", "15000, 7000,15000", "--save-project-path", "out.licht"});
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    EXPECT_EQ((*parsed)->save_project_at_iteration, (std::vector<size_t>{7000, 15000}));
+    EXPECT_EQ((*parsed)->save_project_path, std::filesystem::path("out.licht"));
+
+    for (const auto& bad : std::vector<std::vector<const char*>>{
+             {"--save-project-at-iter", "0"},
+             {"--save-project-at-iter", "7000,"},
+             {"--save-project-at-iter", "abc"},
+             {"--save-project-at-iter", "7000,999999999", "--save-project-path", "out.licht"},
+             {"--save-project-at-iter", "7000,15000"},
+             {"--save-project-path", "out.licht"},
+             {"--save-project-at-iter", "7000", "--save-project-path", "out"},
+         }) {
+        auto rejected = parse(bad);
+        ASSERT_FALSE(rejected.has_value()) << bad.back();
+        EXPECT_NE(rejected.error().find("--save-project-"), std::string::npos) << rejected.error();
+    }
+}
+
 // Catches a parser that accepts only one spelling or fails to store the selected enum value.
 TEST(ArgumentParserTest, EvalSpaceAcceptsBothRegisteredValues) {
     const auto data_path = make_test_path("lfs_arg_parser_eval_space_data");
@@ -2735,7 +3256,6 @@ TEST(ArgumentParserTest, EvalMeshMaskStoresAbsolutePathAndSurvivesResume) {
         "--eval",
         "--eval-mask",
         spec.c_str(),
-        "--eval-mask-invert",
     };
     const auto parsed = lfs::io::args::parse_args_and_params(
         static_cast<int>(std::size(argv)), argv);
@@ -2743,21 +3263,16 @@ TEST(ArgumentParserTest, EvalMeshMaskStoresAbsolutePathAndSurvivesResume) {
     const auto expected = lfs::core::path_to_utf8(
         std::filesystem::weakly_canonical(mesh));
     EXPECT_EQ((*parsed)->optimization.eval_mask, expected);
-    EXPECT_TRUE((*parsed)->optimization.eval_mask_invert);
     EXPECT_TRUE((*parsed)->overrides.has_optimization_key("eval_mask"));
-    EXPECT_TRUE((*parsed)->overrides.has_optimization_key("eval_mask_invert"));
 
     const auto round_trip = lfs::core::param::OptimizationParameters::from_json(
         (*parsed)->optimization.to_json());
     EXPECT_EQ(round_trip.eval_mask, expected);
-    EXPECT_TRUE(round_trip.eval_mask_invert);
 
     lfs::core::param::TrainingParameters restored;
     restored.optimization.eval_mask.clear();
-    restored.optimization.eval_mask_invert = false;
     apply_explicit_training_overrides(restored, (*parsed)->overrides);
     EXPECT_EQ(restored.optimization.eval_mask, expected);
-    EXPECT_TRUE(restored.optimization.eval_mask_invert);
 }
 
 // Catches a box spec that is stored unnormalized, lost on resume, or accepted when malformed.
@@ -2780,6 +3295,59 @@ TEST(ArgumentParserTest, EvalBoxMaskNormalizesSurvivesResumeAndRejectsMalformedB
         params.eval_mask = spec;
         EXPECT_FALSE(params.validate().empty()) << spec;
     }
+}
+
+// Catches report lists that lose their order, are not stored in the project and the explicit overrides, accept an
+// entry they cannot score or turn on without an evaluation or a mask; and compare ignoring the option.
+TEST(ArgumentParserTest, EvalMaskReportKeepsTheOrderSurvivesResumeAndRejectsBadLists) {
+    const auto parse = [](const char* report) {
+        const char* argv[] = {"LichtFeld-Studio", "--eval", "--eval-mask", "bbox:-1,-1,-1,1,1,1", report};
+        return lfs::io::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    };
+    for (const auto& [report, stored] : {std::pair{"--eval-mask-report=mask", "mask"},
+                                         std::pair{"--eval-mask-report=inverted, mask", "inverted,mask"},
+                                         std::pair{"--eval-mask-report=unmasked,inverted,mask", "unmasked,inverted,mask"}}) {
+        SCOPED_TRACE(report);
+        const auto parsed = parse(report);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->optimization.eval_mask_report, stored);
+        EXPECT_EQ(lfs::core::param::OptimizationParameters::from_json((*parsed)->optimization.to_json()).eval_mask_report,
+                  stored);
+        lfs::core::param::TrainingParameters restored;
+        apply_explicit_training_overrides(restored, (*parsed)->overrides);
+        EXPECT_EQ(restored.optimization.eval_mask_report, stored);
+    }
+
+    for (const char* bad : {"--eval-mask-report=mask,background", "--eval-mask-report=mask,mask",
+                            "--eval-mask-report=mask,", "--eval-mask-report="}) {
+        const auto parsed = parse(bad);
+        ASSERT_FALSE(parsed) << bad;
+        EXPECT_NE(parsed.error().find("--eval-mask-report"), std::string::npos) << parsed.error();
+    }
+    const char* without_eval[] = {"LichtFeld-Studio", "--eval-mask-report=mask,unmasked"};
+    EXPECT_FALSE(lfs::io::args::parse_args_and_params(static_cast<int>(std::size(without_eval)), without_eval));
+    const char* without_mask[] = {"LichtFeld-Studio", "--eval", "--eval-mask-report=inverted"};
+    const auto unmasked_run = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(without_mask)), without_mask);
+    ASSERT_FALSE(unmasked_run);
+    EXPECT_NE(unmasked_run.error().find("needs --eval-mask"), std::string::npos) << unmasked_run.error();
+
+    const auto directory = std::filesystem::path(make_test_path("lfs_arg_parser_compare_report"));
+    std::filesystem::create_directories(directory / "reference");
+    std::filesystem::create_directories(directory / "test");
+    std::filesystem::create_directories(directory / "masks");
+    const auto reference = (directory / "reference").string();
+    const auto test = (directory / "test").string();
+    const auto masks = "masks:" + (directory / "masks").string();
+    const char* compare_argv[] = {"LichtFeld-Studio", "compare", reference.c_str(), test.c_str(),
+                                  "--eval-mask", masks.c_str(), "--eval-mask-report=inverted,unmasked"};
+    const auto compared = lfs::io::args::parse_args(static_cast<int>(std::size(compare_argv)), compare_argv);
+    ASSERT_TRUE(compared) << compared.error();
+    const auto* mode = std::get_if<lfs::io::args::CompareMode>(&*compared);
+    ASSERT_NE(mode, nullptr);
+    EXPECT_EQ(mode->params.evaluation.eval_mask_report, "inverted,unmasked");
+    const char* compare_bad[] = {"LichtFeld-Studio", "compare", reference.c_str(), test.c_str(),
+                                 "--eval-mask-report=inverted"};
+    EXPECT_FALSE(lfs::io::args::parse_args(static_cast<int>(std::size(compare_bad)), compare_bad));
 }
 
 // Catches a folder, depth or crop box source that is stored unnormalized or accepted when malformed, and
@@ -2809,10 +3377,10 @@ TEST(ArgumentParserTest, EvalFolderDepthAndCropBoxMasksParseAndValidate) {
     ASSERT_TRUE(parsed_none) << parsed_none.error();
     lfs::core::param::TrainingParameters resumed;
     resumed.optimization.eval_mask = "points:2,3";
-    resumed.optimization.eval_mask_invert = true;
+    resumed.optimization.eval_mask_report = "inverted";
     apply_explicit_training_overrides(resumed, (*parsed_none)->overrides);
     EXPECT_TRUE(resumed.optimization.eval_mask.empty());
-    EXPECT_FALSE(resumed.optimization.eval_mask_invert);
+    EXPECT_TRUE(resumed.optimization.eval_mask_report.empty());
 
     const char* cropbox[] = {"LichtFeld-Studio", "--eval", "--eval-mask", "cropbox"};
     const auto parsed_cropbox = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(cropbox)), cropbox);
@@ -2904,9 +3472,7 @@ TEST(ArgumentParserTest, EvalMeshMaskRejectsInvalidSourceFileAndFlagCombinations
         {{"LichtFeld-Studio", "--eval", "--eval-mask", missing_spec.c_str()},
          "does not exist"},
         {{"LichtFeld-Studio", "--eval-mask", mesh_spec.c_str()},
-         "need --eval"},
-        {{"LichtFeld-Studio", "--eval", "--eval-mask-invert"},
-         "needs --eval-mask"},
+         "needs --eval"},
     };
     for (const auto& [arguments, expected] : cases) {
         const auto parsed = lfs::io::args::parse_args_and_params(
@@ -2997,7 +3563,7 @@ TEST(ArgumentParserTest, IterationsAloneRescalesTimetable) {
     EXPECT_FLOAT_EQ(opt.image_count_scaler, 1.f);
     EXPECT_EQ(opt.stop_refine, 6'650u);
     EXPECT_EQ(opt.refine_every, 38u);
-    EXPECT_EQ(opt.sh_degree_interval, 233u);
+    EXPECT_EQ(opt.sh_degree_interval, 1u); // MRNF raises the SH degree every step.
     EXPECT_EQ(opt.eval_steps, expected_steps);
     EXPECT_EQ(opt.save_steps, expected_steps);
 }
@@ -3094,4 +3660,55 @@ TEST(ArgumentParserTest, JoinedShortIterationValueIsUsed) {
     ASSERT_TRUE(parsed) << parsed.error();
     EXPECT_EQ((*parsed)->optimization.iterations, 2500u);
     EXPECT_TRUE((*parsed)->cli_iterations_set);
+}
+
+// Catches calibration correction losing its default, its off switch for training and eval, or the recorded
+// override that makes the switch win over a resumed run's own setting.
+TEST(ArgumentParserTest, CalibrationCorrectionIsOnByDefaultAndTurnsOff) {
+    using lfs::core::param::OptimizationParameters;
+    for (const auto& defaults : {OptimizationParameters{}, OptimizationParameters::mrnf_defaults(),
+                                 OptimizationParameters::mcmc_defaults(), OptimizationParameters::igs_plus_defaults()})
+        EXPECT_TRUE(defaults.calibration_correction);
+    OptimizationParameters defaults;
+    EXPECT_EQ(defaults.calibration_correction_start_iteration(), 1000);
+    defaults.steps_scaler = .7506f;
+    EXPECT_EQ(defaults.calibration_correction_start_iteration(), 751);
+    // Zero or below means no step scaling, and the correction never starts on the untrained scene.
+    for (const float unscaled : {0.f, -1.f}) {
+        defaults.steps_scaler = unscaled;
+        EXPECT_EQ(defaults.calibration_correction_start_iteration(), 1000) << unscaled;
+    }
+    defaults.steps_scaler = 1e-4f;
+    EXPECT_EQ(defaults.calibration_correction_start_iteration(), 1);
+
+    const auto data = make_test_path("calibration_args");
+    const char* plain[]{"trainer", "--headless", "-d", data.c_str(), "-o", data.c_str()};
+    auto parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(plain)), plain);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_TRUE((*parsed)->optimization.calibration_correction);
+    EXPECT_FALSE((*parsed)->overrides.has_optimization_key("calibration_correction"));
+
+    const char* off[]{"trainer", "--headless", "-d", data.c_str(), "-o", data.c_str(), "--no-calibration-correction"};
+    parsed = lfs::io::args::parse_args_and_params(static_cast<int>(std::size(off)), off);
+    ASSERT_TRUE(parsed) << parsed.error();
+    const auto& opt = (*parsed)->optimization;
+    EXPECT_FALSE(opt.calibration_correction);
+    EXPECT_FALSE(OptimizationParameters::from_json(opt.to_json()).calibration_correction);
+    EXPECT_TRUE((*parsed)->overrides.has_optimization_key("calibration_correction"));
+
+    const char* removed[]{"trainer", "--headless", "-d", data.c_str(), "-o", data.c_str(), "--calibration-correction"};
+    EXPECT_FALSE(lfs::io::args::parse_args_and_params(static_cast<int>(std::size(removed)), removed));
+
+    const auto project = std::filesystem::path(data) / "session.licht";
+    std::ofstream(project).put('\n');
+    const auto project_text = project.string();
+    const auto output_text = (std::filesystem::path(data) / "eval").string();
+    const char* eval[]{"LichtFeld-Studio", "eval", project_text.c_str(), "-o", output_text.c_str(),
+                       "--no-calibration-correction"};
+    const auto evaluated = lfs::io::args::parse_args(static_cast<int>(std::size(eval)), eval);
+    ASSERT_TRUE(evaluated) << evaluated.error();
+    const auto* mode = std::get_if<lfs::io::args::TrainingMode>(&*evaluated);
+    ASSERT_NE(mode, nullptr);
+    EXPECT_FALSE(mode->params->optimization.calibration_correction);
+    EXPECT_TRUE(mode->params->overrides.has_optimization_key("calibration_correction"));
 }

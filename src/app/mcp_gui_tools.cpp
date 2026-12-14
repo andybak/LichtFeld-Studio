@@ -5,6 +5,7 @@
 
 #include "app/mcp_gui_tools.hpp"
 #include "app/mcp_app_utils.hpp"
+#include "app/mcp_editor_tools.hpp"
 #include "app/mcp_event_handlers.hpp"
 #include "app/mcp_media_tools.hpp"
 #include "app/mcp_node_tools.hpp"
@@ -12,21 +13,27 @@
 #include "app/mcp_runtime_tools.hpp"
 #include "app/mcp_screen_tools.hpp"
 #include "app/mcp_sequencer_tools.hpp"
+#include "app/mcp_shader_event_handlers.hpp"
+#include "app/mcp_shader_tools.hpp"
 #include "app/mcp_ui_registry_tools.hpp"
 #include "app/view_info_json.hpp"
 #include "core/error_envelope.hpp"
 #include "core/tensor_sh.hpp"
 
+#include "core/error.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/json_utils.hpp"
 #include "core/logger.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
+#include "core/property_display_name.hpp"
 #include "core/property_registry.hpp"
 #include "core/provenance.hpp"
 #include "core/scene.hpp"
+#include "core/scene_export_path.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
@@ -44,8 +51,10 @@
 #include "screen/screen.hpp"
 #include "screen/view3d_space.hpp"
 #include "sequencer/keyframe.hpp"
+#include "visualizer/apriltag_calibration.hpp"
 #include "visualizer/gui/html_viewer_export.hpp"
 #include "visualizer/gui/panels/python_console_panel.hpp"
+#include "visualizer/gui/string_keys.hpp"
 #include "visualizer/gui_capabilities.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/operation/undo_entry.hpp"
@@ -73,6 +82,7 @@
 #include <numbers>
 #include <optional>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -335,21 +345,89 @@ namespace lfs::app {
         }
 
         template <typename F>
-        auto capture_after_gui_render(vis::Visualizer* viewer, F&& fn) {
+        auto capture_after_gui_render(vis::Visualizer* viewer, F&& fn,
+                                      const bool scene_before_overlays = false) {
             using R = std::invoke_result_t<F>;
 
             auto* const viewer_impl = dynamic_cast<vis::VisualizerImpl*>(viewer);
             if (!viewer_impl)
                 return make_post_failure<R>("Composited capture requires a GUI visualizer");
 
+            if (scene_before_overlays) {
+                if (viewer_impl->isOnViewerThread()) {
+                    // A synchronous caller cannot wait for a later frame on the
+                    // render thread. Still defer its capture so this frame's
+                    // already-passed gate cannot be armed or consumed inline.
+                    auto task = std::make_shared<std::decay_t<F>>(std::forward<F>(fn));
+                    const bool posted = viewer_impl->postSceneCaptureWork({
+                        .run = [task] {
+                            try {
+                                (void)std::invoke(*task);
+                            } catch (...) {
+                                LOG_WARN("Deferred viewport capture failed after the MCP caller returned");
+                            } },
+                        .cancel = [] {},
+                    });
+                    return make_post_failure<R>(posted ? "No rendered viewport image is available yet"
+                                                       : "Viewer is shutting down");
+                }
+                return detail::post_and_wait_impl(
+                    [viewer_impl](vis::Visualizer::WorkItem work) {
+                        return viewer_impl->postSceneCaptureWork(std::move(work));
+                    },
+                    std::forward<F>(fn));
+            }
             return post_render_and_wait(viewer_impl, std::forward<F>(fn));
+        }
+
+        // Draws `render` through `post` with the shaders the viewport binds: an
+        // export freezes them, a live render draws what the viewport would; see
+        // RenderingManager::drawWithShaders. `frame` is what `render` draws.
+        template <typename Post, typename Render>
+        auto draw_with_viewport_shaders(vis::Visualizer* viewer, Post post, Render render,
+                                        const std::function<vis::RenderingManager::ExportFrame()>& frame,
+                                        const bool exporting = false) {
+            auto* const rendering_manager = viewer->getRenderingManager();
+            if (!rendering_manager)
+                return post(render);
+            return rendering_manager->drawWithShaders(exporting, post, render, frame);
+        }
+
+        // The preview render_dataset_camera_to_base64 draws: the camera's image size.
+        vis::RenderingManager::ExportFrame dataset_camera_frame(vis::Visualizer* viewer, const int camera_index,
+                                                                const bool use_uid = true) {
+            auto* const scene_manager = viewer->getSceneManager();
+            if (!scene_manager)
+                return {};
+            std::shared_ptr<core::Camera> camera;
+            if (use_uid) {
+                camera = scene_manager->getScene().getCameraByUid(camera_index);
+            } else {
+                const auto cameras = scene_manager->getScene().getAllCameras();
+                if (camera_index >= 0 && static_cast<size_t>(camera_index) < cameras.size())
+                    camera = cameras[camera_index];
+            }
+            if (!camera)
+                return {};
+            return {.width = camera->image_width(), .height = camera->image_height()};
+        }
+
+        // `use_uid` as for render_dataset_camera_to_base64.
+        std::expected<std::string, std::string> render_dataset_camera_with_shaders(vis::Visualizer* viewer,
+                                                                                   const int camera_index,
+                                                                                   const bool use_uid = true) {
+            return draw_with_viewport_shaders(
+                viewer, [viewer](auto draw) { return post_and_wait(viewer, std::move(draw)); },
+                [viewer, camera_index, use_uid] { return render_dataset_camera_to_base64(viewer, camera_index, 0, 0, use_uid); },
+                [viewer, camera_index, use_uid] { return dataset_camera_frame(viewer, camera_index, use_uid); });
         }
 
         lfs::Result<std::string> capture_viewport_from_window(
             vis::VisualizerImpl* viewer_impl,
             const vis::RenderingManager& rendering_manager,
             const int width,
-            const int height) {
+            const int height,
+            const bool scene_before_overlays = false) {
             const auto rect = rendering_manager.framebufferViewportRect();
             if (!rect.valid())
                 return mcp::capture_error(lfs::ErrorCode::Unavailable, "No rendered viewport image is available yet");
@@ -359,29 +437,38 @@ namespace lfs::app {
             if (!graphics_context)
                 return mcp::capture_error(lfs::ErrorCode::FailedPrecondition, "Viewport capture requires a graphics window");
 
-            auto capture = graphics_context->captureFinalFrameRgba();
-            if (!capture)
-                return capture.error();
+            vis::WindowCapture capture;
+            if (scene_before_overlays) {
+                auto scene_capture = graphics_context->captureSceneRgba();
+                if (!scene_capture)
+                    return scene_capture.error();
+                capture = std::move(*scene_capture);
+            } else {
+                auto final_capture = graphics_context->captureFinalFrameRgba();
+                if (!final_capture)
+                    return final_capture.error();
+                capture = std::move(*final_capture);
+            }
 
-            const int left = std::clamp(rect.top_left.x, 0, capture->width);
-            const int top = std::clamp(rect.top_left.y, 0, capture->height);
-            const int right = std::clamp(left + rect.size.x, left, capture->width);
-            const int bottom = std::clamp(top + rect.size.y, top, capture->height);
+            const int left = std::clamp(rect.top_left.x, 0, capture.width);
+            const int top = std::clamp(rect.top_left.y, 0, capture.height);
+            const int right = std::clamp(left + rect.size.x, left, capture.width);
+            const int bottom = std::clamp(top + rect.size.y, top, capture.height);
             const int crop_width = right - left;
             const int crop_height = bottom - top;
             if (crop_width <= 0 || crop_height <= 0)
                 return mcp::capture_error(lfs::ErrorCode::Unavailable,
                                           std::format("Viewport region at ({}, {}) size {}x{} lies outside the {}x{} window",
                                                       rect.top_left.x, rect.top_left.y, rect.size.x, rect.size.y,
-                                                      capture->width, capture->height));
+                                                      capture.width, capture.height));
 
             constexpr int kChannels = 4;
             std::vector<std::uint8_t> cropped(
                 static_cast<std::size_t>(crop_width) * crop_height * kChannels);
             for (int row = 0; row < crop_height; ++row) {
-                const auto src = (static_cast<std::size_t>(top + row) * capture->width + left) * kChannels;
+                const auto src = (static_cast<std::size_t>(top + row) * capture.width + left) * kChannels;
                 const auto dst = static_cast<std::size_t>(row) * crop_width * kChannels;
-                std::copy_n(capture->rgba.begin() + static_cast<std::ptrdiff_t>(src),
+                std::copy_n(capture.rgba.begin() + static_cast<std::ptrdiff_t>(src),
                             static_cast<std::size_t>(crop_width) * kChannels,
                             cropped.begin() + static_cast<std::ptrdiff_t>(dst));
             }
@@ -407,17 +494,15 @@ namespace lfs::app {
             if (!rendering_manager)
                 return mcp::capture_error(lfs::ErrorCode::Unavailable, "Viewport capture is not initialized");
 
-            if (!presented) {
+            const auto* const scene_manager = viewer_impl->getSceneManager();
+            const bool has_mesh = scene_manager && !scene_manager->getScene().getVisibleMeshes().empty();
+            if (!presented && !has_mesh) {
                 if (auto image = rendering_manager->captureViewportImage(); image && image->is_valid())
                     return mcp::encode_render_tensor_to_base64(*image, width, height);
             }
 
-            // Mesh-only and environment-only scenes are drawn by GPU passes that composite
-            // straight into the window, so no render path publishes an offscreen image to
-            // read back. The viewport is on screen regardless, so crop it out of the
-            // composited window; presented=true asks for that crop deliberately so the
-            // capture shows Spatial/Temporal reconstruction as the user sees it.
-            return capture_viewport_from_window(viewer_impl, *rendering_manager, width, height);
+            // Capture mesh composition from the scene pass before UI overlays.
+            return capture_viewport_from_window(viewer_impl, *rendering_manager, width, height, has_mesh);
         }
 
         lfs::Result<std::string> capture_full_window_to_base64(
@@ -494,6 +579,8 @@ namespace lfs::app {
                 return "crop_box";
             case core::NodeType::ELLIPSOID:
                 return "ellipsoid";
+            case core::NodeType::CROP_POLYGON:
+                return "crop_polygon";
             case core::NodeType::DATASET:
                 return "dataset";
             case core::NodeType::CAMERA_GROUP:
@@ -506,6 +593,8 @@ namespace lfs::app {
                 return "image";
             case core::NodeType::MESH:
                 return "mesh";
+            case core::NodeType::COLLISION:
+                return "collision";
             case core::NodeType::KEYFRAME_GROUP:
                 return "keyframe_group";
             case core::NodeType::KEYFRAME:
@@ -693,6 +782,7 @@ namespace lfs::app {
             glm::vec3 target{};
             glm::vec3 up{0.0f, 1.0f, 0.0f};
             std::optional<float> fov_degrees;
+            bool fov_was_clamped = false;
         };
 
         struct ViewArgumentsError {
@@ -720,8 +810,18 @@ namespace lfs::app {
             };
             if (auto error = view_vectors_error(result.eye, result.target, result.up))
                 return std::unexpected(ViewArgumentsError{std::move(*error), "eye"});
-            if (args.contains("fov_degrees"))
-                result.fov_degrees = args["fov_degrees"].get<float>();
+            if (args.contains("fov_degrees")) {
+                const float requested = args["fov_degrees"].get<float>();
+                if (!std::isfinite(requested) || requested <= 0.0f || requested >= 180.0f)
+                    return std::unexpected(ViewArgumentsError{
+                        LOC("runtime.camera_fov_out_of_range"), "fov_degrees"});
+                const float min_fov = lfs::rendering::focalLengthToVFov(
+                    lfs::rendering::MAX_FOCAL_LENGTH_MM);
+                const float max_fov = lfs::rendering::focalLengthToVFov(
+                    lfs::rendering::MIN_FOCAL_LENGTH_MM);
+                result.fov_was_clamped = requested < min_fov || requested > max_fov;
+                result.fov_degrees = std::clamp(requested, min_fov, max_fov);
+            }
             return result;
         }
 
@@ -733,98 +833,6 @@ namespace lfs::app {
             });
             if (view.fov_degrees)
                 vis::apply_set_fov(*view.fov_degrees);
-        }
-
-        void show_python_console() {
-            core::events::cmd::ShowWindow{.window_name = "python_console", .show = true}.emit();
-        }
-
-        json text_payload_json(std::string text, const int max_chars, const bool tail = true) {
-            if (max_chars >= 0 && static_cast<int>(text.size()) > max_chars) {
-                const size_t keep = static_cast<size_t>(max_chars);
-                if (tail) {
-                    text = text.substr(text.size() - keep);
-                } else {
-                    text.resize(keep);
-                }
-                return json{
-                    {"text", std::move(text)},
-                    {"truncated", true},
-                };
-            }
-
-            return json{
-                {"text", std::move(text)},
-                {"truncated", false},
-            };
-        }
-
-        struct EditorOutputObservation {
-            std::string text;
-            int64_t total_chars = 0;
-            bool running = false;
-            bool completed = false;
-            bool timed_out = false;
-            bool saw_output = false;
-        };
-
-        json editor_output_json(const std::string& text, const int max_chars, const bool tail = true) {
-            auto payload = text_payload_json(text, max_chars, tail);
-            payload["total_chars"] = static_cast<int64_t>(text.size());
-            return payload;
-        }
-
-        EditorOutputObservation observe_editor_output(vis::gui::panels::PythonConsoleState& console,
-                                                      const bool wait_for_completion,
-                                                      const bool wait_for_output,
-                                                      const int timeout_ms) {
-            using Clock = std::chrono::steady_clock;
-
-            constexpr auto POLL_INTERVAL = std::chrono::milliseconds(25);
-            const int bounded_timeout_ms = std::max(timeout_ms, 0);
-            const auto deadline = Clock::now() + std::chrono::milliseconds(bounded_timeout_ms);
-
-            EditorOutputObservation observation;
-            while (true) {
-                observation.text = console.getOutputText();
-                observation.total_chars = static_cast<int64_t>(observation.text.size());
-                observation.running = console.isScriptRunning();
-                observation.completed = !observation.running;
-                observation.saw_output = !observation.text.empty();
-
-                const bool output_ready = !wait_for_output || observation.saw_output || observation.completed;
-                const bool completion_ready = !wait_for_completion || observation.completed;
-                if (output_ready && completion_ready) {
-                    observation.timed_out = false;
-                    return observation;
-                }
-
-                if (bounded_timeout_ms == 0 || Clock::now() >= deadline) {
-                    observation.timed_out = true;
-                    return observation;
-                }
-
-                std::this_thread::sleep_for(POLL_INTERVAL);
-            }
-        }
-
-        json editor_output_response_json(vis::gui::panels::PythonConsoleState& console,
-                                         const bool wait_for_completion,
-                                         const bool wait_for_output,
-                                         const int timeout_ms,
-                                         const int output_max_chars,
-                                         const bool output_tail) {
-            auto observation = observe_editor_output(
-                console, wait_for_completion, wait_for_output, timeout_ms);
-
-            json response{
-                {"running", observation.running},
-                {"completed", observation.completed},
-                {"timed_out", observation.timed_out},
-                {"saw_output", observation.saw_output},
-            };
-            response["output"] = editor_output_json(observation.text, output_max_chars, output_tail);
-            return response;
         }
 
         std::expected<std::vector<std::string>, std::string> resolve_transform_targets(
@@ -1085,6 +1093,12 @@ namespace lfs::app {
                                  {"use_crop_box", settings.use_crop_box},
                                  {"show_ellipsoid", settings.show_ellipsoid},
                                  {"use_ellipsoid", settings.use_ellipsoid},
+                                 {"selection_outline", settings.selection_outline},
+                                 {"selection_outline_opacity", settings.selection_outline_opacity},
+                                 {"selection_outline_width", settings.selection_outline_width},
+                                 {"selection_outline_threshold", settings.selection_outline_threshold},
+                                 {"selection_outline_holes", settings.selection_outline_holes},
+                                 {"selection_outline_color", settings.selection_outline_color},
                                  {"desaturate_unselected", settings.desaturate_unselected},
                                  {"desaturate_cropping", settings.desaturate_cropping},
                                  {"hide_outside_depth_box", settings.depth_filter_viz_mode == 2},
@@ -1129,6 +1143,7 @@ namespace lfs::app {
                                  {"show_center_markers", settings.show_center_markers},
                                  {"show_camera_frustums", settings.show_camera_frustums},
                                  {"camera_frustum_scale", settings.camera_frustum_scale},
+                                 {"hide_disabled_camera_frustums", settings.hide_disabled_camera_frustums},
                                  {"train_camera_color", json::array({settings.train_camera_color[0], settings.train_camera_color[1], settings.train_camera_color[2]})},
                                  {"eval_camera_color", json::array({settings.eval_camera_color[0], settings.eval_camera_color[1], settings.eval_camera_color[2]})},
                                  {"show_pivot", settings.show_pivot},
@@ -1137,6 +1152,8 @@ namespace lfs::app {
                                  {"split_position", settings.split_position},
                                  {"split_view_offset", settings.split_view_offset},
                                  {"raster_backend", std::string(lfs::rendering::gaussianRasterBackendId(static_cast<lfs::rendering::GaussianRasterBackend>(settings.raster_backend)))},
+                                 {"transparency_mode", std::string(lfs::rendering::gaussianTransparencyModeId(static_cast<lfs::rendering::GaussianTransparencyMode>(settings.transparency_mode)))},
+                                 {"stochastic_max_frames", settings.stochastic_max_frames},
                                  {"equirectangular", settings.equirectangular},
                                  {"orthographic", settings.orthographic},
                                  {"ortho_scale", settings.ortho_scale},
@@ -1183,33 +1200,74 @@ namespace lfs::app {
 
         std::expected<void, std::string> apply_render_settings_patch(const json& args, vis::RenderSettingsProxy& settings) {
             bool touched = false;
+            std::string field_error;
 
-            const auto set_bool = [&args, &touched](const char* key, bool& field) {
-                if (args.contains(key)) {
-                    field = args[key].get<bool>();
-                    touched = true;
+            const auto set_bool = [&args, &touched, &field_error](const char* key, bool& field) {
+                if (!field_error.empty() || !args.contains(key))
+                    return;
+                if (!args[key].is_boolean()) {
+                    field_error = std::format("Field '{}' must be a boolean", key);
+                    return;
                 }
+                field = args[key].get<bool>();
+                touched = true;
             };
 
-            const auto set_int = [&args, &touched](const char* key, int& field) {
-                if (args.contains(key)) {
-                    field = args[key].get<int>();
-                    touched = true;
+            const auto set_int = [&args, &touched, &field_error](const char* key, int& field) {
+                if (!field_error.empty() || !args.contains(key))
+                    return;
+                if (!args[key].is_number_integer()) {
+                    field_error = std::format("Field '{}' must be an integer", key);
+                    return;
                 }
+                field = args[key].get<int>();
+                touched = true;
             };
 
-            const auto set_float = [&args, &touched](const char* key, float& field) {
-                if (args.contains(key)) {
-                    field = args[key].get<float>();
-                    touched = true;
+            // Enum-backed fields reject values outside their declared range.
+            std::string choice_error;
+            const auto set_choice = [&args, &touched, &choice_error](const char* key, int& field, const int count) {
+                if (!args.contains(key))
+                    return true;
+                if (!args[key].is_number_integer()) {
+                    choice_error = std::format("Field '{}' must be an integer in [0, {}]", key, count - 1);
+                    return false;
                 }
+                const int value = args[key].get<int>();
+                if (value < 0 || value >= count) {
+                    choice_error = std::format("{} must be in [0, {}] (got {})", key, count - 1, value);
+                    return false;
+                }
+                field = value;
+                touched = true;
+                return true;
             };
 
-            const auto set_string = [&args, &touched](const char* key, std::string& field) {
-                if (args.contains(key)) {
-                    field = args[key].get<std::string>();
-                    touched = true;
+            const auto set_float = [&args, &touched, &field_error](const char* key, float& field) {
+                if (!field_error.empty() || !args.contains(key))
+                    return;
+                if (!args[key].is_number()) {
+                    field_error = std::format("Field '{}' must be a number", key);
+                    return;
                 }
+                const double value = args[key].get<double>();
+                if (!std::isfinite(value)) {
+                    field_error = std::format("Field '{}' must be a finite number", key);
+                    return;
+                }
+                field = static_cast<float>(value);
+                touched = true;
+            };
+
+            const auto set_string = [&args, &touched, &field_error](const char* key, std::string& field) {
+                if (!field_error.empty() || !args.contains(key))
+                    return;
+                if (!args[key].is_string()) {
+                    field_error = std::format("Field '{}' must be a string", key);
+                    return;
+                }
+                field = args[key].get<std::string>();
+                touched = true;
             };
 
             const auto set_raster_backend = [&args, &touched](vis::RenderSettingsProxy& settings)
@@ -1277,8 +1335,9 @@ namespace lfs::app {
                 if (!args.contains(key))
                     return {};
                 const auto& value = args[key];
-                if (!value.is_array() || value.size() != 3)
-                    return std::unexpected(std::string("Field '") + key + "' must be a 3-element array");
+                if (!value.is_array() || value.size() != 3 ||
+                    !value[0].is_boolean() || !value[1].is_boolean() || !value[2].is_boolean())
+                    return std::unexpected(std::string("Field '") + key + "' must be a 3-element boolean array");
                 field = {value[0].get<bool>(), value[1].get<bool>(), value[2].get<bool>()};
                 touched = true;
                 return {};
@@ -1310,24 +1369,75 @@ namespace lfs::app {
             set_bool("use_crop_box", settings.use_crop_box);
             set_bool("show_ellipsoid", settings.show_ellipsoid);
             set_bool("use_ellipsoid", settings.use_ellipsoid);
+            set_bool("selection_outline", settings.selection_outline);
+            set_bool("selection_outline_holes", settings.selection_outline_holes);
+            if (args.contains("selection_outline_opacity")) {
+                const auto& value = args["selection_outline_opacity"];
+                if (!value.is_number())
+                    return std::unexpected("Invalid selection_outline_opacity");
+                const double number = value.get<double>();
+                if (!std::isfinite(number) || number < 0 || number > 1)
+                    return std::unexpected("Invalid selection_outline_opacity");
+                settings.selection_outline_opacity = static_cast<float>(number);
+                touched = true;
+            }
+            if (args.contains("selection_outline_width")) {
+                const auto& value = args["selection_outline_width"];
+                if (!value.is_number())
+                    return std::unexpected("Invalid selection_outline_width");
+                const double number = value.get<double>();
+                if (!std::isfinite(number) || number < 1 || number > 12)
+                    return std::unexpected("Invalid selection_outline_width");
+                settings.selection_outline_width = static_cast<float>(number);
+                touched = true;
+            }
+            if (args.contains("selection_outline_threshold")) {
+                const auto& value = args["selection_outline_threshold"];
+                if (!value.is_number())
+                    return std::unexpected("Invalid selection_outline_threshold");
+                const double number = value.get<double>();
+                if (!std::isfinite(number) || number < 0.05 || number > 0.95)
+                    return std::unexpected("Invalid selection_outline_threshold");
+                settings.selection_outline_threshold = static_cast<float>(number);
+                touched = true;
+            }
+            if (args.contains("selection_outline_color")) {
+                const auto& value = args["selection_outline_color"];
+                if (!value.is_array() || value.size() != 3)
+                    return std::unexpected("Invalid selection_outline_color");
+                for (int i = 0; i < 3; ++i) {
+                    if (!value[i].is_number())
+                        return std::unexpected("Invalid selection_outline_color");
+                    const double channel = value[i].get<double>();
+                    if (!std::isfinite(channel) || channel < 0.0 || channel > 1.0)
+                        return std::unexpected("Invalid selection_outline_color");
+                    settings.selection_outline_color[i] = static_cast<float>(channel);
+                }
+                touched = true;
+            }
+
             set_bool("desaturate_unselected", settings.desaturate_unselected);
             set_bool("desaturate_cropping", settings.desaturate_cropping);
             if (args.contains("hide_outside_depth_box") && !args.contains("depth_filter_viz_mode")) {
                 settings.depth_filter_viz_mode = args["hide_outside_depth_box"].get<bool>() ? 2 : 0;
                 touched = true;
             }
-            set_int("depth_filter_viz_mode", settings.depth_filter_viz_mode);
+            if (!set_choice("depth_filter_viz_mode", settings.depth_filter_viz_mode, 3))
+                return std::unexpected(choice_error);
             set_bool("crop_filter_for_selection", settings.crop_filter_for_selection);
             set_bool("apply_appearance_correction", settings.apply_appearance_correction);
-            set_int("ppisp_mode", settings.ppisp_mode);
-            set_int("environment_mode", settings.environment_mode);
+            if (!set_choice("ppisp_mode", settings.ppisp_mode, 2))
+                return std::unexpected(choice_error);
+            if (!set_choice("environment_mode", settings.environment_mode, 2))
+                return std::unexpected(choice_error);
             set_string("environment_map_path", settings.environment_map_path);
             set_float("environment_exposure", settings.environment_exposure);
             set_float("environment_rotation_degrees", settings.environment_rotation_degrees);
             set_bool("show_coord_axes", settings.show_coord_axes);
             set_float("axes_size", settings.axes_size);
             set_bool("show_grid", settings.show_grid);
-            set_int("grid_plane", settings.grid_plane);
+            if (!set_choice("grid_plane", settings.grid_plane, 3))
+                return std::unexpected(choice_error);
             set_float("grid_opacity", settings.grid_opacity);
             set_bool("point_cloud_mode", settings.point_cloud_mode);
             set_float("voxel_size", settings.voxel_size);
@@ -1336,8 +1446,10 @@ namespace lfs::app {
             set_bool("show_center_markers", settings.show_center_markers);
             set_bool("show_camera_frustums", settings.show_camera_frustums);
             set_float("camera_frustum_scale", settings.camera_frustum_scale);
+            set_bool("hide_disabled_camera_frustums", settings.hide_disabled_camera_frustums);
             set_bool("show_pivot", settings.show_pivot);
-            set_int("split_view_mode", settings.split_view_mode);
+            if (!set_choice("split_view_mode", settings.split_view_mode, 3))
+                return std::unexpected(choice_error);
             set_bool("gt_comparison_actual_size", settings.gt_comparison_actual_size);
             set_float("split_position", settings.split_position);
             if (args.contains("split_view_offset")) {
@@ -1346,13 +1458,29 @@ namespace lfs::app {
             }
             if (auto result = set_raster_backend(settings); !result)
                 return std::unexpected(result.error());
+            if (args.contains("transparency_mode")) {
+                const auto& value = args["transparency_mode"];
+                if (!value.is_string() || !lfs::rendering::isGaussianTransparencyModeId(value.get<std::string>()))
+                    return std::unexpected("Field 'transparency_mode' must be 'alpha_blend', 'stochastic', or 'steady_splats'");
+                settings.transparency_mode = static_cast<int>(
+                    lfs::rendering::gaussianTransparencyModeFromId(value.get<std::string>()));
+                touched = true;
+            }
+            if (args.contains("stochastic_max_frames")) {
+                const auto& value = args["stochastic_max_frames"];
+                if (!value.is_number_integer() || value < 1 || value > 1024)
+                    return std::unexpected("Field 'stochastic_max_frames' must be an integer in [1, 1024]");
+                settings.stochastic_max_frames = value.get<int>();
+                touched = true;
+            }
             set_bool("equirectangular", settings.equirectangular);
             set_bool("orthographic", settings.orthographic);
             set_float("ortho_scale", settings.ortho_scale);
             set_bool("depth_view", settings.depth_view);
             set_float("depth_view_min", settings.depth_view_min);
             set_float("depth_view_max", settings.depth_view_max);
-            set_int("depth_visualization_mode", settings.depth_visualization_mode);
+            if (!set_choice("depth_visualization_mode", settings.depth_visualization_mode, 2))
+                return std::unexpected(choice_error);
             set_bool("depth_clip_enabled", settings.depth_clip_enabled);
             set_float("depth_clip_far", settings.depth_clip_far);
             set_bool("mesh_wireframe", settings.mesh_wireframe);
@@ -1361,7 +1489,13 @@ namespace lfs::app {
             set_float("mesh_ambient", settings.mesh_ambient);
             set_bool("mesh_backface_culling", settings.mesh_backface_culling);
             set_bool("mesh_shadow_enabled", settings.mesh_shadow_enabled);
-            set_int("mesh_shadow_resolution", settings.mesh_shadow_resolution);
+            if (args.contains("mesh_shadow_resolution")) {
+                const auto& value = args["mesh_shadow_resolution"];
+                if (!value.is_number_integer() || value.get<int>() < 256 || value.get<int>() > 8192)
+                    return std::unexpected("Field 'mesh_shadow_resolution' must be an integer in [256, 8192]");
+                settings.mesh_shadow_resolution = value.get<int>();
+                touched = true;
+            }
             set_bool("depth_filter_enabled", settings.depth_filter_enabled);
             if (auto result = set_vec3("background_color", settings.background_color); !result)
                 return result;
@@ -1425,6 +1559,9 @@ namespace lfs::app {
                 set_ppisp_float("crf_toe", settings.ppisp.crf_toe);
                 set_ppisp_float("crf_shoulder", settings.ppisp.crf_shoulder);
             }
+
+            if (!field_error.empty())
+                return std::unexpected(field_error);
 
             if (!touched)
                 return std::unexpected("No render settings fields were provided");
@@ -1874,6 +2011,12 @@ namespace lfs::app {
             splat.set_sh_degree(target_degree);
         }
 
+        std::optional<int> requested_export_sh_degree(const json& args) {
+            if (!args.contains("sh_degree"))
+                return std::nullopt;
+            return args.at("sh_degree").get<int>();
+        }
+
         struct BorrowExportPlan {
             core::Scene::MergeStorageMode storage_mode = core::Scene::MergeStorageMode::Clone;
             std::optional<std::shared_lock<std::shared_mutex>> model_lock;
@@ -1934,15 +2077,43 @@ namespace lfs::app {
             return plan;
         }
 
-        std::expected<void, std::string> export_scene_nodes(const vis::SceneManager& scene_manager,
-                                                            const std::vector<std::string>& node_names,
-                                                            const core::ExportFormat format,
-                                                            const std::filesystem::path& path,
-                                                            const int sh_degree,
-                                                            const bool include_provenance = true,
-                                                            const bool apply_modifiers = true,
-                                                            io::SsogSaveOptions ssog_options = {}) {
+        json with_scene_export_warning(json result, const core::ExportFormat format,
+                                       const std::filesystem::path& path,
+                                       const std::optional<std::string>& sh_degree_warning = std::nullopt) {
+            if (core::scene_export_path_status(format, path) == core::SceneExportPathStatus::Warn) {
+                result["warning"] = LOCF(lichtfeld::Strings::Runtime::EXPORT_EXTENSION_WARNING,
+                                         core::scene_export_format_name(format));
+            }
+            if (sh_degree_warning) {
+                if (result.contains("warning"))
+                    result["warning"] = result["warning"].get<std::string>() + " " + *sh_degree_warning;
+                else
+                    result["warning"] = *sh_degree_warning;
+            }
+            return result;
+        }
+
+        std::expected<std::optional<std::string>, std::string> export_scene_nodes(const vis::SceneManager& scene_manager,
+                                                                                  const std::vector<std::string>& node_names,
+                                                                                  const core::ExportFormat format,
+                                                                                  const std::filesystem::path& path,
+                                                                                  const std::optional<int> sh_degree,
+                                                                                  const bool include_provenance = true,
+                                                                                  const bool apply_modifiers = true,
+                                                                                  io::SsogSaveOptions ssog_options = {}) {
+            if (core::scene_export_path_status(format, path) == core::SceneExportPathStatus::Conflict)
+                return std::unexpected(LOCF(lichtfeld::Strings::Runtime::EXPORT_EXTENSION_REQUIRED,
+                                            core::required_scene_export_extension(format)));
+
             const auto& scene = scene_manager.getScene();
+            auto borrow_plan = make_borrow_single_identity_export_plan(scene_manager, node_names, format);
+#if LFS_BUILD_TRAINER
+            const auto* const trainer_manager = scene_manager.getTrainerManager();
+            const auto export_crop = trainer_manager ? trainer_manager->exportCropBox() : std::nullopt;
+#endif
+            // Copies of the training model without its noise infill and cropped; the scene model stays whole so a stopped
+            // run can resume.
+            std::deque<core::SplatData> copies;
             std::vector<std::pair<const core::SplatData*, glm::mat4>> splats;
             std::vector<std::shared_ptr<const core::SplatData>> evaluated_owners;
             splats.reserve(node_names.size());
@@ -1960,8 +2131,19 @@ namespace lfs::app {
                             "Cannot export '{}': the model is too large to fit in memory and streams from disk", name));
                     }
                     const auto evaluated = apply_modifiers ? node->evaluated_model : nullptr;
-                    splats.emplace_back(evaluated ? evaluated.get() : node->model.get(),
-                                        vis::scene_coords::nodeDataWorldTransform(scene, node->id));
+                    const core::SplatData* data = evaluated ? evaluated.get() : node->model.get();
+                    if (auto kept = core::without_noise_infill(*data))
+                        data = &copies.emplace_back(std::move(*kept));
+#if LFS_BUILD_TRAINER
+                    if (export_crop && node->uuid == scene.getTrainingModelNodeUuid()) {
+                        if (auto cropped = training::crop_copy_to_training_cropbox(*data, *export_crop)) {
+                            if (cropped->size() == 0)
+                                continue;
+                            data = &copies.emplace_back(std::move(*cropped));
+                        }
+                    }
+#endif
+                    splats.emplace_back(data, vis::scene_coords::nodeDataWorldTransform(scene, node->id));
                     if (evaluated)
                         evaluated_owners.push_back(evaluated);
                 }
@@ -1970,7 +2152,15 @@ namespace lfs::app {
             if (splats.empty())
                 return std::unexpected("The requested node set does not contain any splat nodes");
 
-            auto borrow_plan = make_borrow_single_identity_export_plan(scene_manager, node_names, format);
+            int max_sh_degree = 3;
+            if (!splats.empty()) {
+                max_sh_degree = std::min_element(splats.begin(), splats.end(), [](const auto& left, const auto& right) {
+                                    return left.first->get_max_sh_degree() < right.first->get_max_sh_degree();
+                                })->first->get_max_sh_degree();
+            }
+            const int effective_sh_degree = std::clamp(sh_degree.value_or(max_sh_degree), 0, max_sh_degree);
+            const bool sh_degree_was_clamped = sh_degree && effective_sh_degree != *sh_degree;
+
             if (!evaluated_owners.empty()) {
                 borrow_plan.storage_mode = core::Scene::MergeStorageMode::Clone;
                 borrow_plan.model_lock.reset();
@@ -1987,7 +2177,7 @@ namespace lfs::app {
                 }
             } cleanup{merged};
 
-            truncate_sh_degree(*merged, sh_degree);
+            truncate_sh_degree(*merged, effective_sh_degree);
             borrow_plan.model_lock.reset();
 
             const auto stamp = include_provenance ? make_gui_export_stamp(scene_manager)
@@ -2021,7 +2211,12 @@ namespace lfs::app {
                 break;
             }
             case core::ExportFormat::HTML_VIEWER: {
-                if (auto result = vis::gui::export_html_viewer(*merged, vis::gui::HtmlViewerExportOptions{.output_path = path, .provenance = stamp}); !result)
+                const auto bg_color = vis::gui::resolve_html_export_background_color();
+                if (auto result = vis::gui::export_html_viewer(*merged, vis::gui::HtmlViewerExportOptions{
+                                                                            .output_path = path,
+                                                                            .provenance = stamp,
+                                                                            .background_color = bg_color});
+                    !result)
                     return std::unexpected(result.error());
                 break;
             }
@@ -2049,7 +2244,10 @@ namespace lfs::app {
                 return std::unexpected("Use prepare_gallery_scene() to prepare a gallery upload.");
             }
 
-            return {};
+            if (sh_degree_was_clamped)
+                return std::optional<std::string>{LOCF(lichtfeld::Strings::Runtime::EXPORT_SH_DEGREE_CLAMPED,
+                                                       effective_sh_degree)};
+            return std::optional<std::string>{};
         }
 
         io::ColmapWriteFormat parse_colmap_write_format(const std::string& value) {
@@ -2084,14 +2282,10 @@ namespace lfs::app {
 
             const core::PointCloud* point_cloud = nullptr;
             glm::mat4 point_cloud_transform{1.0f};
-            for (const auto* node : scene.getNodes()) {
-                if (!node || node->type != core::NodeType::POINTCLOUD || !node->point_cloud ||
-                    !scene.isNodeEffectivelyVisible(node->id)) {
-                    continue;
-                }
+            if (const auto* node = scene.getDatasetPointCloudNode();
+                node && scene.isNodeEffectivelyVisible(node->id)) {
                 point_cloud = node->point_cloud.get();
                 point_cloud_transform = scene.getWorldTransform(node->id);
-                break;
             }
             if (!point_cloud) {
                 for (const auto* node : scene.getNodes()) {
@@ -2366,6 +2560,9 @@ namespace lfs::app {
                     [this](const std::string& type, json payload) {
                         publish(type, std::move(payload));
                     });
+                register_mcp_shader_event_handlers(handlers_, [this](const std::string& type, json payload) {
+                    publish(type, std::move(payload));
+                });
             }
 
             ~EventSubscriptionRegistry() {
@@ -2464,7 +2661,108 @@ namespace lfs::app {
             return;
         }
 
+        register_shader_tools(registry, viewer, [viewer_impl] { return viewer_impl->getShaderService(); });
+
         // --- Scene operations (posted to GUI thread) ---
+        registry.register_tool(
+            McpTool{
+                .name = "camera_selection.start",
+                .description = "Start a cancellable camera-group selection job. Blurry visually selects enabled cameras below the sharpness threshold; it does not change training flags.",
+                .input_schema = {.type = "object", .properties = json{{"operation", {{"type", "string"}, {"enum", json::array({"enable_all", "disable_all", "invert", "random", "every_n", "distinct", "cropbox_visibility", "blurry"})}}}, {"camera_group", {{"type", "string"}}}, {"percentage", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}, {"every_n", {{"type", "integer"}, {"minimum", 1}}}, {"overlap", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}, {"coverage", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}, {"cropbox", {{"type", "string"}}}, {"sharpness_threshold", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}}, .required = {"operation", "camera_group"}},
+                .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
+            [viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
+                    auto* manager = viewer_impl->getSceneManager();
+                    auto* gui = viewer_impl->getGuiManager();
+                    if (!manager || !gui)
+                        return json{{"error", "Scene manager not initialized"}};
+                    auto& scene = manager->getScene();
+                    const auto operation = args.at("operation").get<std::string>();
+                    using Selection = vis::gui::AsyncTaskManager;
+                    const auto type = operation == "enable_all"           ? Selection::CameraSelectionOperation::EnableAll
+                                      : operation == "disable_all"        ? Selection::CameraSelectionOperation::DisableAll
+                                      : operation == "invert"             ? Selection::CameraSelectionOperation::Invert
+                                      : operation == "random"             ? Selection::CameraSelectionOperation::Random
+                                      : operation == "every_n"            ? Selection::CameraSelectionOperation::EveryN
+                                      : operation == "distinct"           ? Selection::CameraSelectionOperation::Distinct
+                                      : operation == "blurry"             ? Selection::CameraSelectionOperation::Blurry
+                                      : operation == "cropbox_visibility" ? Selection::CameraSelectionOperation::CropBoxVisibility
+                                                                          : Selection::CameraSelectionOperation::Random;
+                    if (operation != "enable_all" && operation != "disable_all" && operation != "invert" &&
+                        operation != "random" && operation != "every_n" && operation != "distinct" && operation != "cropbox_visibility" && operation != "blurry")
+                        return mcp::invalid_argument_result("Unsupported camera selection operation", "operation");
+                    const auto group_id = scene.getNodeIdByName(args.value("camera_group", ""));
+                    const auto* group = scene.getNodeById(group_id);
+                    if (!group || group->type != core::NodeType::CAMERA_GROUP)
+                        return mcp::invalid_argument_result(LOC("scene.camera_selection_group_required"), "camera_group");
+                    core::NodeId cropbox_id = core::NULL_NODE;
+                    if (type == Selection::CameraSelectionOperation::CropBoxVisibility) {
+                        cropbox_id = scene.getNodeIdByName(args.value("cropbox", ""));
+                        const auto* cropbox = scene.getNodeById(cropbox_id);
+                        if (!cropbox || !cropbox->cropbox)
+                            return mcp::invalid_argument_result("A valid crop box is required", "cropbox");
+                    }
+                    const auto handle = gui->asyncTasks().startCameraSelection({.operation = type,
+                                                                                .percentage = args.value("percentage", 25.0F),
+                                                                                .every_n = args.value("every_n", 2),
+                                                                                .overlap = args.value("overlap", 65.0F),
+                                                                                .coverage = args.value("coverage", 40.0F),
+                                                                                .sharpness_threshold = args.value("sharpness_threshold", 10.0),
+                                                                                .camera_group_id = group_id,
+                                                                                .cropbox_id = cropbox_id});
+                    if (!handle)
+                        return json{{"error", std::string(handle.error().user_message())}};
+                    return json{{"job_id", "camera.selection"}, {"handle", handle->id}, {"operation", operation}};
+                });
+            });
+        registry.register_tool(
+            McpTool{
+                .name = "camera_group.remove_disabled",
+                .description = "Remove disabled direct cameras from a camera group in one undoable operation",
+                .input_schema = {.type = "object", .properties = json{{"camera_group", {{"type", "string"}}}}, .required = {"camera_group"}},
+                .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .destructive = true, .user_visible = true}},
+            [viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
+                    auto* const scene_manager = viewer_impl->getSceneManager();
+                    if (!scene_manager)
+                        return json{{"error", "Scene manager not initialized"}};
+                    const auto group_id = scene_manager->getScene().getNodeIdByName(args.at("camera_group").get<std::string>());
+                    const auto* const group = scene_manager->getScene().getNodeById(group_id);
+                    if (!group || group->type != core::NodeType::CAMERA_GROUP)
+                        return mcp::invalid_argument_result(LOC("scene.camera_selection_group_required"), "camera_group");
+                    const auto removal = scene_manager->removeDisabledCamerasWithResult(group_id);
+                    if (!removal)
+                        return json{{"error", lfs::format_for_developer(removal.error())}};
+                    return json{{"removed", *removal}};
+                });
+            });
+        registry.register_tool(
+            McpTool{.name = "scene.generate_collision",
+                    .description = "Voxelize exactly one selected loaded splat into a new undoable collision node; observe collision.main",
+                    .input_schema = {.type = "object", .properties = json{{"voxel_size", {{"type", "number"}}}, {"opacity", {{"type", "number"}}}, {"auto_resolution", {{"type", "boolean"}}}, {"cleanup", {{"type", "boolean"}}}, {"max_gaussian_area", {{"type", "number"}}}}, .required = {}},
+                    .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
+            [viewer, viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer, [viewer_impl, args]() -> json {
+                    if (!viewer_impl->getGuiManager())
+                        throw std::runtime_error("GUI manager is not initialized");
+                    viewer_impl->getGuiManager()->asyncTasks().startCollision({.voxel_size = args.value("voxel_size", .05f), .opacity = args.value("opacity", .1f), .max_gaussian_area = args.value("max_gaussian_area", 0.f), .auto_resolution = args.value("auto_resolution", false), .cleanup = args.value("cleanup", true)});
+                    return json{{"job_id", "collision.main"}};
+                });
+            });
+        registry.register_tool(
+            McpTool{.name = "scene.export_collision",
+                    .description = "Export a collision node UUID to a voxel JSON/binary pair; caller approves replacing both files",
+                    .input_schema = {.type = "object", .properties = json{{"uuid", {{"type", "string"}}}, {"path", {{"type", "string"}}}}, .required = {"uuid", "path"}},
+                    .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
+            [viewer, viewer_impl](const json& args) -> json {
+                return post_and_wait(viewer, [viewer_impl, args]() -> json {
+                    const auto uuid = core::Uuid::from_string(args.at("uuid").get<std::string>());
+                    if (!uuid || !viewer_impl->getGuiManager())
+                        throw std::invalid_argument("Invalid collision UUID or unavailable GUI");
+                    viewer_impl->getGuiManager()->asyncTasks().startCollisionExport(*uuid, core::utf8_to_path(args.at("path").get<std::string>()));
+                    return json{{"job_id", "collision.main"}};
+                });
+            });
 
         registry.register_tool(
             McpTool{
@@ -2476,7 +2774,7 @@ namespace lfs::app {
                         {"path", json{{"type", "string"}, {"description", "Path to a splat file or SSOG directory"}}}},
                     .required = {"path"}}},
             [viewer](const json& args) -> json {
-                std::filesystem::path path = args["path"].get<std::string>();
+                std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
 
                 auto result = post_and_wait(viewer, [viewer, path]() {
                     return viewer->loadPLY(path);
@@ -2668,6 +2966,8 @@ namespace lfs::app {
                          true},
                     };
                 }
+                if (*result == vis::ProjectOpenOutcome::Deferred)
+                    return json{{"status", "switch_pending"}};
                 auto info = post_and_wait(
                     viewer, [viewer] {
                         return viewer->projectGetInfo();
@@ -2748,12 +3048,10 @@ namespace lfs::app {
                     auto immediate_params = params;
                     immediate_params.dataset.data_path.clear();
                     return post_and_wait(viewer, [viewer, viewer_impl, params = std::move(immediate_params), path]() -> mcp::SharedSceneToolBackend::LoadDatasetHandler::result_type {
-                        // Loading replaces the trainer. The GUI thread cannot wait for a live
-                        // worker, so the load would stop the run and then fail; refuse first.
-                        if (const auto* const trainer_manager = viewer_impl->getTrainerManager();
-                            trainer_manager && trainer_manager->hasLiveTrainingThread()) {
-                            return std::unexpected(
-                                "Cannot load a dataset while training is running. Stop training and wait for it to finish first.");
+                        // Admission must precede parameter changes and trainer teardown.
+                        if (const auto* trainer = viewer_impl->getTrainerManager();
+                            trainer && (trainer->hasLiveTrainingThread() || trainer->isTrainingActive() || trainer->isCompletionPending())) {
+                            return std::unexpected("Cannot load a dataset while training is active or stopping. Stop training and wait for completion first.");
                         }
                         viewer->setParameters(params);
                         return viewer->loadDataset(path);
@@ -2779,8 +3077,22 @@ namespace lfs::app {
                                                       : core::make_provenance_stamp())
                                                : core::make_minimal_provenance_stamp();
 
+                        // Copies without the noise infill and cropped with "Crop to ROI at end" on; the model stays whole so
+                        // a stopped run can resume.
+                        const auto without_noise = core::without_noise_infill(*model);
+                        const core::SplatData* exported = without_noise ? &*without_noise : model;
+                        std::optional<core::SplatData> cropped;
+#if LFS_BUILD_TRAINER
+                        const auto* const trainer_manager =
+                            viewer->getSceneManager() ? viewer->getSceneManager()->getTrainerManager() : nullptr;
+                        if (const auto crop = trainer_manager ? trainer_manager->exportCropBox() : std::nullopt)
+                            cropped = training::crop_copy_to_training_cropbox(*exported, *crop);
+#endif
+                        if (cropped && cropped->size() == 0)
+                            return std::unexpected("No splat lies inside the crop box or polygon");
+
                         io::PlySaveOptions options{.output_path = path, .binary = true, .provenance = stamp};
-                        auto result = io::save_ply(*model, options);
+                        auto result = io::save_ply(cropped ? *cropped : *exported, options);
                         if (!result)
                             return std::unexpected(result.error().message);
                         return {};
@@ -2809,19 +3121,21 @@ namespace lfs::app {
                     return result;
                 },
             .render_capture =
-                [viewer](std::optional<int> camera_index, int width, int height, bool presented) {
-                    // Runs as render work, not plain posted work: the window-crop fallback
-                    // inside capture_live_viewport_to_base64 needs an active GUI frame.
-                    return capture_after_gui_render(viewer, [viewer, camera_index, width, height, presented]() -> lfs::Result<std::string> {
-                        if (camera_index) {
-                            auto image = render_dataset_camera_to_base64(viewer, *camera_index, width, height);
-                            if (!image)
-                                return mcp::capture_error(lfs::ErrorCode::Unavailable, image.error());
-                            return std::move(*image);
-                        }
-                        return capture_live_viewport_to_base64(viewer, width, height, presented);
-                    });
-                },
+                [viewer](std::optional<int> camera_index, int width, int height, bool presented) -> lfs::Result<std::string> {
+                // Runs as render work, not plain posted work: the window-crop fallback
+                // inside capture_live_viewport_to_base64 needs an active GUI frame.
+                if (!camera_index)
+                    return capture_after_gui_render(viewer, [viewer, width, height, presented]() -> lfs::Result<std::string> { return capture_live_viewport_to_base64(viewer, width, height, presented); }, true);
+                const auto render = [viewer, camera_index, width, height]() -> lfs::Result<std::string> {
+                    auto image = render_dataset_camera_to_base64(viewer, *camera_index, width, height);
+                    if (!image)
+                        return mcp::capture_error(lfs::ErrorCode::Unavailable, image.error());
+                    return std::move(*image);
+                };
+                return draw_with_viewport_shaders(
+                    viewer, [viewer](auto draw) { return capture_after_gui_render(viewer, std::move(draw)); }, render,
+                    [viewer, camera_index] { return dataset_camera_frame(viewer, *camera_index); }, true);
+            },
             .gaussian_count =
                 [viewer]() -> std::expected<int64_t, std::string> {
                 return post_and_wait(viewer, [viewer]() -> std::expected<int64_t, std::string> {
@@ -2954,12 +3268,13 @@ namespace lfs::app {
         registry.register_tool(
             McpTool{
                 .name = "render.capture_window",
-                .description = "Capture the current composited app window. Unlike render_capture, which grabs the viewport region only, this includes the full window, including panels, toolbars, and GUI overlays.",
+                .description = "Capture the current composited app window, including panels, toolbars, and GUI overlays. Pass panel_id to capture an open native floating panel window instead.",
                 .input_schema = {
                     .type = "object",
                     .properties = json{
                         {"width", mcp::capture_size_schema("Optional output width in pixels; preserves aspect ratio when height is omitted")},
-                        {"height", mcp::capture_size_schema("Optional output height in pixels; preserves aspect ratio when width is omitted")}},
+                        {"height", mcp::capture_size_schema("Optional output height in pixels; preserves aspect ratio when width is omitted")},
+                        {"panel_id", json{{"type", "string"}, {"description", "Optional native floating panel id; the panel must be open and not minimized"}}}},
                     .required = {}},
                 .metadata = mcp::McpToolMetadata{
                     .category = "render",
@@ -2971,9 +3286,30 @@ namespace lfs::app {
                 const int width = args.value("width", 0);
                 const int height = args.value("height", 0);
 
-                auto result = capture_after_gui_render(viewer, [viewer, width, height]() {
-                    return capture_full_window_to_base64(viewer, width, height);
-                });
+                const auto panel_id = args.value("panel_id", std::string{});
+                auto result = [&]() -> lfs::Result<std::string> {
+                    if (panel_id.empty())
+                        return capture_after_gui_render(viewer, [viewer, width, height]() { return capture_full_window_to_base64(viewer, width, height); }, true);
+                    auto promise = std::make_shared<std::promise<lfs::Result<vis::WindowCapture>>>();
+                    auto future = promise->get_future();
+                    const auto accepted = capture_after_gui_render(viewer, [viewer, panel_id, promise]() -> lfs::Result<bool> {
+                        auto* impl = dynamic_cast<vis::VisualizerImpl*>(viewer);
+                        auto* gui = impl ? impl->getGuiManager() : nullptr;
+                        return gui && gui->requestNativeWindowCapture(panel_id, [promise](auto capture) {
+                            promise->set_value(std::move(capture));
+                        });
+                    });
+                    if (!accepted)
+                        return accepted.error();
+                    if (!*accepted)
+                        return mcp::capture_error(lfs::ErrorCode::FailedPrecondition, "Native panel window is unavailable, minimized, or already being captured");
+                    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+                        return mcp::capture_error(lfs::ErrorCode::Unavailable, "Native window capture timed out");
+                    auto capture = future.get();
+                    if (!capture)
+                        return capture.error();
+                    return mcp::encode_pixels_to_base64(capture->rgba.data(), capture->width, capture->height, 4, width, height);
+                }();
                 if (!result)
                     return json{{"error", lfs::core::to_wire_envelope(result.error())}};
 
@@ -3074,9 +3410,14 @@ namespace lfs::app {
                     }
 
                     const auto info = vis::get_current_view_info();
-                    if (!info)
-                        return json{{"success", true}};
-                    return view_info_json(*info);
+                    json result = info ? view_info_json(*info) : json{{"success", true}};
+                    if (view.fov_degrees) {
+                        result["fov_degrees"] = *view.fov_degrees;
+                        result["fov_clamped"] = view.fov_was_clamped;
+                        if (view.fov_was_clamped)
+                            result["warning"] = LOCF("runtime.camera_fov_clamped", *view.fov_degrees);
+                    }
+                    return result;
                 });
             });
 
@@ -3178,6 +3519,7 @@ namespace lfs::app {
                     }
 
                     core::events::cmd::GoToCamView{.cam_id = target->camera_uid}.emit();
+                    viewer_impl->projectMarkSessionChapterCommitted("VIEW");
                     return json{{"success", true}, {"camera", camera_node_json(scene, *target)}};
                 });
             });
@@ -3492,10 +3834,19 @@ namespace lfs::app {
                         {"environment_exposure", json{{"type", "number"}}},
                         {"environment_rotation_degrees", json{{"type", "number"}}},
                         {"raster_backend", json{{"type", "string"}, {"enum", json::array({"3dgs", "3dgut"})}}},
+                        {"transparency_mode", json{{"type", "string"}, {"enum", json::array({"alpha_blend", "stochastic", "steady_splats"})}}},
+                        {"stochastic_max_frames", json{{"type", "integer"}, {"minimum", 1}, {"maximum", 1024}}},
                         {"antialiasing", json{{"type", "boolean"}}},
                         {"show_grid", json{{"type", "boolean"}}},
                         {"show_camera_frustums", json{{"type", "boolean"}}},
+                        {"hide_disabled_camera_frustums", json{{"type", "boolean"}}},
                         {"point_cloud_mode", json{{"type", "boolean"}}},
+                        {"selection_outline", json{{"type", "boolean"}}},
+                        {"selection_outline_holes", json{{"type", "boolean"}}},
+                        {"selection_outline_color", json{{"type", "array"}, {"items", json{{"type", "number"}, {"minimum", 0}, {"maximum", 1}}}, {"minItems", 3}, {"maxItems", 3}}},
+                        {"selection_outline_opacity", json{{"type", "number"}, {"minimum", 0}, {"maximum", 1}}},
+                        {"selection_outline_width", json{{"type", "number"}, {"minimum", 1}, {"maximum", 12}}},
+                        {"selection_outline_threshold", json{{"type", "number"}, {"minimum", 0.05}, {"maximum", 0.95}}},
                         {"show_crop_box", json{{"type", "boolean"}}},
                         {"use_crop_box", json{{"type", "boolean"}}},
                         {"show_ellipsoid", json{{"type", "boolean"}}},
@@ -3503,6 +3854,15 @@ namespace lfs::app {
                         {"hide_outside_depth_box", json{{"type", "boolean"}}},
                         {"depth_filter_viz_mode", json{{"type", "integer"}, {"minimum", 0}, {"maximum", 2}}},
                         {"gt_comparison_actual_size", json{{"type", "boolean"}}},
+                        {"mesh_wireframe", json{{"type", "boolean"}}},
+                        {"mesh_wireframe_width", json{{"type", "number"}}},
+                        {"mesh_wireframe_color", number_array_schema(3, "Mesh wireframe RGB color [r,g,b]")},
+                        {"mesh_light_intensity", json{{"type", "number"}, {"description", "Directional light intensity for PBR meshes"}}},
+                        {"mesh_ambient", json{{"type", "number"}, {"description", "Ambient light factor for PBR meshes"}}},
+                        {"mesh_light_dir", number_array_schema(3, "Directional light direction vector [x,y,z] for PBR meshes")},
+                        {"mesh_backface_culling", json{{"type", "boolean"}}},
+                        {"mesh_shadow_enabled", json{{"type", "boolean"}}},
+                        {"mesh_shadow_resolution", json{{"type", "integer"}, {"minimum", 256}, {"maximum", 8192}}},
                         {"ppisp_exposure", json{{"type", "number"}}},
                         {"ppisp", json{{"type", "object"}}}},
                     .required = {}}},
@@ -3515,10 +3875,15 @@ namespace lfs::app {
                     if (auto result = apply_render_settings_patch(args, *settings); !result)
                         return json{{"error", result.error()}};
 
-                    vis::update_render_settings(
-                        *settings,
-                        {.scene_upscaler_explicit = args.contains("scene_upscaler"),
-                         .scene_upscaler_preset_explicit = args.contains("scene_upscaler_preset")});
+                    try {
+                        vis::update_render_settings(
+                            *settings,
+                            {.scene_upscaler_explicit = args.contains("scene_upscaler"),
+                             .scene_upscaler_preset_explicit = args.contains("scene_upscaler_preset")});
+                    } catch (const std::invalid_argument& error) {
+                        return mcp::invalid_argument_result(error.what(), "environment_map_path");
+                    }
+                    viewer_impl->projectMarkSessionChapterCommitted("VIEW");
 
                     auto* const scene_manager = viewer_impl->getSceneManager();
                     auto* const rendering_manager = viewer_impl->getRenderingManager();
@@ -3624,6 +3989,26 @@ namespace lfs::app {
                         changes.push_back({std::move(*meta), std::move(*converted)});
                     }
 
+                    if (strategy) {
+                        const auto* trainer = viewer_impl->getTrainerManager();
+                        if (trainer && !trainer->canChangeStrategy(*strategy))
+                            return json{{"error", LOC("training.reset_before_strategy_change")}};
+                    }
+                    if (const auto* trainer = viewer_impl->getTrainerManager(); trainer) {
+                        auto ref = core::prop::PropertyObjectRef::cpp(&params->getActiveParams());
+                        for (const auto& change : changes) {
+                            if (change.meta.id == "iterations" &&
+                                trainer->rejectsIterationLimit(std::any_cast<size_t>(change.value))) {
+                                return json{{"error", LOC("training.iterations_must_exceed_current")}};
+                            }
+                            if (change.meta.needs_restart()) {
+                                auto current_val = change.meta.getter(ref);
+                                if (!trainer->canChangeProperty(change.meta, current_val, change.value)) {
+                                    return json{{"error", LOCF("training.reset_before_param_change", core::prop::property_display_name(change.meta))}};
+                                }
+                            }
+                        }
+                    }
                     const auto before = params->copyActiveParams();
                     if (strategy) {
                         params->modifyActiveParams([&](auto&) {
@@ -3969,8 +4354,8 @@ namespace lfs::app {
                         {"apply_modifiers", json{{"type", "boolean"}, {"default", true}, {"description", "Export the evaluated Node Editor payload; false exports the stored payload"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
                 const bool include_provenance = args.value("include_provenance", true);
                 const bool apply_modifiers = args.value("apply_modifiers", true);
 
@@ -3983,17 +4368,19 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::PLY, path, sh_degree, include_provenance, apply_modifiers); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::PLY, path, sh_degree, include_provenance, apply_modifiers);
+                    if (!export_result)
+                        return json{{"error", export_result.error()}};
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "ply"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "ply"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::PLY, path, *export_result);
                 });
             });
 
@@ -4014,8 +4401,8 @@ namespace lfs::app {
                         {"apply_modifiers", json{{"type", "boolean"}, {"default", true}, {"description", "Export the evaluated Node Editor payload; false exports the stored payload"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
                 const bool include_provenance = args.value("include_provenance", true);
                 const bool apply_modifiers = args.value("apply_modifiers", true);
 
@@ -4028,17 +4415,21 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SOG, path, sh_degree, include_provenance, apply_modifiers); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SOG, path, sh_degree, include_provenance, apply_modifiers);
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "sog"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    if (!export_result)
+
+                        return json{{"error", export_result.error()}};
+
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "sog"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::SOG, path, *export_result);
                 });
             });
 
@@ -4066,8 +4457,8 @@ namespace lfs::app {
                         {"apply_modifiers", json{{"type", "boolean"}, {"default", true}, {"description", "Export the evaluated Node Editor payload; false exports the stored payload"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
                 const bool include_provenance = args.value("include_provenance", true);
                 const bool apply_modifiers = args.value("apply_modifiers", true);
 
@@ -4090,17 +4481,21 @@ namespace lfs::app {
                     if (!options.validate())
                         return json{{"error", "Invalid SSOG export options"}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SSOG, path, sh_degree, include_provenance, apply_modifiers, options); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SSOG, path, sh_degree, include_provenance, apply_modifiers, options);
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "ssog"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    if (!export_result)
+
+                        return json{{"error", export_result.error()}};
+
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "ssog"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::SSOG, path, *export_result);
                 });
             });
 
@@ -4121,8 +4516,8 @@ namespace lfs::app {
                         {"apply_modifiers", json{{"type", "boolean"}, {"default", true}, {"description", "Export the evaluated Node Editor payload; false exports the stored payload"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
                 const bool include_provenance = args.value("include_provenance", true);
                 const bool apply_modifiers = args.value("apply_modifiers", true);
 
@@ -4135,17 +4530,21 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SPZ, path, sh_degree, include_provenance, apply_modifiers); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::SPZ, path, sh_degree, include_provenance, apply_modifiers);
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "spz"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    if (!export_result)
+
+                        return json{{"error", export_result.error()}};
+
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "spz"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::SPZ, path, *export_result);
                 });
             });
 
@@ -4166,8 +4565,8 @@ namespace lfs::app {
                         {"apply_modifiers", json{{"type", "boolean"}, {"default", true}, {"description", "Export the evaluated Node Editor payload; false exports the stored payload"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
                 const bool include_provenance = args.value("include_provenance", true);
                 const bool apply_modifiers = args.value("apply_modifiers", true);
 
@@ -4180,17 +4579,21 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::USD, path, sh_degree, include_provenance, apply_modifiers); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::USD, path, sh_degree, include_provenance, apply_modifiers);
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "usd"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    if (!export_result)
+
+                        return json{{"error", export_result.error()}};
+
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "usd"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::USD, path, *export_result);
                 });
             });
 
@@ -4211,8 +4614,8 @@ namespace lfs::app {
                         {"apply_modifiers", json{{"type", "boolean"}, {"default", true}, {"description", "Export the evaluated Node Editor payload; false exports the stored payload"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
                 const bool include_provenance = args.value("include_provenance", true);
                 const bool apply_modifiers = args.value("apply_modifiers", true);
 
@@ -4225,17 +4628,21 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::NUREC_USDZ, path, sh_degree, include_provenance, apply_modifiers); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::NUREC_USDZ, path, sh_degree, include_provenance, apply_modifiers);
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "usdz_nurec"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    if (!export_result)
+
+                        return json{{"error", export_result.error()}};
+
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "usdz_nurec"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::NUREC_USDZ, path, *export_result);
                 });
             });
 
@@ -4256,8 +4663,8 @@ namespace lfs::app {
                         {"apply_modifiers", json{{"type", "boolean"}, {"default", true}, {"description", "Export the evaluated Node Editor payload; false exports the stored payload"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
                 const bool include_provenance = args.value("include_provenance", true);
                 const bool apply_modifiers = args.value("apply_modifiers", true);
 
@@ -4270,17 +4677,21 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::HTML_VIEWER, path, sh_degree, include_provenance, apply_modifiers); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::HTML_VIEWER, path, sh_degree, include_provenance, apply_modifiers);
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "html"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    if (!export_result)
+
+                        return json{{"error", export_result.error()}};
+
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "html"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::HTML_VIEWER, path, *export_result);
                 });
             });
 
@@ -4301,8 +4712,8 @@ namespace lfs::app {
                         {"apply_modifiers", json{{"type", "boolean"}, {"default", true}, {"description", "Export the evaluated Node Editor payload; false exports the stored payload"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
-                const int sh_degree = args.value("sh_degree", 3);
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
+                const auto sh_degree = requested_export_sh_degree(args);
                 const bool include_provenance = args.value("include_provenance", true);
                 const bool apply_modifiers = args.value("apply_modifiers", true);
 
@@ -4315,17 +4726,21 @@ namespace lfs::app {
                     if (!node_names)
                         return json{{"error", node_names.error()}};
 
-                    if (auto result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::RAD, path, sh_degree, include_provenance, apply_modifiers); !result)
-                        return json{{"error", result.error()}};
+                    auto export_result = export_scene_nodes(*scene_manager, *node_names, core::ExportFormat::RAD, path, sh_degree, include_provenance, apply_modifiers);
 
-                    return json{
-                        {"success", true},
-                        {"started", false},
-                        {"completed", true},
-                        {"format", "rad"},
-                        {"path", core::path_to_utf8(path)},
-                        {"nodes", *node_names},
-                    };
+                    if (!export_result)
+
+                        return json{{"error", export_result.error()}};
+
+                    return with_scene_export_warning(json{
+                                                         {"success", true},
+                                                         {"started", false},
+                                                         {"completed", true},
+                                                         {"format", "rad"},
+                                                         {"path", core::path_to_utf8(path)},
+                                                         {"nodes", *node_names},
+                                                     },
+                                                     core::ExportFormat::RAD, path, *export_result);
                 });
             });
 
@@ -4341,7 +4756,7 @@ namespace lfs::app {
                         {"format", json{{"type", "string"}, {"description", "Output format: auto, binary, or text"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                const std::filesystem::path path = args["path"].get<std::string>();
+                const std::filesystem::path path = lfs::core::utf8_to_path(args["path"].get<std::string>());
                 const auto source_arg = optional_string_arg(args, "source_path");
                 const auto format = parse_colmap_write_format(args.value("format", "auto"));
 
@@ -4842,6 +5257,85 @@ namespace lfs::app {
                 .on_success = transform_operator_result,
             });
 
+        for (const bool solve_scale : {false, true}) {
+            json properties{
+                {"family", {{"type", "string"}, {"description", "AprilTag family name (default: tag36h11)"}}},
+                {"min_views", {{"type", "integer"}, {"description", "Minimum number of camera views per tag (default: 2)"}}},
+                {"min_parallax_deg", {{"type", "number"}, {"description", "Minimum ray parallax angle in degrees (default: 1.5)"}}},
+                {"max_reprojection_error_px", {{"type", "number"}, {"description", "Maximum reprojection error in pixels (default: 3.0)"}}},
+                {"max_hamming", {{"type", "integer"}, {"description", "Maximum corrected bit errors (default: 1)"}}},
+                {"min_decision_margin", {{"type", "number"}, {"description", "Minimum detector decision margin (default: 25.0)"}}},
+                {"active_cameras_only", {{"type", "boolean"}, {"description", "Scan only training-enabled cameras (default: false)"}}},
+                {"max_image_width", {{"type", "integer"}, {"description", "Optional maximum decoded image width in pixels (default: 0)"}}},
+            };
+            if (solve_scale) {
+                properties.update(json{
+                    {"constraints", {{"type", "array"}, {"description", "Array of {tag_a, tag_b, distance} constraints in real-world units"}}},
+                    {"inlier_relative_threshold", {{"type", "number"}, {"description", "RANSAC relative error threshold (default: 0.02)"}}},
+                    {"inlier_absolute_threshold", {{"type", "number"}, {"description", "Optional RANSAC absolute error floor (default: 0.0)"}}},
+                    {"min_inliers", {{"type", "integer"}, {"description", "Minimum required inlier constraints (default: 1)"}}},
+                    {"min_inlier_ratio", {{"type", "number"}, {"description", "Minimum required inlier ratio (default: 0.5)"}}},
+                    {"manifest_path", {{"type", "string"}, {"description", "Optional output file path for calibration manifest JSON"}}},
+                    {"apply_to_scene", {{"type", "boolean"}, {"description", "Apply computed scale transform to scene nodes (default: true)"}}},
+                    {"targets", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "Explicit partial targets; omitted targets scale the complete scene"}}},
+                });
+            }
+            registry.register_tool(
+                McpTool{
+                    .name = solve_scale ? "transform.scale_by_apriltags" : "transform.detect_apriltags",
+                    .description = solve_scale
+                                       ? "Start an AprilTag scene calibration job; read results with runtime.job_describe for apriltag.scan"
+                                       : "Start an AprilTag detection job; read results with runtime.job_describe for apriltag.scan",
+                    .input_schema = {
+                        .type = "object",
+                        .properties = std::move(properties),
+                        .required = solve_scale ? std::vector<std::string>{"constraints"} : std::vector<std::string>{}},
+                    .metadata = {
+                        .category = "transform",
+                        .kind = "mutation",
+                        .runtime = "gui",
+                        .thread_affinity = "gui_thread",
+                        .long_running = true,
+                        .user_visible = true,
+                    }},
+                [viewer_impl, solve_scale](const json& args) -> json {
+                    return post_and_wait(viewer_impl, [viewer_impl, solve_scale, args]() -> json {
+                        if (!viewer_impl->getSceneManager())
+                            return {{"error", "Scene manager not initialized"}};
+                        auto* gui = viewer_impl->getGuiManager();
+                        if (!gui)
+                            return {{"error", "GUI manager not initialized"}};
+                        std::vector<geometry::apriltag::TagDistanceConstraint> constraints;
+                        if (solve_scale) {
+                            if (!args.contains("constraints") || !args["constraints"].is_array())
+                                return {{"error", "'constraints' must be an array of {tag_a, tag_b, distance} objects"}};
+                            for (const auto& item : args["constraints"]) {
+                                if (!item.is_object() || !item.contains("tag_a") || !item.contains("tag_b"))
+                                    return {{"error", "Each constraint must contain 'tag_a', 'tag_b', and 'distance'"}};
+                                constraints.push_back({item["tag_a"].get<int>(), item["tag_b"].get<int>(),
+                                                       item.contains("distance") ? item["distance"].get<double>() : item.value("target_distance", 0.0)});
+                            }
+                        }
+                        std::vector<std::string> targets;
+                        if (solve_scale && args.contains("targets") && args["targets"].is_array()) {
+                            for (const auto& target : args["targets"]) {
+                                if (target.is_string())
+                                    targets.push_back(target.get<std::string>());
+                            }
+                        }
+                        try {
+                            const auto request = gui->asyncTasks().startAprilTagScan(vis::aprilTagSceneScaleOptions(args),
+                                                                                     std::move(constraints), std::move(targets), solve_scale, solve_scale && args.value("apply_to_scene", true));
+                            if (!request)
+                                return {{"error", request.error()}};
+                        } catch (const std::invalid_argument& e) {
+                            return {{"error", e.what()}};
+                        }
+                        return {{"success", true}, {"started", true}, {"job_id", "apriltag.scan"}, {"resource_uri", "lichtfeld://runtime/jobs/apriltag.scan"}};
+                    });
+                });
+        }
+
         registry.register_tool(
             McpTool{
                 .name = "crop_box.add",
@@ -5248,253 +5742,7 @@ namespace lfs::app {
                 });
             });
 
-        // --- Editor tools ---
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.set_code",
-                .description = "Populate the visible Python editor with code in the integrated Python console",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"code", json{{"type", "string"}, {"description", "Python code to place into the visible editor"}}},
-                        {"show_console", json{{"type", "boolean"}, {"description", "Show the Python console window (default: true)"}}}},
-                    .required = {"code"}}},
-            [viewer_impl](const json& args) -> json {
-                const std::string code = args["code"].get<std::string>();
-                const bool show_console_window = args.value("show_console", true);
-
-                return post_and_wait(viewer_impl, [code, show_console_window]() -> json {
-                    if (show_console_window)
-                        show_python_console();
-
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    auto* const editor = console.getEditor();
-                    if (!editor)
-                        return json{{"error", "Python editor not initialized"}};
-
-                    console.setEditorText(code);
-                    console.focusEditor();
-                    console.setModified(true);
-
-                    return json{
-                        {"success", true},
-                        {"chars", static_cast<int64_t>(code.size())},
-                        {"running", console.isScriptRunning()},
-                    };
-                });
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.run",
-                .description = "Run code through the integrated Python console, optionally wait for completion, and return the latest captured output",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"code", json{{"type", "string"}, {"description", "Optional Python code to set and run; defaults to current editor contents"}}},
-                        {"show_console", json{{"type", "boolean"}, {"description", "Show the Python console window (default: true)"}}},
-                        {"wait_for_completion", json{{"type", "boolean"}, {"description", "Wait for the script to finish before returning when possible (default: true)"}}},
-                        {"wait_for_output", json{{"type", "boolean"}, {"description", "Wait until output appears or the script finishes before returning (default: true)"}}},
-                        {"timeout_ms", json{{"type", "integer"}, {"description", "Maximum time to wait for completion/output before returning a partial snapshot (default: 2000)"}}},
-                        {"output_max_chars", json{{"type", "integer"}, {"description", "Maximum output characters to include in the response (default: 20000)"}}},
-                        {"output_tail", json{{"type", "boolean"}, {"description", "Return the newest output when truncating (default: true)"}}}},
-                    .required = {}}},
-            [viewer_impl](const json& args) -> json {
-                const auto code = optional_string_arg(args, "code");
-                const bool show_console_window = args.value("show_console", true);
-                const bool wait_for_completion = args.value("wait_for_completion", true);
-                const bool wait_for_output = args.value("wait_for_output", true);
-                const int timeout_ms = args.value("timeout_ms", 2000);
-                const int output_max_chars = args.value("output_max_chars", 20000);
-                const bool output_tail = args.value("output_tail", true);
-
-                auto response = post_and_wait(viewer_impl, [code, show_console_window]() -> json {
-                    if (show_console_window)
-                        show_python_console();
-
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    auto* const editor = console.getEditor();
-                    if (!editor)
-                        return json{{"error", "Python editor not initialized"}};
-                    if (console.isScriptRunning())
-                        return json{{"error", "A script is already running"}};
-
-                    std::string code_to_run;
-                    if (code) {
-                        console.setEditorText(*code);
-                        console.focusEditor();
-                        console.setModified(true);
-                        code_to_run = *code;
-                    } else {
-                        code_to_run = console.getEditorTextStripped();
-                    }
-
-                    if (code_to_run.empty())
-                        return json{{"error", "Editor is empty"}};
-
-                    console.runScriptAsync(code_to_run);
-                    return json{
-                        {"success", true},
-                        {"chars", static_cast<int64_t>(code_to_run.size())},
-                        {"running", console.isScriptRunning()},
-                    };
-                });
-
-                if (response.contains("error"))
-                    return response;
-
-                auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                auto observed = editor_output_response_json(
-                    console,
-                    wait_for_completion,
-                    wait_for_output,
-                    timeout_ms,
-                    output_max_chars,
-                    output_tail);
-                for (auto& [key, value] : observed.items()) {
-                    response[key] = std::move(value);
-                }
-
-                response["wait_for_completion"] = wait_for_completion;
-                response["wait_for_output"] = wait_for_output;
-                response["timeout_ms"] = timeout_ms;
-                return response;
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.get_code",
-                .description = "Read the current contents of the visible integrated Python editor",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"max_chars", json{{"type", "integer"}, {"description", "Maximum characters to return; defaults to no limit"}}}},
-                    .required = {}}},
-            [viewer_impl](const json& args) -> json {
-                const int max_chars = args.value("max_chars", -1);
-
-                return post_and_wait(viewer_impl, [max_chars]() -> json {
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    auto* const editor = console.getEditor();
-                    if (!editor)
-                        return json{{"error", "Python editor not initialized"}};
-
-                    std::string code = console.getEditorText();
-                    auto result = text_payload_json(code, max_chars, false);
-                    result["success"] = true;
-                    result["total_chars"] = static_cast<int64_t>(code.size());
-                    result["modified"] = console.isModified();
-                    if (!console.getScriptPath().empty())
-                        result["path"] = core::path_to_utf8(console.getScriptPath());
-                    return result;
-                });
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.get_output",
-                .description = "Read captured output from the integrated Python console output terminal",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"max_chars", json{{"type", "integer"}, {"description", "Maximum characters to return (default: 20000)"}}},
-                        {"tail", json{{"type", "boolean"}, {"description", "Return the most recent output when truncated (default: true)"}}}},
-                    .required = {}}},
-            [viewer_impl](const json& args) -> json {
-                const int max_chars = args.value("max_chars", 20000);
-                const bool tail = args.value("tail", true);
-
-                return post_and_wait(viewer_impl, [max_chars, tail]() -> json {
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    auto* const output = console.getOutputTerminal();
-                    if (!output)
-                        return json{{"error", "Python output terminal not initialized"}};
-
-                    std::string text = console.getOutputText();
-                    auto result = editor_output_json(text, max_chars, tail);
-                    result["success"] = true;
-                    result["running"] = console.isScriptRunning();
-                    return result;
-                });
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.wait",
-                .description = "Wait for the currently running editor script to finish or emit output, then return the latest output snapshot",
-                .input_schema = {
-                    .type = "object",
-                    .properties = json{
-                        {"wait_for_completion", json{{"type", "boolean"}, {"description", "Wait for the script to finish before returning when possible (default: true)"}}},
-                        {"wait_for_output", json{{"type", "boolean"}, {"description", "Wait until output appears or the script finishes before returning (default: true)"}}},
-                        {"timeout_ms", json{{"type", "integer"}, {"description", "Maximum time to wait before returning a partial snapshot (default: 2000)"}}},
-                        {"output_max_chars", json{{"type", "integer"}, {"description", "Maximum output characters to include in the response (default: 20000)"}}},
-                        {"output_tail", json{{"type", "boolean"}, {"description", "Return the newest output when truncating (default: true)"}}}},
-                    .required = {}}},
-            [](const json& args) -> json {
-                const bool wait_for_completion = args.value("wait_for_completion", true);
-                const bool wait_for_output = args.value("wait_for_output", true);
-                const int timeout_ms = args.value("timeout_ms", 2000);
-                const int output_max_chars = args.value("output_max_chars", 20000);
-                const bool output_tail = args.value("output_tail", true);
-
-                auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                json response{
-                    {"success", true},
-                    {"wait_for_completion", wait_for_completion},
-                    {"wait_for_output", wait_for_output},
-                    {"timeout_ms", timeout_ms},
-                };
-
-                auto observed = editor_output_response_json(
-                    console,
-                    wait_for_completion,
-                    wait_for_output,
-                    timeout_ms,
-                    output_max_chars,
-                    output_tail);
-                for (auto& [key, value] : observed.items()) {
-                    response[key] = std::move(value);
-                }
-                return response;
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.is_running",
-                .description = "Check whether the integrated Python console is currently running a script",
-                .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
-            [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    return json{
-                        {"success", true},
-                        {"running", console.isScriptRunning()},
-                        {"modified", console.isModified()},
-                    };
-                });
-            });
-
-        registry.register_tool(
-            McpTool{
-                .name = "editor.interrupt",
-                .description = "Interrupt the currently running script in the integrated Python console",
-                .input_schema = {.type = "object", .properties = json::object(), .required = {}}},
-            [viewer_impl](const json&) -> json {
-                return post_and_wait(viewer_impl, []() -> json {
-                    auto& console = vis::gui::panels::PythonConsoleState::getInstance();
-                    const bool was_running = console.isScriptRunning();
-                    if (was_running)
-                        console.interruptScript();
-
-                    return json{
-                        {"success", true},
-                        {"was_running", was_running},
-                        {"running", console.isScriptRunning()},
-                    };
-                });
-            });
+        register_editor_tools(registry, viewer_impl);
 
         // --- Event, Tensor, and Sequencer tools ---
 
@@ -5908,9 +6156,7 @@ namespace lfs::app {
                 bool include_render = args.value("include_render", true);
                 if (include_render) {
                     const int camera_index = args.value("camera_index", 0);
-                    auto render_result = post_and_wait(viewer, [viewer, camera_index]() {
-                        return render_dataset_camera_to_base64(viewer, camera_index, 0, 0, false);
-                    });
+                    auto render_result = render_dataset_camera_with_shaders(viewer, camera_index, false);
                     if (!render_result)
                         return json{{"error", render_result.error() + "; pass include_render=false to ask without a render"}};
                     base64_render = std::move(*render_result);
@@ -5958,9 +6204,7 @@ namespace lfs::app {
                 const int camera_index = args.value("camera_index", 0);
                 const std::string description = args["description"].get<std::string>();
 
-                auto render_result = post_and_wait(viewer_impl, [viewer_impl, camera_index]() {
-                    return render_dataset_camera_to_base64(viewer_impl, camera_index, 0, 0, false);
-                });
+                auto render_result = render_dataset_camera_with_shaders(viewer_impl, camera_index, false);
                 if (!render_result)
                     return json{{"error", render_result.error()}};
 
@@ -6031,6 +6275,10 @@ namespace lfs::app {
 
         register_generic_gui_operator_resources(registry, viewer);
         register_generic_gui_runtime_resources(registry, viewer);
+        register_shader_resources(registry, viewer, [viewer] {
+            auto* impl = dynamic_cast<vis::VisualizerImpl*>(viewer);
+            return impl ? impl->getShaderService() : nullptr;
+        });
         register_generic_gui_ui_resources(registry, viewer);
         register_gui_screen_resources(registry, viewer);
         register_gui_node_resources(registry, viewer);
@@ -6110,9 +6358,7 @@ namespace lfs::app {
                 .description = "Base64-encoded PNG capture of the live viewport region only; excludes panels, toolbars, and other window UI",
                 .mime_type = "image/png"},
             [viewer](const std::string& uri) -> std::expected<std::vector<McpResourceContent>, std::string> {
-                auto result = capture_after_gui_render(viewer, [viewer]() {
-                    return capture_live_viewport_to_base64(viewer);
-                });
+                auto result = capture_after_gui_render(viewer, [viewer]() { return capture_live_viewport_to_base64(viewer); }, true);
                 if (!result)
                     return std::unexpected(std::string(result.error().user_message()));
 
@@ -6126,9 +6372,7 @@ namespace lfs::app {
                 .description = "Base64-encoded PNG capture of the full composited app window, including the live viewport, panels, toolbars, and GUI overlays",
                 .mime_type = "image/png"},
             [viewer](const std::string& uri) -> std::expected<std::vector<McpResourceContent>, std::string> {
-                auto result = capture_after_gui_render(viewer, [viewer]() {
-                    return capture_full_window_to_base64(viewer);
-                });
+                auto result = capture_after_gui_render(viewer, [viewer]() { return capture_full_window_to_base64(viewer); }, true);
                 if (!result)
                     return std::unexpected(std::string(result.error().user_message()));
 
@@ -6141,13 +6385,9 @@ namespace lfs::app {
                 lfs::Result<std::string> result =
                     mcp::capture_error(lfs::ErrorCode::NotFound, "Unknown resource URI: " + uri);
                 if (uri == "lichtfeld://render/current") {
-                    result = capture_after_gui_render(viewer, [viewer]() {
-                        return capture_live_viewport_to_base64(viewer);
-                    });
+                    result = capture_after_gui_render(viewer, [viewer]() { return capture_live_viewport_to_base64(viewer); }, true);
                 } else if (uri == "lichtfeld://render/window") {
-                    result = capture_after_gui_render(viewer, [viewer]() {
-                        return capture_full_window_to_base64(viewer);
-                    });
+                    result = capture_after_gui_render(viewer, [viewer]() { return capture_full_window_to_base64(viewer); }, true);
                 }
                 if (!result)
                     return std::unexpected(std::string(result.error().user_message()));
@@ -6166,9 +6406,7 @@ namespace lfs::app {
                     return std::unexpected("Invalid camera resource URI '" + uri +
                                            "'; expected lichtfeld://render/camera/<dataset camera index>");
 
-                auto result = post_and_wait(viewer, [viewer, camera_index]() {
-                    return render_dataset_camera_to_base64(viewer, camera_index, 0, 0, false);
-                });
+                auto result = render_dataset_camera_with_shaders(viewer, camera_index, false);
                 if (!result)
                     return std::unexpected(result.error());
 

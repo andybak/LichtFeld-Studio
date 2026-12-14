@@ -3,7 +3,11 @@
 
 #include "lfs/training/ops/registry.hpp"
 
+#include "core/gpu_backend_fwd.hpp"
 #include "core/parameters.hpp"
+#include "io/pipelined_image_loader.hpp"
+
+#include <format>
 
 namespace lfs::training {
     namespace {
@@ -67,8 +71,11 @@ namespace lfs::training {
             required.set(static_cast<size_t>(Family::Geometry));
             required.set(static_cast<size_t>(Family::SharedImage));
         }
-        if (opt.scale_reg > 0.f || opt.opacity_reg > 0.f || opt.enable_sparsity) {
+        if (opt.scale_reg > 0.f || opt.opacity_reg > 0.f) {
             required.set(static_cast<size_t>(Family::ExtraLoss));
+        }
+        if (opt.enable_sparsity) {
+            required.set(static_cast<size_t>(Family::Popspa));
         }
         if (opt.bilateral_grid_active()) {
             required.set(static_cast<size_t>(Family::Bilateral));
@@ -102,21 +109,24 @@ namespace lfs::training {
         const TrainingOps& ops = training_ops(backend);
         const FamilySet required = required_training_families(resolved, input_dependencies);
         const auto missing = missing_training_families(ops, required);
-        if (missing.empty()) {
-            return std::nullopt;
+        if (!missing.empty()) {
+            return training_unavailable_message(backend, missing);
         }
-        return training_unavailable_message(backend, missing);
-    }
-
-    std::optional<std::string> unavailable_training_family(
-        const core::GpuBackend backend, const Family family) {
-        FamilySet required;
-        required.set(static_cast<size_t>(family));
-        const auto missing = missing_training_families(training_ops(backend), required);
-        if (missing.empty()) {
-            return std::nullopt;
+        // Options that live inside a family's kernels rather than in a family of their own.
+        const auto& opt = resolved.optimization;
+        if (opt.color_variance_weight > 0.f && opt.raster_backend() != RasterBackendId::ThreeDGUT &&
+            (ops.fast == nullptr || !ops.fast->color_variance)) {
+            return std::format("{} training does not support the color variance loss. "
+                               "Set the color variance weight to 0 or train with the CUDA backend.",
+                               core::gpu_backend_name(backend));
         }
-        return training_unavailable_message(backend, missing);
+        if (resolved.dataset.loading_params.sharpen.enabled() &&
+            !lfs::io::PipelinedImageLoader::supports_sharpening(backend)) {
+            return std::format("{} training does not support sharpening training images. "
+                               "Set the sharpen amount to 0 or train with the CUDA backend.",
+                               core::gpu_backend_name(backend));
+        }
+        return std::nullopt;
     }
 
 } // namespace lfs::training

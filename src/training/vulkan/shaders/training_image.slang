@@ -3,7 +3,7 @@
 
 struct Parameters {
     uint64_t input, output, secondary, tertiary;
-    uint64_t camera, unused0, unused1, unused2;
+    uint64_t camera, rays, depth, alpha;
     uint count, width, height, sourceWidth;
     uint sourceHeight, channels, slot, slotCount;
     float fx, fy, cx, cy;
@@ -39,6 +39,53 @@ static bool rayHitsBox(float3 origin, float3 direction, float3 lo, float3 hi) {
     }
     return leave >= 0.0f;
 }
+// Crop polygon ROI (operation 1 with slot = vertex count): the outline, x and y pairs at
+// secondary, in the crop frame over |z| <= cropMax.z; cropMin and cropMax bound it. Mirrors
+// the CUDA polygon kernel in kernels/roi_weight_map.cu.
+static float2 polygonVertex(Parameters p, uint i) {
+    Ptr<float, Access.Read> v = (Ptr<float, Access.Read>)p.secondary;
+    return float2(v[2u * i], v[2u * i + 1u]);
+}
+static bool outlineContains(Parameters p, float2 q) {
+    bool inside = false;
+    float2 b = polygonVertex(p, p.slot - 1u);
+    for (uint i = 0; i < p.slot; ++i) {
+        float2 a = polygonVertex(p, i);
+        if ((a.y > q.y) != (b.y > q.y) && q.x < (b.x - a.x) * (q.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+        b = a;
+    }
+    return inside;
+}
+static float cross2(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }
+// The ray (t >= 0) clipped to the slab and the outline bounds must leave a segment that
+// touches the outline: an endpoint inside it, or a crossing with one of its edges.
+static bool rayHitsPrism(Parameters p, float3 origin, float3 direction) {
+    float enter = 0.0f, leave = 3.402823466e+38f;
+    for (uint axis = 0; axis < 3; ++axis) {
+        if (abs(direction[axis]) < 1.0e-8f) {
+            if (origin[axis] < p.cropMin[axis] || origin[axis] > p.cropMax[axis]) return false;
+        } else {
+            float inverseDirection = 1.0f / direction[axis];
+            float a = (p.cropMin[axis] - origin[axis]) * inverseDirection;
+            float b = (p.cropMax[axis] - origin[axis]) * inverseDirection;
+            if (a > b) { float t = a; a = b; b = t; }
+            enter = max(enter, a); leave = min(leave, b);
+            if (leave < enter) return false;
+        }
+    }
+    if (leave == 3.402823466e+38f) leave = enter;
+    float2 p0 = origin.xy + enter * direction.xy, p1 = origin.xy + leave * direction.xy;
+    if (outlineContains(p, p0) || outlineContains(p, p1)) return true;
+    float2 d = p1 - p0;
+    float2 a = polygonVertex(p, p.slot - 1u);
+    for (uint i = 0; i < p.slot; ++i) {
+        float2 b = polygonVertex(p, i), e = b - a;
+        if (((cross2(d, a - p0) > 0.0f) != (cross2(d, b - p0) > 0.0f)) &&
+            ((cross2(e, p0 - a) > 0.0f) != (cross2(e, p1 - a) > 0.0f))) return true;
+        a = b;
+    }
+    return false;
+}
 static uint pcgHash(uint v) {
     uint state = v * 747796405u + 2891336453u;
     uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -53,6 +100,12 @@ static float grayAt(Parameters p, int x, int y) {
     float g = imageIsBytes != 0 ? float(b[plane + at]) * (1.0f / 255.0f) : f[plane + at];
     float bl = imageIsBytes != 0 ? float(b[2u * plane + at]) * (1.0f / 255.0f) : f[2u * plane + at];
     return 0.299f * r + 0.587f * g + 0.114f * bl;
+}
+static bool maskKeeps(Parameters p, int x, int y) {
+    if (p.channels == 0) return true;
+    x = clamp(x, 0, int(p.width) - 1); y = clamp(y, 0, int(p.height) - 1);
+    uint at = uint(y) * p.width + uint(x);
+    return ((Ptr<float, Access.Read>)p.tertiary)[at] > 0.0f;
 }
 groupshared float grayTile[576];
 groupshared float blurTile[400];
@@ -76,12 +129,33 @@ void main(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex, uniform Paramet
         if (index >= p.count) return;
         uint x = index % p.width, y = index / p.width;
         float3 camera = float3((float(x) + 0.5f - p.cx) / p.fx, (float(y) + 0.5f - p.cy) / p.fy, 1.0f);
+        if (p.rays != 0) {
+            Ptr<float, Access.Read> rays = (Ptr<float, Access.Read>)p.rays;
+            camera = float3(rays[3 * index], rays[3 * index + 1], rays[3 * index + 2]);
+            // The lens has no ray for this pixel.
+            if (!all(isfinite(camera))) {
+                output[index] = p.inverse != 0 ? 1.0f : p.outsideWeight;
+                return;
+            }
+        }
         Ptr<float, Access.Read> view = (Ptr<float, Access.Read>)p.input;
-        float3 world = float3(view[0]*camera.x + view[4]*camera.y + view[8],
-                              view[1]*camera.x + view[5]*camera.y + view[9],
-                              view[2]*camera.x + view[6]*camera.y + view[10]);
+        float3 world = float3(view[0]*camera.x + view[4]*camera.y + view[8]*camera.z,
+                              view[1]*camera.x + view[5]*camera.y + view[9]*camera.z,
+                              view[2]*camera.x + view[6]*camera.y + view[10]*camera.z);
         Ptr<float, Access.Read> cam = (Ptr<float, Access.Read>)p.camera;
-        bool hit = rayHitsBox(transformPoint(p, float3(cam[0],cam[1],cam[2])), transformDirection(p, world), p.cropMin.xyz, p.cropMax.xyz);
+        float3 originInBox = transformPoint(p, float3(cam[0],cam[1],cam[2]));
+        float3 directionInBox = transformDirection(p, world);
+        bool hit;
+        if (p.depth != 0 && p.alpha != 0) {
+            // Below half coverage a pixel shows mostly background, so no surface in the box.
+            float alpha = ((Ptr<float, Access.Read>)p.alpha)[index];
+            float3 point = originInBox + (((Ptr<float, Access.Read>)p.depth)[index] / alpha) * directionInBox;
+            hit = alpha >= 0.5f && all(point >= p.cropMin.xyz) && all(point <= p.cropMax.xyz) &&
+                  (p.slot == 0 || outlineContains(p, point.xy));
+        } else {
+            hit = p.slot != 0 ? rayHitsPrism(p, originInBox, directionInBox)
+                              : rayHitsBox(originInBox, directionInBox, p.cropMin.xyz, p.cropMax.xyz);
+        }
         output[index] = ((p.inverse != 0) != hit) ? 1.0f : p.outsideWeight;
         return;
     }
@@ -115,8 +189,11 @@ void main(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex, uniform Paramet
     }
     if (operation == 4) {
         int2 origin = int2(groupId.xy) * 16;
-        for (uint t = lane; t < 576u; t += 256u)
-            grayTile[t] = grayAt(p, origin.x + int(t % 24u) - 4, origin.y + int(t / 24u) - 4);
+        for (uint t = lane; t < 576u; t += 256u) {
+            int x = origin.x + int(t % 24u) - 4;
+            int y = origin.y + int(t / 24u) - 4;
+            grayTile[t] = maskKeeps(p, x, y) ? grayAt(p, x, y) : 0.0f;
+        }
         GroupMemoryBarrierWithGroupSync();
         const float blurWeights[25] = {2,4,5,4,2, 4,9,12,9,4, 5,12,15,12,5,
                                        4,9,12,9,4, 2,4,5,4,2};
@@ -152,6 +229,10 @@ void main(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex, uniform Paramet
             int dx = clamp(int(round(g.x / magnitude)), -1, 1), dy = clamp(int(round(g.y / magnitude)), -1, 1);
             float2 forward = gradientTile[at + dy * 18 + dx], backward = gradientTile[at - dy * 18 - dx];
             if (magnitude < length(forward) || magnitude < length(backward)) magnitude = 0.0f;
+        }
+        if (!maskKeeps(p, int(outputX), int(outputY))) {
+            output[outputY * p.width + outputX] = 0.0f;
+            return;
         }
         output[outputY * p.width + outputX] = magnitude;
         return;

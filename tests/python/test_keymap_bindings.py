@@ -12,6 +12,8 @@ import pytest
 
 
 TOOL_MODE_NAMES = (
+    "EDITOR",
+    "IMAGE_PREVIEW",
     "GLOBAL",
     "SELECTION",
     "TRANSLATE",
@@ -19,9 +21,20 @@ TOOL_MODE_NAMES = (
     "SCALE",
     "ALIGN",
     "CROP_BOX",
+    "WALK",
+    "VR",
 )
 
 ACTION_NAMES = (
+    "EDITOR_TOGGLE_KIND",
+    "EDITOR_RUN",
+    "EDITOR_STOP",
+    "IMAGE_PREVIEW_DELETE",
+    "IMAGE_PREVIEW_GENERATE",
+    "IMAGE_PREVIEW_REMOVE_POINT",
+    "TOGGLE_LEFT_DOCK",
+    "TOGGLE_RIGHT_DOCK",
+    "EXIT_WALK",
     "NONE",
     "CAMERA_ORBIT",
     "CAMERA_PAN",
@@ -123,6 +136,19 @@ ACTION_NAMES = (
     "TOGGLE_MAXIMIZE_AREA",
     "TOGGLE_NODE_EDITOR",
     "DEPTH_WINDOW_DRAG",
+    "TOGGLE_PYTHON_CONSOLE",
+    "CAMERA_RESTORE_HOME",
+    "NEXT_SIDEBAR_CATEGORY",
+    "PREVIOUS_SIDEBAR_CATEGORY",
+    "REMOVE_LAST_POINT",
+    "APPLY_ALIGNMENT",
+    "INSERT_CROP_POLYGON_VERTEX",
+    "REMOVE_CROP_POLYGON_VERTEX",
+    "TOOL_SCALE_DISTANCE",
+    "VR_SNAP_TURN_LEFT",
+    "VR_SNAP_TURN_RIGHT",
+    "VR_RECENTER",
+    "EXIT_VR",
 )
 
 
@@ -149,12 +175,14 @@ def _install_lf_stub(monkeypatch):
         waiting_double=[False],
         conflict=[None],
         captured=[],
+        altgr_rejected=[False],
         triggers={},
         cleared=[],
         set_triggers=[],
         started=[],
         cancelled=0,
         section_request="",
+        splat_drag_preferences={"format": "ply", "sh_degree": 3, "up_axis": -2},
         mcp_preferences={
             "enabled": True,
             "expose_network": False,
@@ -207,6 +235,10 @@ def _install_lf_stub(monkeypatch):
         state.cancelled += 1
         state.capturing[0] = False
 
+    def take_altgr_capture_rejection():
+        rejected, state.altgr_rejected[0] = state.altgr_rejected[0], False
+        return rejected
+
     def get_allowed_trigger_kinds(action_value):
         if action_value in (action.CAMERA_ORBIT, action.CAMERA_PAN):
             return ["mouse_button", "mouse_drag"]
@@ -214,7 +246,7 @@ def _install_lf_stub(monkeypatch):
             return ["mouse_scroll"]
         if action_value in (action.SELECTION_REPLACE, action.SELECTION_ADD, action.SELECTION_REMOVE):
             return ["mouse_button", "mouse_drag"]
-        if action_value == action.NODE_PICK:
+        if action_value in (action.NODE_PICK, action.IMAGE_PREVIEW_REMOVE_POINT):
             return ["mouse_button"]
         if action_value == action.NODE_RECT_SELECT:
             return ["mouse_drag"]
@@ -242,6 +274,7 @@ def _install_lf_stub(monkeypatch):
     keymap = SimpleNamespace(
         ToolMode=tool_mode,
         Action=action,
+        bindings_revision=lambda: 0,
         get_available_profiles=lambda: list(state.profiles),
         get_current_profile=lambda: state.current_profile[0],
         get_tool_mode_name=lambda mode: f"Mode {mode.name}",
@@ -253,6 +286,7 @@ def _install_lf_stub(monkeypatch):
         get_allowed_trigger_kinds=get_allowed_trigger_kinds,
         is_capturing=lambda: state.capturing[0],
         is_waiting_for_double_click=lambda: state.waiting_double[0],
+        take_altgr_capture_rejection=take_altgr_capture_rejection,
         load_profile=lambda name: state.current_profile.__setitem__(0, name),
         save_profile=lambda _name: None,
         reset_to_default=lambda: None,
@@ -267,8 +301,22 @@ def _install_lf_stub(monkeypatch):
     lf_stub = ModuleType("lichtfeld")
     lf_stub.keymap = keymap
     lf_stub.get_camera_navigation_mode = lambda: "orbit"
+    lf_stub.project_auto_save_on_close_enabled = lambda: True
+    lf_stub.project_set_auto_save_on_close = lambda _enabled: None
+    lf_stub.get_new_project_navigation_up_axis = lambda: "legacy_y"
+    lf_stub.get_new_project_align_grid = lambda: True
     lf_stub.get_camera_view_snap_enabled = lambda: False
+    lf_stub.get_zoom_toward_cursor_enabled = lambda: True
+    lf_stub.set_zoom_toward_cursor_enabled = lambda _enabled: None
     lf_stub.ui = SimpleNamespace(
+        get_camera_browse_repeat=lambda: True,
+        set_camera_browse_repeat=lambda _enabled: None,
+        get_camera_browse_repeat_rate=lambda: 5.0,
+        set_camera_browse_repeat_rate=lambda _rate, persist=True: None,
+        get_vr_preferences=lambda: {"enabled": False, "resolution_scale": 0.7,
+                                    "scene_units_per_meter": 1.0, "move_speed": 1.5, "show_hands": True},
+        get_vr_runtimes=lambda: {"active": "", "selected": "", "installed": []},
+        get_vr_state=lambda: {"available": False, "active": False, "status": ""},
         PanelSpace=panel_space,
         PanelHeightMode=panel_height_mode,
         PanelOption=panel_option,
@@ -296,12 +344,23 @@ def _install_lf_stub(monkeypatch):
         open_folder_dialog=lambda title, start: "",
         get_mcp_status=lambda: dict(state.mcp_status),
         take_preferences_section_request=lambda: "",
+        get_vulkan_hardware=lambda: [],
+        get_cuda_hardware=lambda: [],
+        get_graphics_backend=lambda: "vulkan",
+        get_gpu_runtime_status=lambda: dict(
+            restart_required=False, tensor_backend="CUDA", tensor_gpu="Test GPU", rendering_gpu="Test GPU"),
+        get_tensor_backend_preferences=lambda: dict(
+            backend="auto", cuda_device="", vulkan_device="", rendering_vulkan_device="",
+            cuda_available=True, vulkan_available=True, metal_available=False,
+            vulkan_validation=0, force_fp32_half=False, force_no_atomic_float=False),
         themes=lambda: [],
         get_languages=lambda: [("en", "English")],
         get_theme=lambda: "dark",
         get_theme_family=lambda: "lichtfeld",
         get_theme_mode=lambda: "dark",
         get_ui_scale_preference=lambda: 0.0,
+        get_native_floating_windows=lambda: getattr(state, "native_floating_windows", False),
+        set_native_floating_windows=lambda enabled: setattr(state, "native_floating_windows", enabled),
         get_zoom_speed_preference=lambda: 0.0,
         set_zoom_speed_preference=lambda _speed: None,
         get_navigation_speed_preference=lambda: 0.0,
@@ -314,6 +373,8 @@ def _install_lf_stub(monkeypatch):
         remember_camera_view_snap=lambda: False,
         scene_graph_selection_markers=lambda: False,
         set_scene_graph_selection_markers=lambda _enabled: None,
+        get_splat_drag_preferences=lambda: dict(state.splat_drag_preferences),
+        set_splat_drag_preferences=lambda values: state.splat_drag_preferences.update(values),
         get_progress_bar_style=lambda: "classic",
         set_progress_bar_style=lambda _style: None,
         get_viewport_chrome_style=lambda: "translucent",
@@ -453,14 +514,28 @@ class _ElementStub:
 class _DocStub:
     def __init__(self, with_conflict_overlay=False, with_bindings_table=False):
         self.elements = {}
+        self.attributes = {}
+        self.listeners = []
         if with_conflict_overlay:
             self.elements["binding-conflict-overlay"] = _ElementStub()
             self.elements["binding-conflict-message"] = _ElementStub()
         if with_bindings_table:
             self.elements["bindings-table"] = _ElementStub()
 
+    def has_attribute(self, name):
+        return name in self.attributes
+
+    def set_attribute(self, name, value):
+        self.attributes[name] = value
+
+    def add_event_listener(self, name, callback):
+        self.listeners.append((name, callback))
+
     def get_element_by_id(self, element_id):
         return self.elements.get(element_id)
+
+    def query_selector_all(self, _selector):
+        return []
 
 
 class _EventStub:
@@ -510,6 +585,22 @@ def test_keymap_section_is_wired_through_preferences(keymap_bindings_module):
     panel.on_mount(doc)
     assert doc.elements["bindings-table"].listeners == [("click", section._on_table_click)]
     assert doc.elements["binding-conflict-overlay"].classes["hidden"] is True
+    reset = panel._rendering_defaults._default_reset
+    reset_listeners = [("dblclick", reset._on_double_click), ("mouseover", reset._on_hover)]
+    assert all(doc.listeners.count(listener) == 1 for listener in reset_listeners)
+    # The reset controller must coexist with scrubbing and keymap listeners.
+    before_remount = list(doc.listeners)
+    panel._rendering_defaults.mount(doc)
+    assert doc.listeners == before_remount
+    assert doc.elements["bindings-table"].listeners == [("click", section._on_table_click)]
+
+
+def test_keymap_altgr_rejection_keeps_capture(keymap_bindings_module):
+    prefs, state = keymap_bindings_module
+    panel, model = _bind_panel(prefs)
+    state.capturing[0] = state.altgr_rejected[0] = True
+    panel.on_update(_DocStub())
+    assert state.capturing[0] and model.funcs["bindings_hint"]() == "input_settings.altgr_capture_unsupported"
 
 
 def test_keymap_builds_profile_and_mode_records(keymap_bindings_module):
@@ -532,6 +623,10 @@ def test_keymap_builds_profile_and_mode_records(keymap_bindings_module):
         {"index": "4", "label": "Mode SCALE"},
         {"index": "5", "label": "Mode ALIGN"},
         {"index": "6", "label": "Mode CROP_BOX"},
+        {"index": "7", "label": "Mode WALK"},
+        {"index": "8", "label": "Mode VR"},
+        {"index": "9", "label": "Mode EDITOR"},
+        {"index": "10", "label": "Mode IMAGE_PREVIEW"},
     ]
 
 
@@ -738,7 +833,8 @@ def test_keymap_language_change_rebuilds_and_dirties_all(keymap_bindings_module)
 
     state.language[0] = "de"
 
-    panel.on_update(_DocStub())
+    # Check the section's invalidation independently of the parent panel refresh.
+    section.on_update(_DocStub())
 
     assert section._last_lang == "de"
     assert section._handle.dirty_all_calls == 1
@@ -862,3 +958,19 @@ def test_keymap_section_delegates_rebind_and_cancel_clicks(keymap_bindings_modul
     assert section._rebinding_mode is None
     assert section._previous_trigger is None
     assert state.capturing[0] is False
+
+
+def test_image_preview_scope_exposes_all_controls_in_preferences(keymap_bindings_module):
+    prefs, _state = keymap_bindings_module
+    panel, model = _bind_panel(prefs)
+    section = panel._keymap
+    mode = prefs.lf.keymap.ToolMode.IMAGE_PREVIEW
+    assert mode in section.TOOL_MODES
+    section._rebuild_binding_rows(mode)
+    rows = [row for row in model.handle.records["binding_rows"] if not row["is_section"]]
+    assert {row["action_id"] for row in rows} == {
+        str(action.value) for action in (prefs.lf.keymap.Action.IMAGE_PREVIEW_DELETE,
+                                        prefs.lf.keymap.Action.IMAGE_PREVIEW_GENERATE,
+                                        prefs.lf.keymap.Action.IMAGE_PREVIEW_REMOVE_POINT)}
+    assert all(row["mode_id"] == str(mode.value) for row in rows)
+    assert section._capture_prompt(prefs.lf.keymap.Action.IMAGE_PREVIEW_REMOVE_POINT) == "input_settings.click_mouse"

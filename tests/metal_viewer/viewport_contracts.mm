@@ -27,6 +27,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 using namespace lfs;
 static void require(bool ok, const char* message) {
@@ -341,6 +342,55 @@ static void multi_target_auto_contract(vis::VulkanContext& context,
         require(adapter->render(model, request_for(1), true, ids[1], false, true).has_value(), "Native renderer did not recover after an invalid request");
     }
 }
+static void preview_readback_overflow_contract(vis::VulkanContext& context,
+                                               vis::GraphicsContext& graphics) {
+    using core::Device;
+    using core::Tensor;
+    constexpr size_t count = 512, center = (64 * 128 + 64) * 3;
+    std::vector<float> means(count * 3, 0.f), colors(count * 3, -1.772454f), rotations(count * 4, 0.f);
+    for (size_t n = 0; n < count; ++n) {
+        means[n * 3 + 2] = -3.f;
+        colors[n * 3] = 1.772454f;
+        rotations[n * 4] = 1.f;
+    }
+    // Full-frame splats cover 64 tiles each, well beyond count * 2 + 4096.
+    core::SplatData dense(0,
+                          Tensor::from_vector(means, {count, 3}, Device::GPU),
+                          Tensor::from_vector(colors, {count, 1, 3}, Device::GPU), {},
+                          Tensor::full({count, 3}, 1.f, Device::GPU),
+                          Tensor::from_vector(rotations, {count, 4}, Device::GPU),
+                          Tensor::full({count, 1}, 10.f, Device::GPU), 1.f);
+    core::SplatData green(0,
+                          Tensor::from_vector(std::vector<float>{0, 0, -3}, {1, 3}, Device::GPU),
+                          Tensor::from_vector(std::vector<float>{-1.772454f, 1.772454f, -1.772454f}, {1, 1, 3}, Device::GPU), {},
+                          Tensor::full({1, 3}, -2.f, Device::GPU),
+                          Tensor::from_vector(std::vector<float>{1, 0, 0, 0}, {1, 4}, Device::GPU),
+                          Tensor::full({1, 1}, 10.f, Device::GPU), 1.f);
+    rendering::ViewportRenderRequest request;
+    request.frame_view.size = {128, 128};
+    request.sh_degree = 0;
+    vis::MetalViewportRenderer raw;
+    const vis::RenderTargetId fixture{61}, cold{62}, warm{63};
+    require(raw.render(context, dense, request, fixture).has_value(), "Preview overflow fixture render failed");
+    const auto complete = raw.outputComplete(fixture);
+    require(complete.has_value() && !*complete, "Preview overflow fixture did not overflow a cold reservation");
+    require(raw.release(fixture).has_value(), "Preview overflow fixture release failed");
+    auto adapter = vis::createSceneRenderer(graphics);
+    request.require_complete_output = true;
+    // The preview call shape: one non-deterministic render, then a readback.
+    const auto center_is = [&](const core::SplatData& model, vis::RenderTargetId target, int channel) {
+        if (!adapter->render(model, request, false, target))
+            return false;
+        const auto image = adapter->readOutputImage(target);
+        const auto pixel = image ? (*image)->ptr<float>() + center : nullptr;
+        return pixel && pixel[channel] > .9f && pixel[(channel + 1) % 3] < .1f && pixel[(channel + 2) % 3] < .1f;
+    };
+    require(center_is(dense, cold, 0), "Cold preview readback returned black instead of red after overflow");
+    require(center_is(green, warm, 1), "Warm preview fixture did not produce green");
+    require(center_is(dense, warm, 0), "Warm preview readback returned stale green instead of red after overflow");
+    require(adapter->releaseRenderTarget(cold), "Cold preview target release failed");
+    require(adapter->releaseRenderTarget(warm), "Warm preview target release failed");
+}
 static void bound_vulkan_contract(vis::VulkanContext& context) {
     core::GpuBackendScope scope(core::GpuBackend::Vulkan);
     using core::Device;
@@ -566,8 +616,9 @@ static void run(bool compare_vulkan) {
     const float elevation = float(M_PI) * (32.5f / 64.f - .5f);
     const float ray_z = std::cos(azimuth) * std::cos(elevation);
     const auto panorama_depth = renderer.readDepth({.pixel = {48, 32}, .source_size = {96, 64}, .target = vis::RenderTargetId{1}});
-    require(panorama_depth.has_value() && std::abs(*panorama_depth - 3.f * ray_z * ray_z) < 1e-4f,
-            "Panorama depth did not use its spherical pixel ray");
+    // A panorama stores the distance along its unit ray to the closest point, as the Vulkan viewer does.
+    require(panorama_depth.has_value() && std::abs(*panorama_depth - 3.f * ray_z) < 1e-4f,
+            "Panorama depth is not the distance along its spherical pixel ray");
     model.means_raw() = Tensor::from_vector(std::vector<float>{0, 0, 3}, {1, 3}, Device::GPU);
     const auto seam = snapshot(request);
     const size_t seam_row = size_t(32) * 96 * 3;
@@ -637,6 +688,41 @@ static void run(bool compare_vulkan) {
                 first_ticket = *ticket;
             require(adapter->waitReadbackTicket(*ticket).has_value(), "Adapter ticket delivery failed");
             require(rgb.ptr<float>()[center] > .5f, "Native adapter export lost splat");
+        }
+        {
+            // A tiled preview reads each band's rows into their place in the
+            // whole image. Seams at rows 30 and 34 cut through the splat.
+            auto whole = Tensor::empty({64, 96, 3}, Device::CPU, core::DataType::Float32);
+            const auto whole_ticket = adapter->submitReadOutputImageIntoCpuHwcTicket(vis::RenderTargetId{1}, whole, 0, 0);
+            require(whole_ticket.has_value() && adapter->waitReadbackTicket(*whole_ticket).has_value(), "Adapter whole-image readback failed");
+            const float* const reference = whole.ptr<float>();
+            require(reference[(29 * 96 + 48) * 3] != reference[48 * 3] && reference[(34 * 96 + 48) * 3] != reference[48 * 3],
+                    "Row-range seams do not cross the splat");
+            // Source rows [first, first + rows) land at destination row first + 3, column 1;
+            // 0 rows reads through the last row.
+            auto joined = Tensor::full({64 + 5, 96 + 2, 3}, -1.f, Device::CPU);
+            for (const auto [first, rows] : {std::pair{0, 30}, std::pair{30, 4}, std::pair{34, 0}}) {
+                const auto band = adapter->submitReadOutputImageIntoCpuHwcTicket(vis::RenderTargetId{1}, joined, 1, first + 3, first, rows);
+                require(band.has_value() && adapter->waitReadbackTicket(*band).has_value(), "Adapter row-range readback failed");
+            }
+            for (size_t y = 0; y < 64 + 5; ++y)
+                for (size_t x = 0; x < 96 + 2; ++x)
+                    for (size_t c = 0; c < 3; ++c) {
+                        const bool inside = y >= 3 && y < 64 + 3 && x >= 1 && x < 96 + 1;
+                        const float expected = inside ? reference[((y - 3) * 96 + x - 1) * 3 + c] : -1.f;
+                        require(joined.ptr<float>()[(y * (96 + 2) + x) * 3 + c] == expected,
+                                "Row-range bands differ from the whole image or wrote outside their rows");
+                    }
+            auto short_destination = Tensor::empty({8, 96, 3}, Device::CPU, core::DataType::Float32);
+            require(!adapter->submitReadOutputImageIntoCpuHwcTicket(vis::RenderTargetId{1}, joined, 0, 0, 60, 8).has_value(),
+                    "Row range past the image end was accepted");
+            require(!adapter->submitReadOutputImageIntoCpuHwcTicket(vis::RenderTargetId{1}, joined, 0, 0, 64, 0).has_value(),
+                    "Row range starting at the image end was accepted");
+            require(!adapter->submitReadOutputImageIntoCpuHwcTicket(vis::RenderTargetId{1}, joined, 0, 0, -1, 8).has_value(),
+                    "Negative source row was accepted");
+            require(!adapter->submitReadOutputImageIntoCpuHwcTicket(vis::RenderTargetId{1}, short_destination, 0, 0, 0, 9).has_value(),
+                    "Row range past the destination end was accepted");
+            require(adapter->readbackStats().outstanding == 0, "Rejected row ranges left tickets behind");
         }
         model.opacity_raw() = Tensor::full({1, 1}, -4.f, Device::GPU).to(core::DataType::Float16);
         adapter->setDepthCaptureMode(true, true);
@@ -723,7 +809,7 @@ static void run(bool compare_vulkan) {
     // on the old blocking implementation. Never leave an intentionally hung queue.
     gate.signaledValue = 1;
     const auto async_points = pending_points.get();
-    [blocked_write waitUntilCompleted];
+    writer.waitUntilCompleted(blocked_write);
     require(async_points.has_value(), "Point async submission failed");
     require(returned_without_producer, "Point rendering blocked the CPU on an unfinished tensor producer");
     require(vis::vulkanSceneTimeline(async_points->completion_semaphore) != VK_NULL_HANDLE && async_points->completion_value != 0,
@@ -803,6 +889,7 @@ static void run(bool compare_vulkan) {
     require(!point_auto->render(points, vis::RenderTargetId{19}).has_value(), "Closed point target ID was reused");
     require(point_auto->readOutputImage(vis::RenderTargetId{300003}).has_value(), "Closing one point view damaged another");
     multi_target_auto_contract(context, graphics, compare_vulkan);
+    preview_readback_overflow_contract(context, graphics);
     transparent_threshold_contract(context);
     partial_selection_mask_contract(context, graphics);
     std::puts("Native viewport texture, resident storage, camera, depth, resize and slot reuse contracts passed.");

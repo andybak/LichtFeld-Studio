@@ -5,6 +5,7 @@
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
+#include "core/sh_value_codec.cuh"
 #include "core/tensor.hpp"
 #include <algorithm>
 #include <cmath>
@@ -119,7 +120,7 @@ namespace lfs::core::export_cuda {
             }
 
             void disable(const char* operation, const cudaError_t status) {
-                LOG_DEBUG("SOG k-means timing disabled after {} failed: {}",
+                LOG_DEBUG("SOG k-means timing disabled after %s failed: %s",
                           operation, cudaGetErrorString(status));
                 if (state_) {
                     state_->enabled = false;
@@ -135,7 +136,7 @@ namespace lfs::core::export_cuda {
                 const auto status = cudaEventDestroy(event);
                 event = nullptr;
                 if (status != cudaSuccess) {
-                    LOG_DEBUG("SOG k-means timing cleanup {} failed: {}",
+                    LOG_DEBUG("SOG k-means timing cleanup %s failed: %s",
                               operation, cudaGetErrorString(status));
                 }
             }
@@ -153,15 +154,7 @@ namespace lfs::core::export_cuda {
             return data.gpu().contiguous();
         }
 
-        __device__ __forceinline__ std::uint32_t shAt_device(
-            std::uint32_t p,
-            std::uint32_t k,
-            std::uint32_t slots_per_primitive) {
-            const std::uint32_t block = p / lfs::core::kShReorderSize;
-            const std::uint32_t lane = p % lfs::core::kShReorderSize;
-            return block * (slots_per_primitive * lfs::core::kShReorderSize) +
-                   k * lfs::core::kShReorderSize + lane;
-        }
+        using lfs::core::sh_value::shAtF4;
 
         __device__ __forceinline__ float float4_component(const float4 v, const std::uint32_t component) {
             switch (component) {
@@ -184,7 +177,7 @@ namespace lfs::core::export_cuda {
             constexpr std::uint32_t slots_per_primitive = (N_DIMS + 3u) / 4u;
             const std::uint32_t slot = dim / 4u;
             const std::uint32_t component = dim % 4u;
-            return float4_component(shN[shAt_device(primitive_idx, slot, slots_per_primitive)], component);
+            return float4_component(shN[shAtF4(primitive_idx, slot, slots_per_primitive)], component);
         }
 
         template <int N_DIMS>
@@ -426,19 +419,21 @@ namespace lfs::core::export_cuda {
         }
 
         __global__ void prepare_half_sh_kernel(const float4* sh, const float* centroids, half* points, half* palette, int n, int k) {
-            const int i = blockIdx.x * blockDim.x + threadIdx.x;
-            const int row = i / 48, d = i % 48;
-            const int np = (n + 127) / 128 * 128, kp = (k + 31) / 32 * 32;
+            // 64-bit element index: the points' half matrix holds np * 48 halves, past 2^31 from 44.7M points.
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            const size_t row = i / 48;
+            const int d = static_cast<int>(i % 48);
+            const size_t np = (static_cast<size_t>(n) + 127) / 128 * 128, kp = (static_cast<size_t>(k) + 31) / 32 * 32;
             if (row < np) {
                 float v = 0;
-                if (row < n && d < 45) {
-                    const auto slot = sh[shAt_device(row, d / 4, 12)];
+                if (row < static_cast<size_t>(n) && d < 45) {
+                    const auto slot = sh[shAtF4(static_cast<std::uint32_t>(row), d / 4, 12)];
                     v = reinterpret_cast<const float*>(&slot)[d % 4];
                 }
                 points[i] = __float2half_rn(v);
             }
             if (row < kp)
-                palette[i] = __float2half_rn(row < k && d < 45 ? centroids[row * 45 + d] : 0);
+                palette[i] = __float2half_rn(row < static_cast<size_t>(k) && d < 45 ? centroids[row * 45 + d] : 0);
         }
 
         // Half-precision products only reject distant candidates. Every possible
@@ -461,7 +456,7 @@ namespace lfs::core::export_cuda {
                 const int p = i / D, d = i % D;
                 float v = 0;
                 if (start + p < n && d < 45) {
-                    const auto slot = shN[shAt_device(start + p, d / 4, 12)];
+                    const auto slot = shN[shAtF4(start + p, d / 4, 12)];
                     v = reinterpret_cast<const float*>(&slot)[d % 4];
                 }
                 points[p][d] = v;
@@ -499,7 +494,7 @@ namespace lfs::core::export_cuda {
             const int warp = tid / 32;
             nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, half, nvcuda::wmma::row_major> a[3];
             for (int d = 0; d < D; d += 16)
-                nvcuda::wmma::load_matrix_sync(a[d / 16], half_points + (start + (warp / 2) * 16) * D + d, D);
+                nvcuda::wmma::load_matrix_sync(a[d / 16], half_points + static_cast<size_t>(start + (warp / 2) * 16) * D + d, D);
 #endif
             for (int base = 0; base < k; base += C) {
                 if (tid < C)
@@ -580,8 +575,8 @@ namespace lfs::core::export_cuda {
                 const int slot = i % point_slots_count;
                 const int global_point = point_start + point;
                 const float4 values = global_point < n_points
-                                          ? shN[shAt_device(static_cast<std::uint32_t>(global_point),
-                                                            static_cast<std::uint32_t>(slot), point_slots_count)]
+                                          ? shN[shAtF4(static_cast<std::uint32_t>(global_point),
+                                                       static_cast<std::uint32_t>(slot), point_slots_count)]
                                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 shared_points[point][slot * 4 + 0] = values.x;
                 shared_points[point][slot * 4 + 1] = values.y;
@@ -715,7 +710,7 @@ namespace lfs::core::export_cuda {
             float4 point_slots[point_slots_count];
 #pragma unroll
             for (int slot = 0; slot < point_slots_count; ++slot) {
-                point_slots[slot] = shN[shAt_device(
+                point_slots[slot] = shN[shAtF4(
                     static_cast<std::uint32_t>(tid), static_cast<std::uint32_t>(slot), point_slots_count)];
             }
 #pragma unroll
@@ -997,8 +992,8 @@ namespace lfs::core::export_cuda {
                 const bool valid = point < point_count;
                 const int original_point = valid ? sorted_point_idx[point_start + point] : 0;
                 const float4 values = valid
-                                          ? shN[shAt_device(static_cast<std::uint32_t>(original_point),
-                                                            static_cast<std::uint32_t>(slot), point_slots_count)]
+                                          ? shN[shAtF4(static_cast<std::uint32_t>(original_point),
+                                                       static_cast<std::uint32_t>(slot), point_slots_count)]
                                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 shared_points[point][slot * 4 + 0] = values.x;
                 shared_points[point][slot * 4 + 1] = values.y;
@@ -1570,8 +1565,8 @@ namespace lfs::core::export_cuda {
             lfs::core::sh_swizzled_float_count(static_cast<size_t>(n_points),
                                                static_cast<std::uint32_t>(sh_coeffs)));
         if (shN_swizzled.numel() < required_floats) {
-            LOG_ERROR("kmeans_sh_swizzled input has {} floats but needs at least {} for {} points",
-                      shN_swizzled.numel(), required_floats, n_points);
+            LOG_ERROR("kmeans_sh_swizzled input has %zu floats but needs at least %lld for %d points",
+                      shN_swizzled.numel(), static_cast<long long>(required_floats), n_points);
             return {Tensor(), Tensor()};
         }
 
@@ -1587,7 +1582,7 @@ namespace lfs::core::export_cuda {
             }
             return kmeans_swizzled_bruteforce_impl<45>(shN_swizzled, n_points, k, iterations);
         default:
-            LOG_ERROR("kmeans_sh_swizzled unsupported SH coefficient count {} (dims {}). Supported: 3, 8, 15",
+            LOG_ERROR("kmeans_sh_swizzled unsupported SH coefficient count %d (dims %d). Supported: 3, 8, 15",
                       sh_coeffs, n_dims);
             return {Tensor(), Tensor()};
         }

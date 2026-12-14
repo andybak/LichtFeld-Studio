@@ -9,9 +9,12 @@
 #include "core/error_latch.hpp"
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/export.hpp"
+#include "core/nn/weight_file.hpp"
 #include "core/parameters.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "io/session_chapters.hpp"
+#include "lfs/training/vram_ledger.hpp"
+#include "training/training_cropbox_mask.hpp"
 #if LFS_BUILD_TRAINER
 #include "training/trainer.hpp"
 #endif
@@ -32,6 +35,7 @@ namespace lfs::training {
 #include <mutex>
 #include <optional>
 #include <stop_token>
+#include <string_view>
 #include <thread>
 #include <typeindex>
 #include <utility>
@@ -45,6 +49,12 @@ class TrainingSceneInitConcurrencyTest;
 class TrainingManagerCapacityTest;
 
 namespace lfs::vis {
+
+    namespace training_memory_detail {
+        using ClearTrainerTrimHook = void (*)() noexcept;
+        LFS_VIS_API void setClearTrainerTrimHookForTesting(ClearTrainerTrimHook hook) noexcept;
+        LFS_VIS_API void shutdownHeapTrimWorker() noexcept;
+    } // namespace training_memory_detail
 
     // Forward declarations
     class VisualizerImpl;
@@ -87,17 +97,27 @@ namespace lfs::vis {
             return trainer_generation_.load(std::memory_order_acquire);
         }
         [[nodiscard]] bool isDatasetEditable() const;
+        [[nodiscard]] bool canChangeStrategy(std::string_view strategy) const;
+        [[nodiscard]] bool rejectsIterationLimit(std::size_t iterations) const;
+        [[nodiscard]] bool canChangeProperty(const core::prop::PropertyMeta& meta,
+                                             const std::any& current_value,
+                                             const std::any& new_value) const;
 
         // Link to viewer for notifications
         void setViewer(VisualizerImpl* viewer) { viewer_ = viewer; }
 
         // Link to scene for data access (Scene-based trainer mode)
         void setScene(core::Scene* scene) { scene_ = scene; }
+        // Publishes the training crop box to the trainer from the thread that owns the scene.
+        void syncCropBox();
+        // With "Crop to ROI at end" on, the training crop box that exports of the training model are cropped to.
+        // Read on the thread that owns the scene.
+        [[nodiscard]] std::optional<lfs::training::TrainingCropBoxGeometry> exportCropBox() const;
         [[nodiscard]] const core::Scene* getScene() const { return scene_; }
 
         // Training control
         using EvaluationWeightsPreparer =
-            std::function<std::optional<std::filesystem::path>(bool allow_download)>;
+            std::function<std::optional<core::nn::WeightFile>(bool allow_download)>;
 
         void set_evaluation_weights_preparer(EvaluationWeightsPreparer preparer) {
             evaluation_weights_preparer_ = std::move(preparer);
@@ -128,9 +148,8 @@ namespace lfs::vis {
         // State machine access
         [[nodiscard]] const TrainingStateMachine& getStateMachine() const { return state_machine_; }
         [[nodiscard]] bool canPerform(TrainingAction action) const;
-        [[nodiscard]] std::string_view getActionBlockedReason(TrainingAction action) const {
-            return state_machine_.getActionBlockedReason(action);
-        }
+        [[nodiscard]] std::string_view getActionBlockedReason(TrainingAction action) const;
+        [[nodiscard]] std::string_view getResourceBlockedReason() const;
 
         // State queries (delegate to the state machine). getState() overlays
         // a stored, not-yet-hydrated project session as Paused or Finished.
@@ -169,6 +188,8 @@ namespace lfs::vis {
         int getTotalIterations() const;
         int getNumSplats() const;
         int getMaxGaussians() const;
+        // VRAM densification can still grow into, while a trainer runs.
+        std::optional<lfs::training::DensificationVramRoom> getDensificationVramRoom() const;
         std::vector<size_t> getSaveSteps() const;
         void setSaveSteps(std::vector<size_t> save_steps);
         const char* getStrategyType() const;
@@ -237,6 +258,7 @@ namespace lfs::vis {
             int camera_id,
             bool include_ssim,
             const lfs::training::CameraMetricsAppearanceConfig& appearance) const;
+        [[nodiscard]] bool hasInitializedTrainer() const;
 
         // Pending parameters (editable in Ready state, applied on start)
         lfs::core::param::OptimizationParameters& getEditableOptParams() { return pending_opt_params_; }
@@ -253,6 +275,8 @@ namespace lfs::vis {
     private:
         // Rejection message when the training model node streams its splats.
         [[nodiscard]] std::optional<std::string> streamedTrainingModelReason() const;
+
+        void notifyUnusedCameraMasks();
 
         struct TrainingCompletionData {
             int iteration = 0;
@@ -396,8 +420,10 @@ namespace lfs::vis {
         bool restored_finish_published_ = false;
         bool stored_session_presentation_active_ = false;
         bool stored_session_presentation_completed_ = false;
+        bool stored_session_presentation_gut_ = false;
         int stored_session_presentation_iteration_ = 0;
         int stored_session_presentation_max_iterations_ = 0;
+        int stored_session_presentation_max_cap_ = 0;
         std::string stored_session_presentation_strategy_;
 
         [[nodiscard]] FinishReason resolvedRestoredFinishReason() const;

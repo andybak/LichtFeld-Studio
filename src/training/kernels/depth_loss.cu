@@ -522,7 +522,11 @@ namespace lfs::training::kernels {
                 const float z = r3.x * x + r3.y * y + r3.z * zw + r3.w;
                 const float xc = r1.x * x + r1.y * y + r1.z * zw + r1.w;
                 const float yc = r2.x * x + r2.y * y + r2.z * zw + r2.w;
-                const float depth = projection.model == CameraModelType::PINHOLE ? z : sqrtf(xc * xc + yc * yc + z * z);
+                if (projection.pinhole_ray_distance && !(z > near_plane))
+                    continue;
+                const float depth = projection.model == CameraModelType::PINHOLE && !projection.pinhole_ray_distance
+                                        ? z
+                                        : sqrtf(xc * xc + yc * yc + z * z);
                 if (!(depth > near_plane) || !isfinite(depth))
                     continue;
                 const float2 uv = project_anchor(projection, xc, yc, z, fx, fy, cx, cy, width, height);
@@ -612,7 +616,7 @@ namespace lfs::training::kernels {
             make_float3(aabb_hi[0], aabb_hi[1], aabb_hi[2]),
             pairs_dev, count_dev, pair_capacity, projection);
         if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
-            LOG_ERROR("depth_anchor_collect_kernel launch failed: {}", cudaGetErrorString(err));
+            LOG_ERROR("depth_anchor_collect_kernel launch failed: %s", cudaGetErrorString(err));
             cudaFreeAsync(pairs_dev, stream);
             cudaFreeAsync(count_dev, stream);
             return {};
@@ -623,7 +627,7 @@ namespace lfs::training::kernels {
         try {
             LFS_CUDA_AWAIT(anchor_ticket, cudaStreamSynchronize(stream), "training.depth.anchor_count_readback");
         } catch (const std::exception& e) {
-            LOG_ERROR("depth anchor count readback failed: {}", e.what());
+            LOG_ERROR("depth anchor count readback failed: %s", e.what());
             cudaFreeAsync(pairs_dev, stream);
             cudaFreeAsync(count_dev, stream);
             return {};
@@ -643,7 +647,7 @@ namespace lfs::training::kernels {
         try {
             LFS_CUDA_AWAIT(pairs_ticket, cudaStreamSynchronize(stream), "training.depth.anchor_pairs_readback");
         } catch (const std::exception& e) {
-            LOG_ERROR("depth anchor pairs readback failed: {}", e.what());
+            LOG_ERROR("depth anchor pairs readback failed: %s", e.what());
             cudaFreeAsync(pairs_dev, stream);
             cudaFreeAsync(count_dev, stream);
             return {};

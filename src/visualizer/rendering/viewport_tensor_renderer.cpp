@@ -196,10 +196,10 @@ namespace lfs::vis {
 
         // Matches viewport_grid.slang's Parameters.
         struct alignas(16) GridParameters {
-            std::array<float, 4> view_position_plane{};
-            std::array<float, 4> opacity{};
-            std::array<float, 4> near_origin{}, near_x{}, near_y{};
-            std::array<float, 4> far_origin{}, far_x{}, far_y{};
+            std::array<float, 4> plane_opacity_ortho{};
+            std::array<float, 4> pivot_radius{};
+            std::array<float, 4> ray_origin{}, ray_origin_x{}, ray_origin_y{};
+            std::array<float, 4> ray_dir{}, ray_dir_x{}, ray_dir_y{};
         };
         static_assert(sizeof(GridParameters) == 128);
 
@@ -211,16 +211,17 @@ namespace lfs::vis {
         }
 
         GridParameters gridParameters(const ViewportGridOverlay& grid) {
-            const auto corners = gridFrustumCorners(grid.view, grid.projection, grid.orthographic);
+            const auto rays = gridRays(grid.view, grid.projection, grid.pivot, grid.orthographic);
             return {
-                .view_position_plane = array3(grid.view_position, float(std::clamp(grid.plane, 0, 2))),
-                .opacity = {std::clamp(grid.opacity, 0.0f, 1.0f), 0, 0, 0},
-                .near_origin = array3(corners.near_origin),
-                .near_x = array3(corners.near_x),
-                .near_y = array3(corners.near_y),
-                .far_origin = array3(corners.far_origin),
-                .far_x = array3(corners.far_x),
-                .far_y = array3(corners.far_y),
+                .plane_opacity_ortho = {float(std::clamp(grid.plane, 0, 2)), std::clamp(grid.opacity, 0.0f, 1.0f),
+                                        grid.orthographic ? 1.0f : 0.0f, 0.0f},
+                .pivot_radius = array3(grid.pivot, rays.floor_radius),
+                .ray_origin = array3(rays.origin),
+                .ray_origin_x = array3(rays.origin_x),
+                .ray_origin_y = array3(rays.origin_y),
+                .ray_dir = array3(rays.dir),
+                .ray_dir_x = array3(rays.dir_x),
+                .ray_dir_y = array3(rays.dir_y),
             };
         }
 
@@ -424,7 +425,8 @@ namespace lfs::vis {
                 .left_filter = split.left.spatial_filter ? 1u : 0u,
                 .right_filter = split.right.spatial_filter ? 1u : 0u,
                 .loss_visualization = split.loss_visualization ? 1u : 0u,
-                .exact_texel_sampling = split.exact_texel_sampling ? 1u : 0u,
+                .exact_texel_sampling = (split.exact_texel_sampling ? 1u : 0u) |
+                                        ((split.left.environment.enabled || split.right.environment.enabled) ? 2u : 0u),
                 .left_uv_scale = vec2(split.left.uv_scale),
                 .left_uv_clamp = vec2(split.left.uv_clamp_max),
                 .right_uv_scale = vec2(split.right.uv_scale),
@@ -633,9 +635,9 @@ namespace lfs::vis {
 
         bool drawEnvironment(Tensor& destination, const ViewportFrameDesc& desc, const FramebufferRect rect) {
             const auto& environment = desc.environment;
-            if (!environment.enabled || environment.map_path.empty())
+            if (!environment.enabled || (!environment.map_path || environment.map_path->empty()))
                 return false;
-            const Tensor* map = environmentMap(environment.map_path);
+            const Tensor* map = environmentMap(*environment.map_path);
             if (!map)
                 return false;
             auto& draw = addOverlay("environmentVertex", "environmentFragment", rect, desc, false);
@@ -695,6 +697,7 @@ namespace lfs::vis {
                                  .projection = desc.grid_projection,
                                  .view_projection = desc.grid_view_projection,
                                  .view_position = desc.grid_view_position,
+                                 .pivot = desc.grid_pivot,
                                  .plane = desc.grid_plane,
                                  .opacity = desc.grid_opacity,
                                  .orthographic = desc.grid_orthographic});
@@ -764,7 +767,7 @@ namespace lfs::vis {
             const auto rect = framebufferRect(desc);
             if (rect.width == 0 || rect.height == 0)
                 return;
-            const bool environment = !desc.split_view.enabled && drawEnvironment(*destination, desc, rect);
+            const bool environment = drawEnvironment(*destination, desc, rect);
             const bool composed = desc.split_view.enabled ? composeSplit(frame, desc)
                                                           : compose(frame, desc, environment);
             if (!composed)
@@ -772,6 +775,8 @@ namespace lfs::vis {
             meshes.record(*destination, desc,
                           Module::Scissor{std::uint32_t(rect.x), std::uint32_t(rect.y), rect.width, rect.height},
                           uploads);
+            if (desc.capture_scene)
+                graphics->snapshotSceneCapture(frame);
             const std::size_t post_count = std::min<std::size_t>(
                 desc.post_ui_overlay_vertex_count, desc.overlay_triangles.size());
             const std::size_t base_count = desc.overlay_triangles.size() - post_count;
@@ -849,7 +854,13 @@ namespace lfs::vis {
         desc.split_view = view.split_view_;
         desc.mesh_view_projection = view.viewport_meshes_.view_projection;
         desc.mesh_camera_position = view.viewport_meshes_.camera_position;
+        desc.mesh_camera_backward = view.viewport_meshes_.camera_backward;
+        desc.mesh_depth_view = view.viewport_meshes_.depth_view;
+        desc.mesh_depth_view_min = view.viewport_meshes_.depth_view_min;
+        desc.mesh_depth_view_max = view.viewport_meshes_.depth_view_max;
+        desc.mesh_depth_grayscale = view.viewport_meshes_.depth_grayscale;
         desc.mesh_items = view.viewport_meshes_.items;
+        desc.mesh_panels = view.viewport_meshes_.panels;
         desc.scene_outputs = {{
             .target = view.main_render_target_,
             .color = desc.scene_image,

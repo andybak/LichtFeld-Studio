@@ -7,15 +7,19 @@
 #include "core/camera_metrics.hpp"
 #include "core/event_bridge/command_api.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 #include "core/optimization_properties.hpp"
 #include "core/path_utils.hpp"
+#include "core/property_defaults.hpp"
+#include "core/property_display_name.hpp"
 #include "python/python_runtime.hpp"
 #if LFS_BUILD_TRAINER
 #include "training/trainer.hpp"
 #endif
 #include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/core/training_manager.hpp"
+#include "visualizer/post_work_utils.hpp"
 
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
@@ -23,7 +27,9 @@
 #include <nanobind/stl/vector.h>
 
 #include <algorithm>
+#include <any>
 #include <cmath>
+#include <format>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -42,6 +48,20 @@ namespace lfs::python {
             }
         }
 
+        void set_sharpen_kernel(DatasetConfig& config, const std::string& name) {
+            const auto kernel = lfs::core::sharpen_kernel_from_string(name);
+            if (!kernel)
+                throw std::invalid_argument("sharpen_kernel must be 'usm', 'laplacian4' or 'laplacian8'");
+            config.loading_params.sharpen.kernel = *kernel;
+        }
+
+        float checked_sharpen_value(const std::string_view name, const float value, const float min_value,
+                                    const float max_value) {
+            if (!std::isfinite(value) || value < min_value || value > max_value)
+                throw std::invalid_argument(std::format("{} must be within [{}, {}]", name, min_value, max_value));
+            return value;
+        }
+
     } // namespace
 
     std::any resolve_optimization_default(
@@ -53,6 +73,18 @@ namespace lfs::python {
         resolved_source.resolve_mrnf_capacity_defaults();
         auto ref = PropertyObjectRef::cpp(&resolved_source);
         return meta.getter(ref);
+    }
+
+    std::any resolve_optimization_builtin_default(const PropertyMeta& meta, const OptimizationParameters& active) {
+        auto source = OptimizationParameters::defaults_for_strategy(active.strategy);
+        // Capacity-dependent defaults follow the current capacity, not edited rates.
+        if (meta.id != "max_cap")
+            source.max_cap = active.max_cap;
+        // Resetting iterations removes a manual override but retains dataset scaling.
+        const float scale = meta.id == "iterations" ? active.image_count_scaler : active.steps_scaler;
+        if (std::isfinite(scale) && scale > 0.0f && scale != 1.0f)
+            source.scale_steps(scale);
+        return resolve_optimization_default(meta, source);
     }
 
     void register_dataset_properties() {
@@ -112,6 +144,32 @@ namespace lfs::python {
                     setter(*static_cast<DatasetConfig*>(ref.ptr), std::any_cast<int>(val));
                 };
             }
+            group.properties.push_back(std::move(meta));
+        };
+
+        auto add_float = [&](const std::string& id, const std::string& name, float default_val, float min_val,
+                             float max_val, double step, const std::string& desc,
+                             std::function<float(const DatasetConfig&)> getter,
+                             std::function<void(DatasetConfig&, float)> setter) {
+            PropertyMeta meta;
+            meta.id = id;
+            meta.name = name;
+            meta.description = desc;
+            meta.type = PropType::Float;
+            meta.default_value = static_cast<double>(default_val);
+            meta.min_value = min_val;
+            meta.max_value = max_val;
+            meta.soft_min = min_val;
+            meta.soft_max = max_val;
+            meta.step = step;
+            meta.getter = [getter](const PropertyObjectRef& ref) -> std::any {
+                assert(ref.is_cpp() && "Cannot call C++ property getter with Python object");
+                return getter(*static_cast<const DatasetConfig*>(ref.ptr));
+            };
+            meta.setter = [setter](PropertyObjectRef& ref, const std::any& val) {
+                assert(ref.is_cpp() && "Cannot call C++ property setter with Python object");
+                setter(*static_cast<DatasetConfig*>(ref.ptr), std::any_cast<float>(val));
+            };
             group.properties.push_back(std::move(meta));
         };
 
@@ -185,6 +243,37 @@ namespace lfs::python {
             [](const DatasetConfig& c) { return c.loading_params.use_16bit_color; },
             [](DatasetConfig& c, bool v) { c.loading_params.use_16bit_color = v; });
 
+        add_string(
+            "sharpen_kernel", "Sharpen Kernel", "usm", "Training image sharpening filter: usm, laplacian4 or laplacian8",
+            false,
+            [](const DatasetConfig& c) { return std::string(lfs::core::sharpen_kernel_name(c.loading_params.sharpen.kernel)); },
+            set_sharpen_kernel);
+
+        add_float(
+            "sharpen_amount", "Sharpen Amount", 0.0f, 0.0f, lfs::core::kMaxSharpenAmount, 0.05,
+            "Strength of training image sharpening; 0 turns it off",
+            [](const DatasetConfig& c) { return c.loading_params.sharpen.amount; },
+            [](DatasetConfig& c, float v) {
+                c.loading_params.sharpen.amount = checked_sharpen_value("sharpen_amount", v, 0.0f, lfs::core::kMaxSharpenAmount);
+            });
+
+        add_float(
+            "sharpen_radius", "Sharpen Radius", 1.0f, lfs::core::kMinSharpenRadius, lfs::core::kMaxSharpenRadius, 0.1,
+            "Blur sigma of the usm kernel in pixels of the resized image",
+            [](const DatasetConfig& c) { return c.loading_params.sharpen.radius; },
+            [](DatasetConfig& c, float v) {
+                c.loading_params.sharpen.radius = checked_sharpen_value(
+                    "sharpen_radius", v, lfs::core::kMinSharpenRadius, lfs::core::kMaxSharpenRadius);
+            });
+
+        add_float(
+            "sharpen_threshold", "Sharpen Threshold", 0.0f, 0.0f, 1.0f, 0.005,
+            "Luma differences below this value (0 to 1) stay unsharpened",
+            [](const DatasetConfig& c) { return c.loading_params.sharpen.threshold; },
+            [](DatasetConfig& c, float v) {
+                c.loading_params.sharpen.threshold = checked_sharpen_value("sharpen_threshold", v, 0.0f, 1.0f);
+            });
+
         PropertyRegistry::instance().register_group(std::move(group));
     }
 
@@ -247,20 +336,77 @@ namespace lfs::python {
             return core::param::OptimizationParameters::defaults_for_strategy(get_default_params().strategy);
         }
 
+        struct PropertyChange {
+            std::string id;
+            std::any old_value;
+            std::any new_value;
+        };
+
+        // Runs a write and returns every registered property of the group whose value it changed,
+        // so that every writer reaches on_property_change subscribers such as the training panel.
+        template <typename Object, typename F>
+        std::vector<PropertyChange> write_tracking_changes(const std::string& group_id, Object& object, F&& write) {
+            const auto* group = PropertyRegistry::instance().get_group(group_id);
+            const auto ref = PropertyObjectRef::cpp(&object);
+            std::vector<std::any> before;
+            if (group) {
+                before.reserve(group->properties.size());
+                for (const auto& meta : group->properties)
+                    before.push_back(meta.getter ? meta.getter(ref) : std::any{});
+            }
+            write(object);
+            std::vector<PropertyChange> changes;
+            for (size_t i = 0; i < before.size(); ++i) {
+                const auto& meta = group->properties[i];
+                if (!meta.getter)
+                    continue;
+                auto after = meta.getter(ref);
+                if (!meta.values_equal(before[i], after))
+                    changes.push_back({meta.id, std::move(before[i]), std::move(after)});
+            }
+            return changes;
+        }
+
+        void notify_changes(const std::string& group_id, const std::vector<PropertyChange>& changes) {
+            for (const auto& change : changes)
+                PropertyRegistry::instance().notify(group_id, change.id, change.old_value, change.new_value);
+        }
+
         template <typename F>
         void modify_params(F&& fn) {
-            auto* pm = get_parameter_manager();
-            if (!pm) {
-                fn(get_default_params());
-                return;
-            }
-            pm->modifyActiveParams(std::forward<F>(fn));
+            std::vector<PropertyChange> changes;
+            const auto write = [&](OptimizationParameters& p) {
+                changes = write_tracking_changes("optimization", p, fn);
+            };
+            if (auto* pm = get_parameter_manager())
+                pm->modifyActiveParams(write);
+            else
+                write(get_default_params());
+            notify_changes("optimization", changes);
+        }
+
+        template <typename F>
+        void modify_dataset(PyDatasetConfig& self, F&& fn) {
+            notify_changes("dataset", write_tracking_changes("dataset", self.params(), fn));
         }
 
         void set_active_strategy(const std::string_view strategy) {
+            if (auto* viewer = get_visualizer(); viewer && !viewer->isOnViewerThread()) {
+                // Admission and preset mutation must share the viewer queue with
+                // trainer reset/replacement. Own the argument while the worker waits.
+                const std::string requested(strategy);
+                nb::gil_scoped_release release;
+                vis::post_work_and_wait(
+                    [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+                    [requested] { set_active_strategy(requested); },
+                    []() {});
+                return;
+            }
             const auto canonical_strategy = core::param::canonical_strategy_name(strategy);
             if (canonical_strategy.empty())
                 throw std::invalid_argument("Strategy must be 'mcmc', 'mrnf', or 'igs+'");
+            if (const auto* tm = get_trainer_manager(); tm && !tm->canChangeStrategy(canonical_strategy))
+                throw std::invalid_argument(LOC("training.reset_before_strategy_change"));
 
             if (auto* pm = get_parameter_manager()) {
                 pm->modifyActiveParams([&](auto&) {
@@ -329,7 +475,45 @@ namespace lfs::python {
         }
     }
 
+    nb::object PyOptimizationParams::builtin_default(const std::string& prop_id) const {
+        if (prop_id == "bg_color") {
+            const auto source = OptimizationParameters::defaults_for_strategy(params().strategy);
+            return nb::make_tuple(source.bg_color[0], source.bg_color[1], source.bg_color[2]);
+        }
+        auto meta = PropertyRegistry::instance().get_property("optimization", prop_id);
+        if (!meta) {
+            throw std::runtime_error("Unknown property: " + prop_id);
+        }
+
+        const std::any value = resolve_optimization_builtin_default(*meta, params());
+
+        switch (meta->type) {
+        case PropType::Bool:
+            return nb::cast(std::any_cast<bool>(value));
+        case PropType::Int:
+            return nb::cast(std::any_cast<int>(value));
+        case PropType::Float:
+            return nb::cast(std::any_cast<float>(value));
+        case PropType::String:
+            return nb::cast(std::any_cast<std::string>(value));
+        case PropType::SizeT:
+            return nb::cast(std::any_cast<size_t>(value));
+        case PropType::Enum:
+            return nb::cast(std::any_cast<int>(value));
+        default:
+            throw std::runtime_error("Unsupported property type");
+        }
+    }
+
+    void PyOptimizationParams::set_scaled_iterations(const size_t target) {
+        set_impl("iterations", nb::cast(target), true);
+    }
+
     void PyOptimizationParams::set(const std::string& prop_id, nb::object value) {
+        set_impl(prop_id, std::move(value), false);
+    }
+
+    void PyOptimizationParams::set_impl(const std::string& prop_id, nb::object value, const bool scale_schedule) {
         if (prop_id == "raster_backend") {
             if (!nb::isinstance<nb::str>(value))
                 throw std::invalid_argument("Training raster_backend must be a string: 3dgs or 3dgut");
@@ -382,18 +566,32 @@ namespace lfs::python {
             throw std::runtime_error("Unsupported property type");
         }
 
-        std::any old_value;
+        if (meta->needs_restart()) {
+            if (const auto* tm = get_trainer_manager()) {
+                auto current_ref = PropertyObjectRef::cpp(&params());
+                auto current_val = meta->getter(current_ref);
+                if (!tm->canChangeProperty(*meta, current_val, new_value)) {
+                    throw std::invalid_argument(LOCF("training.reset_before_param_change", core::prop::property_display_name(*meta)));
+                }
+            }
+        }
+
+        if (prop_id == "iterations") {
+            if (const auto* tm = get_trainer_manager(); tm &&
+                                                        tm->rejectsIterationLimit(std::any_cast<size_t>(new_value))) {
+                throw std::invalid_argument(
+                    LOC("training.iterations_must_exceed_current"));
+            }
+        }
+
         modify_params([&](auto& p) {
-            auto candidate = p;
-            auto current_ref = PropertyObjectRef::cpp(&p);
+            auto candidate = scale_schedule ? p.scaled_to_iterations(std::any_cast<size_t>(new_value)) : p;
             auto candidate_ref = PropertyObjectRef::cpp(&candidate);
-            old_value = meta->getter(current_ref);
             meta->setter(candidate_ref, new_value);
             if (const auto error = candidate.validate(); !error.empty())
                 throw std::invalid_argument(error);
             p = std::move(candidate);
         });
-        PropertyRegistry::instance().notify("optimization", prop_id, old_value, new_value);
     }
 
     nb::dict PyOptimizationParams::prop_info(const std::string& prop_id) const {
@@ -451,6 +649,7 @@ namespace lfs::python {
         case PropType::Enum:
             info["type"] = "enum";
             info["default"] = std::any_cast<int>(default_value);
+            info["default_identifier"] = enum_identifier(*meta, std::any_cast<int>(default_value));
             {
                 nb::list items;
                 for (const auto& ei : meta->enum_items) {
@@ -487,13 +686,10 @@ namespace lfs::python {
             (prop_id == "grow_fraction" || prop_id == "shs_lr")) {
             default_val = -1.0f;
         }
-        std::any old_value;
         modify_params([&](auto& p) {
             auto ref = PropertyObjectRef::cpp(&p);
-            old_value = meta->getter(ref);
             meta->setter(ref, default_val);
         });
-        PropertyRegistry::instance().notify("optimization", prop_id, old_value, default_val);
     }
 
     nb::list PyOptimizationParams::properties() const {
@@ -581,13 +777,10 @@ namespace lfs::python {
             case PropType::Enum: {
                 nb::object cls = props_module.attr("EnumProperty");
                 nb::list items;
-                std::string default_id;
                 const int default_enum = std::any_cast<int>(default_value);
+                const auto default_id = enum_identifier(meta, default_enum);
                 for (const auto& item : meta.enum_items) {
                     items.append(nb::make_tuple(item.identifier, item.name, ""));
-                    if (item.value == default_enum) {
-                        default_id = item.identifier;
-                    }
                 }
                 prop_obj = cls(
                     nb::arg("items") = items,
@@ -615,6 +808,18 @@ namespace lfs::python {
         if (!tm)
             return false;
         return tm->hasTrainer() && tm->isDatasetEditable();
+    }
+
+    std::string PyDatasetConfig::init_path() const {
+        const auto* tm = get_trainer_manager();
+        if (!tm || !tm->hasTrainer())
+            return {};
+#if LFS_BUILD_TRAINER
+        const auto* trainer = tm->getTrainer();
+        return trainer ? trainer->getParams().init_path.value_or(std::string{}) : std::string{};
+#else
+        return {};
+#endif
     }
 
     core::param::DatasetConfig& PyDatasetConfig::params() {
@@ -907,6 +1112,10 @@ namespace lfs::python {
             .def_prop_ro(
                 "__property_group__", [](PyOptimizationParams&) { return "optimization"; }, "Property group identifier")
             .def("get", &PyOptimizationParams::get, nb::arg("name"), "Get property value by name")
+            .def("builtin_default", &PyOptimizationParams::builtin_default, nb::arg("name"),
+                 "Get the built-in default for the active method and step scaling")
+            .def("set_scaled_iterations", &PyOptimizationParams::set_scaled_iterations, nb::arg("target"),
+                 "Set the iteration limit and rescale its schedule together")
             .def("set", &PyOptimizationParams::set, nb::arg("name"), nb::arg("value"), "Set property value by name")
             .def("__getattr__", &PyOptimizationParams::get, nb::arg("name"), "Get property value by attribute name")
             .def("prop_info", &PyOptimizationParams::prop_info, nb::arg("prop_id"),
@@ -1001,10 +1210,25 @@ namespace lfs::python {
                 [](PyOptimizationParams& self, float v) { self.set("cropbox_loss_weight", nb::cast(v)); },
                 "Scales pixel losses for camera rays outside the active crop box")
             .def_prop_rw(
+                "cropbox_growth_inside",
+                [](PyOptimizationParams& self) { return self.params().cropbox_growth_inside; },
+                [](PyOptimizationParams& self, float v) { self.set("cropbox_growth_inside", nb::cast(v)); },
+                "Share of new splats placed inside the active crop box")
+            .def_prop_rw(
                 "lambda_dssim",
                 [](PyOptimizationParams& self) { return self.params().lambda_dssim; },
                 [](PyOptimizationParams& self, float v) { self.set("lambda_dssim", nb::cast(v)); },
                 "Weight for structural similarity loss")
+            .def_prop_rw(
+                "color_variance_weight",
+                [](PyOptimizationParams& self) { return self.params().color_variance_weight; },
+                [](PyOptimizationParams& self, float v) { self.set("color_variance_weight", nb::cast(v)); },
+                "Reduces noise in stochastic rendering by aligning visible splat colors; 0 disables")
+            .def_prop_rw(
+                "color_variance_warmup_iters",
+                [](PyOptimizationParams& self) { return self.params().color_variance_warmup_iters; },
+                [](PyOptimizationParams& self, size_t v) { self.set("color_variance_warmup_iters", nb::cast(v)); },
+                "Completed training iterations before color variance starts")
             .def_prop_rw(
                 "sh_degree",
                 [](PyOptimizationParams& self) { return self.params().sh_degree; },
@@ -1042,18 +1266,26 @@ namespace lfs::python {
                 [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.eval_flip = v; }); },
                 "Also compute FLIP per evaluated image and save its error map next to the evaluation images")
             .def_prop_rw(
+                "eval_green_infill",
+                [](PyOptimizationParams& self) { return self.params().eval_green_infill; },
+                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.eval_green_infill = v; }); },
+                "Also score with opaque green filling the inside of a mesh, so a see-through surface loses score")
+            .def_prop_rw(
                 "eval_mask",
                 [](PyOptimizationParams& self) { return self.params().eval_mask; },
-                [](PyOptimizationParams&, const std::string& v) {
-                    modify_params([value = lfs::core::param::normalize_eval_mask(v)](
-                                      auto& p) { p.eval_mask = value; });
+                [](PyOptimizationParams& self, const std::string& v) {
+                    self.set("eval_mask", nb::cast(lfs::core::param::normalize_eval_mask(v)));
                 },
                 "Scores only part of each evaluated image (a mesh, a box, the crop box, a mask folder, a depth range, points or a splat); training is not affected")
             .def_prop_rw(
-                "eval_mask_invert",
-                [](PyOptimizationParams& self) { return self.params().eval_mask_invert; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.eval_mask_invert = v; }); },
-                "Scores the pixels outside the evaluation mask instead")
+                "eval_mask_report",
+                [](PyOptimizationParams& self) { return self.params().eval_mask_report; },
+                [](PyOptimizationParams&, const std::string& v) {
+                    if (const auto sets = lfs::core::param::parse_eval_pixel_sets(v); !sets)
+                        throw std::invalid_argument(std::format("eval_mask_report: {}", sets.error().user_message()));
+                    modify_params([v](auto& p) { p.eval_mask_report = v; });
+                },
+                "Pixel sets scored with the evaluation mask, comma list of mask, unmasked and inverted; the first is the headline set, whose scores go to metrics.csv, the log and the training panel. Empty: the mask")
             .def_prop_rw(
                 "eval_mask_opacity",
                 [](PyOptimizationParams& self) { return self.params().eval_mask_opacity; },
@@ -1085,14 +1317,17 @@ namespace lfs::python {
                 "apply_step_scaling",
                 [](PyOptimizationParams&, float new_scaler) {
                     modify_params([new_scaler](auto& opt) {
+                        auto candidate = opt;
                         const float clamped = std::max(0.0f, new_scaler);
                         const float prev = opt.steps_scaler;
-                        opt.steps_scaler = clamped;
-                        if (clamped <= 0.0f)
-                            return;
-
-                        const float ratio = (prev > 0.0f) ? (clamped / prev) : clamped;
-                        opt.scale_steps(ratio);
+                        if (clamped > 0.0f) {
+                            const float ratio = (prev > 0.0f) ? (clamped / prev) : clamped;
+                            candidate.scale_steps(ratio);
+                        }
+                        candidate.steps_scaler = clamped;
+                        if (const auto error = candidate.validate(); !error.empty())
+                            throw std::invalid_argument(error);
+                        opt = std::move(candidate);
                     });
                 },
                 nb::arg("new_scaler"),
@@ -1128,7 +1363,7 @@ namespace lfs::python {
             .def_prop_rw(
                 "use_exposure_correction",
                 [](PyOptimizationParams& self) { return self.params().use_exposure_correction; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_exposure_correction = v; }); },
+                [](PyOptimizationParams& self, bool v) { self.set("use_exposure_correction", nb::cast(v)); },
                 "Enable combined per-photo exposure correction")
             .def_prop_rw(
                 "exposure_correction_grid_start_iter",
@@ -1138,18 +1373,100 @@ namespace lfs::python {
             .def_prop_rw(
                 "use_bilateral_grid",
                 [](PyOptimizationParams& self) { return self.params().use_bilateral_grid; },
-                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.use_bilateral_grid = v; }); },
+                [](PyOptimizationParams& self, bool v) { self.set("use_bilateral_grid", nb::cast(v)); },
                 "Enable bilateral grid color correction")
             .def_prop_rw(
                 "enable_sparsity",
                 [](PyOptimizationParams& self) { return self.params().enable_sparsity; },
                 [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.enable_sparsity = v; }); },
-                "Enable sparsity optimization")
+                "Run POPSpa sparsification after training")
+            .def_prop_rw(
+                "popspa_target_count",
+                [](PyOptimizationParams& self) { return self.params().popspa_target_count; },
+                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_target_count = v; }); })
+            .def_prop_rw(
+                "popspa_first_prune_count",
+                [](PyOptimizationParams& self) { return self.params().popspa_first_prune_count; },
+                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_first_prune_count = v; }); })
+            .def_prop_rw(
+                "popspa_sparsify_steps",
+                [](PyOptimizationParams& self) { return self.params().popspa_sparsify_steps; },
+                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_sparsify_steps = v; }); })
+            .def_prop_rw(
+                "popspa_refine_steps",
+                [](PyOptimizationParams& self) { return self.params().popspa_refine_steps; },
+                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_refine_steps = v; }); })
+            .def_prop_rw(
+                "popspa_projection_interval",
+                [](PyOptimizationParams& self) { return self.params().popspa_projection_interval; },
+                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_projection_interval = v; }); })
+            .def_prop_rw(
+                "popspa_seed",
+                [](PyOptimizationParams& self) { return self.params().popspa_seed; },
+                [](PyOptimizationParams&, int v) { modify_params([v](auto& p) { p.popspa_seed = v; }); })
+            .def_prop_rw(
+                "popspa_rho",
+                [](PyOptimizationParams& self) { return self.params().popspa_rho; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_rho = v; }); })
+            .def_prop_rw(
+                "popspa_erank_weight",
+                [](PyOptimizationParams& self) { return self.params().popspa_erank_weight; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_erank_weight = v; }); })
+            .def_prop_rw(
+                "popspa_thin_scale_weight",
+                [](PyOptimizationParams& self) { return self.params().popspa_thin_scale_weight; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_thin_scale_weight = v; }); })
+            .def_prop_rw(
+                "popspa_erank_epsilon",
+                [](PyOptimizationParams& self) { return self.params().popspa_erank_epsilon; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_erank_epsilon = v; }); })
+            .def_prop_rw(
+                "popspa_means_lr",
+                [](PyOptimizationParams& self) { return self.params().popspa_means_lr; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_means_lr = v; }); })
+            .def_prop_rw(
+                "popspa_scales_lr",
+                [](PyOptimizationParams& self) { return self.params().popspa_scales_lr; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_scales_lr = v; }); })
+            .def_prop_rw(
+                "popspa_opacities_lr",
+                [](PyOptimizationParams& self) { return self.params().popspa_opacities_lr; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_opacities_lr = v; }); })
+            .def_prop_rw(
+                "popspa_quaternions_lr",
+                [](PyOptimizationParams& self) { return self.params().popspa_quaternions_lr; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_quaternions_lr = v; }); })
+            .def_prop_rw(
+                "popspa_sh0_lr",
+                [](PyOptimizationParams& self) { return self.params().popspa_sh0_lr; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_sh0_lr = v; }); })
+            .def_prop_rw(
+                "popspa_shn_lr",
+                [](PyOptimizationParams& self) { return self.params().popspa_shn_lr; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_shn_lr = v; }); })
+            .def_prop_rw(
+                "popspa_ssim_weight",
+                [](PyOptimizationParams& self) { return self.params().popspa_ssim_weight; },
+                [](PyOptimizationParams&, float v) { modify_params([v](auto& p) { p.popspa_ssim_weight = v; }); })
             .def_prop_rw(
                 "mip_filter",
                 [](PyOptimizationParams& self) { return self.params().mip_filter; },
                 [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.mip_filter = v; }); },
                 "Enable mip filtering (anti-aliasing)")
+            .def_prop_rw(
+                "pose_opt",
+                [](PyOptimizationParams& self) { return self.params().pose_opt; },
+                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.pose_opt = v; }); },
+                "Refine the training camera poses during training; the refined poses replace the cameras' own")
+            .def_prop_rw(
+                "calibration_correction",
+                [](PyOptimizationParams& self) { return self.params().calibration_correction; },
+                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.calibration_correction = v; }); },
+                "Fits a small, smooth warp to every training photo that absorbs what the calibration missed "
+                "(rolling shutter, stabilization, focus breathing, a slightly wrong pose), so photos that "
+                "disagree by a pixel no longer blur the scene. Starts at step 1000, scaled with the step "
+                "count; evaluation scores each held-out view as rendered and, in addition, after aligning the render "
+                "to the photo.")
             .def_prop_rw(
                 "ppisp",
                 [](PyOptimizationParams& self) { return self.params().use_ppisp; },
@@ -1158,17 +1475,17 @@ namespace lfs::python {
             .def_prop_rw(
                 "ppisp_exposure_from_exif",
                 [](PyOptimizationParams& self) { return self.params().ppisp_exposure_from_exif; },
-                [](PyOptimizationParams& self, bool v) { self.params().ppisp_exposure_from_exif = v; },
+                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_exposure_from_exif = v; }); },
                 "Seed per-frame PPISP exposure from image EXIF")
             .def_prop_rw(
                 "ppisp_use_controller",
                 [](PyOptimizationParams& self) { return self.params().ppisp_use_controller; },
-                [](PyOptimizationParams& self, bool v) { self.params().ppisp_use_controller = v; },
+                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_use_controller = v; }); },
                 "Enable PPISP controller for novel view synthesis")
             .def_prop_rw(
                 "ppisp_freeze_from_sidecar",
                 [](PyOptimizationParams& self) { return self.params().ppisp_freeze_from_sidecar; },
-                [](PyOptimizationParams& self, bool v) { self.params().ppisp_freeze_from_sidecar = v; },
+                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_from_sidecar = v; }); },
                 "Freeze PPISP learning and reuse a PPISP sidecar during training")
             .def_prop_rw(
                 "ppisp_sidecar_path",
@@ -1192,7 +1509,7 @@ namespace lfs::python {
             .def_prop_rw(
                 "ppisp_freeze_gaussians",
                 [](PyOptimizationParams& self) { return self.params().ppisp_freeze_gaussians_on_distill; },
-                [](PyOptimizationParams& self, bool v) { self.params().ppisp_freeze_gaussians_on_distill = v; },
+                [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_gaussians_on_distill = v; }); },
                 "Freeze Gaussians during controller distillation")
             .def_prop_rw(
                 "bg_mode",
@@ -1330,6 +1647,11 @@ namespace lfs::python {
                     return self.params().save_steps;
                 },
                 "List of iterations at which to save the project (project.licht)")
+            .def_prop_rw(
+                "keep_all_checkpoints",
+                [](PyOptimizationParams& self) { return self.params().keep_all_checkpoints; },
+                [](PyOptimizationParams&, bool value) { modify_params([value](auto& p) { p.keep_all_checkpoints = value; }); },
+                "Keep every training checkpoint; otherwise replace the superseded checkpoint and preserve existing history")
             .def(
                 "add_save_step",
                 [](PyOptimizationParams&, size_t step) {
@@ -1418,6 +1740,9 @@ namespace lfs::python {
             .def_prop_ro(
                 "images", [](const PyDatasetConfig& self) { return self.params().images; },
                 "Subfolder name containing images")
+            .def_prop_ro(
+                "init_path", &PyDatasetConfig::init_path,
+                "Training initialization file; empty when training starts from the dataset's points")
             .def_prop_rw(
                 "test_every",
                 [](const PyDatasetConfig& self) { return self.params().test_every; },
@@ -1426,7 +1751,7 @@ namespace lfs::python {
                         throw std::runtime_error("Cannot edit dataset params during training");
                     if (v < 1)
                         throw std::invalid_argument("test_every must be at least 1");
-                    self.params().test_every = v;
+                    modify_dataset(self, [v](auto& c) { c.test_every = v; });
                 },
                 "Use every Nth image for testing")
             .def_prop_rw(
@@ -1436,7 +1761,7 @@ namespace lfs::python {
                     if (!self.can_edit())
                         throw std::runtime_error("Cannot edit dataset params during training");
                     validate_resize_factor(v);
-                    self.params().resize_factor = v;
+                    modify_dataset(self, [v](auto& c) { c.resize_factor = v; });
                 },
                 "Image resize factor (-1 = auto)")
             .def_prop_rw(
@@ -1447,7 +1772,7 @@ namespace lfs::python {
                         throw std::runtime_error("Cannot edit dataset params during training");
                     if (v < 0)
                         throw std::invalid_argument("max_width must be non-negative; 0 disables the cap");
-                    self.params().max_width = v;
+                    modify_dataset(self, [v](auto& c) { c.max_width = v; });
                 },
                 "Maximum image width in pixels; 0 disables the cap")
             .def_prop_rw(
@@ -1458,7 +1783,7 @@ namespace lfs::python {
                         throw std::runtime_error("Cannot edit dataset params during training");
                     if (v < 0)
                         throw std::invalid_argument("min_track_length must be non-negative; 0 disables filtering");
-                    self.params().min_track_length = v;
+                    modify_dataset(self, [v](auto& c) { c.min_track_length = v; });
                 },
                 "Minimum COLMAP sparse point track length; 0 disables filtering")
             .def_prop_rw(
@@ -1467,7 +1792,7 @@ namespace lfs::python {
                 [](PyDatasetConfig& self, bool v) {
                     if (!self.can_edit())
                         throw std::runtime_error("Cannot edit dataset params during training");
-                    self.params().loading_params.use_cpu_memory = v;
+                    modify_dataset(self, [v](auto& c) { c.loading_params.use_cpu_memory = v; });
                 },
                 "Cache images in CPU memory")
             .def_prop_rw(
@@ -1476,9 +1801,31 @@ namespace lfs::python {
                 [](PyDatasetConfig& self, bool v) {
                     if (!self.can_edit())
                         throw std::runtime_error("Cannot edit dataset params during training");
-                    self.params().loading_params.use_16bit_color = v;
+                    modify_dataset(self, [v](auto& c) { c.loading_params.use_16bit_color = v; });
                 },
                 "Train with 16-bit color images (HDR); caches losslessly as JPEG 2000")
+            .def_prop_rw(
+                "sharpen_kernel",
+                [](const PyDatasetConfig& self) {
+                    return std::string(lfs::core::sharpen_kernel_name(self.params().loading_params.sharpen.kernel));
+                },
+                [](PyDatasetConfig& self, const std::string& v) { self.set("sharpen_kernel", nb::cast(v)); },
+                "Training image sharpening filter: 'usm', 'laplacian4' or 'laplacian8'")
+            .def_prop_rw(
+                "sharpen_amount",
+                [](const PyDatasetConfig& self) { return self.params().loading_params.sharpen.amount; },
+                [](PyDatasetConfig& self, float v) { self.set("sharpen_amount", nb::cast(v)); },
+                "Strength of training image sharpening, 0 to 5; 0 turns it off")
+            .def_prop_rw(
+                "sharpen_radius",
+                [](const PyDatasetConfig& self) { return self.params().loading_params.sharpen.radius; },
+                [](PyDatasetConfig& self, float v) { self.set("sharpen_radius", nb::cast(v)); },
+                "Blur sigma of the usm kernel in pixels of the resized image, 0.3 to 10")
+            .def_prop_rw(
+                "sharpen_threshold",
+                [](const PyDatasetConfig& self) { return self.params().loading_params.sharpen.threshold; },
+                [](PyDatasetConfig& self, float v) { self.set("sharpen_threshold", nb::cast(v)); },
+                "Luma differences below this value (0 to 1) stay unsharpened")
             .def_prop_ro(
                 "centralize_dataset",
                 [](const PyDatasetConfig& self) { return self.params().centralize_dataset; },

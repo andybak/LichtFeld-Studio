@@ -78,6 +78,10 @@ namespace lfs::vis::gui {
                   std::function<RuntimeServiceStatus()> mcp_status_provider);
         // Thread-safe one-line transient status text (ErrorBus StatusOnly
         // surface). Picked up by the next periodic content refresh; auto-clears.
+        void clearTooltip() {
+            pointer_inside_ = false;
+            updateHoverTooltip();
+        }
         void postStatusMessage(std::string text, ErrorNoticeLevel level);
         void shutdown();
         void reloadResources();
@@ -95,6 +99,8 @@ namespace lfs::vis::gui {
 
     private:
         friend class RmlStatusBarTestAccess;
+        LFS_VIS_API void updateFpsReservedWidths();
+        LFS_VIS_API void positionTooltip(float previous_overlay, float overlay_height, bool place_above);
 
         struct ProgressBarGeometry {
             float x = 0.0f;
@@ -108,7 +114,7 @@ namespace lfs::vis::gui {
         LFS_VIS_API void updateBackendContent(std::optional<rendering::ViewerBackend> published_backend);
         LFS_VIS_API bool applyHoverTooltip(int doc_w, int bar_h, int maximum_overlay_height,
                                            bool force_position = false);
-        void updateHoverTooltip();
+        LFS_VIS_API void updateHoverTooltip();
         void updateTooltipScheduling();
         void resetTooltip();
         LFS_VIS_API void updateUpscalerContent(const RenderSettings& settings, SceneUpscalerSelection runtime);
@@ -161,10 +167,14 @@ namespace lfs::vis::gui {
             int configured;
             int tensor;
             uint64_t language;
+            bool gpu_restart_required;
             bool operator==(const BackendStatusStamp&) const = default;
         };
         std::optional<BackendStatusStamp> backend_status_stamp_;
+        std::string renderer_gpu_name_;
+        std::string tensor_gpu_name_;
         float tooltip_overlay_height_ = 0.0f;
+        float tooltip_max_overlay_height_ = 0.0f;
         int last_mouse_x_ = 0;
         int last_mouse_bar_y_ = 0;
         int last_mouse_modifiers_ = 0;
@@ -225,7 +235,6 @@ namespace lfs::vis::gui {
         MiningSceneState mining_scene_;
         std::string mining_wall_rml_;
         std::string mining_debris_rml_;
-        bool progress_miner_pref_ = false;
         std::chrono::steady_clock::time_point progress_style_checked_at_{};
 
         struct ModelState {
@@ -235,6 +244,9 @@ namespace lfs::vis::gui {
             std::string mode_color;
             bool show_training = false;
             bool progress_miner = false;
+            bool progress_tessle = false;
+            std::string tessle_left = "0dp";
+            std::string tessle_sprite = "../icon/tessle/open.png";
             bool miner_raised = false;
             bool miner_step_a = false;
             bool miner_strike = false;
@@ -286,10 +298,15 @@ namespace lfs::vis::gui {
             std::string gpu_mem_text;
             std::string gpu_mem_color;
             std::string fps_value;
+            std::string fps_view_value;
+            std::string fps_ui_label;
+            std::string fps_view_label;
             std::string fps_color;
             std::string fps_label;
             std::string renderer_label, renderer_value, renderer_tooltip;
             std::string tensor_label, tensor_value, tensor_tooltip;
+            bool gpu_restart_required = false;
+            std::string gpu_restart_text, gpu_restart_tooltip;
             std::string upscaler_label, upscaler_value, upscaler_tooltip, upscaler_menu;
             bool upscaler_menu_expanded = false;
             bool preview_reduced = false;
@@ -338,7 +355,6 @@ namespace lfs::vis::gui {
         static constexpr auto kIdleRefreshInterval = std::chrono::milliseconds(200);
         static constexpr auto kBusyRefreshInterval = std::chrono::milliseconds(100);
         static constexpr auto kAnimatedRefreshInterval = std::chrono::milliseconds(16);
-        static constexpr auto kMiningRefreshInterval = std::chrono::milliseconds(33);
         static constexpr auto kGpuRefreshInterval = std::chrono::milliseconds(500);
     };
 

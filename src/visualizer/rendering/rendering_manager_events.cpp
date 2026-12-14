@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/error_bus.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/scene.hpp"
@@ -11,6 +13,8 @@
 #include "operator/ops/depth_window_ops.hpp"
 #include "rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
+#include "viewport_request_builder.hpp"
+#include "visualizer/app_store.hpp"
 #include "window/window_manager.hpp"
 #include <algorithm>
 
@@ -107,6 +111,25 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleToggleSplitView() {
+        if (!isPLYComparisonActive()) {
+            const auto* const scene_manager = services().sceneOrNull();
+            if (!scene_manager || plyComparisonNodes(scene_manager->getScene()).size() < 2) {
+                lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                    .error = lfs::make_error({
+                        .code = lfs::ErrorCode::FailedPrecondition,
+                        .domain = lfs::ErrorDomain::Rendering,
+                        .severity = lfs::Severity::Info,
+                        .user_message = LOC("notification.split_view_requires_two_models"),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }),
+                    .surface = lfs::ErrorSurface::StatusOnly,
+                    .actions = {},
+                    .operation_id = lfs::OperationId::generate(),
+                });
+                return;
+            }
+        }
+
         // Hold across cancellation and mode change to exclude drag release sequences.
         // Acquire transition before settings/history locks; release settings before
         // pushing history.
@@ -201,8 +224,11 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleRenderSettingsChanged(const ui::RenderSettingsChanged& event) {
-        std::lock_guard<std::mutex> lock(settings_mutex_);
+        std::unique_lock<std::mutex> lock(settings_mutex_);
         auto settings = activeSettingsLocked();
+        const bool projection_changed = event.equirectangular &&
+                                        (*event.equirectangular != settings.equirectangular ||
+                                         (*event.equirectangular && settings.orthographic));
         if (event.sh_degree) {
             settings.sh_degree = *event.sh_degree;
             LOG_TRACE("SH_DEGREE changed to: {}", settings.sh_degree);
@@ -226,15 +252,22 @@ namespace lfs::vis {
         }
         if (event.equirectangular) {
             settings.equirectangular = *event.equirectangular;
+            if (settings.equirectangular)
+                settings.orthographic = false;
             LOG_TRACE("Equirectangular rendering: {}",
                       settings.equirectangular ? "enabled" : "disabled");
         }
         if (settings.scene() != settings_)
-            markDirty(DirtyFlag::SPLATS | DirtyFlag::CAMERA | DirtyFlag::BACKGROUND, lfs::vis::FrameReason::SceneChange);
+            markDirty(DirtyFlag::SPLATS | DirtyFlag::CAMERA | DirtyFlag::BACKGROUND, lfs::vis::FrameReason::SettingsChange);
         else
-            markViewDirty(view_source_.activeView(), DirtyFlag::SPLATS | DirtyFlag::CAMERA | DirtyFlag::BACKGROUND, lfs::vis::FrameReason::SceneChange);
+            markViewDirty(view_source_.activeView(), DirtyFlag::SPLATS | DirtyFlag::CAMERA | DirtyFlag::BACKGROUND, lfs::vis::FrameReason::SettingsChange);
 
         storeActiveSettingsLocked(settings);
+        lock.unlock();
+        if (projection_changed) {
+            auto& generation = app_store().render_settings_generation;
+            generation.set(generation.get() + 1);
+        }
     }
 
     void RenderingManager::handleWindowResized() {
@@ -305,7 +338,39 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleSceneChanged(const uint32_t mutation_flags) {
-        markDirty(dirtyMaskForSceneMutations(mutation_flags), lfs::vis::FrameReason::SceneChange);
+        auto dirty = dirtyMaskForSceneMutations(mutation_flags);
+        using Mutation = lfs::core::Scene::MutationType;
+        if (hasSceneMutation(mutation_flags, Mutation::VISIBILITY_CHANGED) ||
+            hasSceneMutation(mutation_flags, Mutation::NODE_REPARENTED)) {
+            // Hold across cancellation and mode change to exclude drag release sequences.
+            // Acquire transition before settings/history locks; release settings before
+            // pushing history.
+            const auto transition_lock = acquireDepthWindowTransitionLock(view_source_.activeView());
+            const SplitViewMode current_mode = getSettings().split_view_mode;
+            if (splitViewUsesPLYComparison(current_mode)) {
+                if (auto* const scene_manager = services().sceneOrNull()) {
+                    if (plyComparisonNodes(scene_manager->getScene()).size() < 2) {
+                        cancelDepthWindowDragBeforeSplitModeChange(
+                            current_mode, SplitViewMode::Disabled);
+                    }
+                }
+            }
+
+            SplitViewService::ModeChangeResult result;
+            {
+                std::lock_guard<std::mutex> lock(settings_mutex_);
+                auto settings = activeSettingsLocked();
+                const SplitViewMode previous_mode = settings.split_view_mode;
+                result = this->state().split_view_service_.handleVisiblePLYsChanged(settings, services().sceneOrNull());
+                applyDepthWindowModeTransitionLocked(previous_mode, result.current_mode);
+                storeActiveSettingsLocked(settings);
+            }
+            applySplitModeChange(result);
+            if (result.mode_changed) {
+                dirty |= DirtyFlag::SPLIT_VIEW;
+            }
+        }
+        markDirty(dirty, lfs::vis::FrameReason::SceneChange);
     }
 
     void RenderingManager::handleSceneCleared() {
@@ -351,8 +416,7 @@ namespace lfs::vis {
         const SplitViewMode current_mode = getSettings().split_view_mode;
         if (splitViewUsesPLYComparison(current_mode)) {
             if (auto* const scene_manager = services().sceneOrNull()) {
-                const auto visible_nodes = scene_manager->getScene().getVisibleSplatNodeSlots();
-                if (visible_nodes.size() < 2) {
+                if (plyComparisonNodes(scene_manager->getScene()).size() < 2) {
                     cancelDepthWindowDragBeforeSplitModeChange(
                         current_mode, SplitViewMode::Disabled);
                 }
@@ -364,8 +428,8 @@ namespace lfs::vis {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             auto settings = activeSettingsLocked();
             const SplitViewMode previous_mode = settings.split_view_mode;
-            result = this->state().split_view_service_.handlePLYRemoved(settings,
-                                                                        services().sceneOrNull());
+            result = this->state().split_view_service_.handleVisiblePLYsChanged(settings,
+                                                                                services().sceneOrNull());
             applyDepthWindowModeTransitionLocked(previous_mode, result.current_mode);
             markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY | DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SceneChange);
 
@@ -381,7 +445,7 @@ namespace lfs::vis {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         auto settings = activeSettingsLocked();
         settings.use_crop_box = enabled;
-        markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
+        markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SettingsChange);
 
         storeActiveSettingsLocked(settings);
     }
@@ -390,7 +454,7 @@ namespace lfs::vis {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         auto settings = activeSettingsLocked();
         settings.use_ellipsoid = enabled;
-        markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
+        markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SettingsChange);
 
         storeActiveSettingsLocked(settings);
     }
@@ -403,7 +467,7 @@ namespace lfs::vis {
         LOG_DEBUG("Point cloud mode: {}, voxel size: {}",
                   event.enabled ? "enabled" : "disabled", event.voxel_size);
         this->state().viewport_artifact_service_.clearViewportOutput();
-        markViewDirty(view_source_.activeView(), DirtyFlag::SPLATS, lfs::vis::FrameReason::SceneChange);
+        markViewDirty(view_source_.activeView(), DirtyFlag::SPLATS, lfs::vis::FrameReason::SettingsChange);
 
         storeActiveSettingsLocked(settings);
     }

@@ -3,23 +3,31 @@
 
 #include "checkpoint.hpp"
 #include "components/bilateral_grid.hpp"
+#include "components/calibration_correction.hpp"
+#include "components/popspa_controller.hpp"
 #include "components/ppisp.hpp"
 #include "components/ppisp_controller_pool.hpp"
-#include "components/sparsity_optimizer.hpp"
 #include "core/logger.hpp"
+#include "core/native_fs.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
+#include "core/tensor_completion.hpp"
+#include "core/tensor_serialization.hpp"
+#include "noise_infill.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "strategies/istrategy.hpp"
 #include "strategies/strategy_factory.hpp"
+#include "training_setup.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -28,6 +36,113 @@
 namespace lfs::training {
 
     namespace {
+        // Opacity ADMM sparsity was removed, but checkpoints that carry its state
+        // (HAS_SPARSITY) still load. The payload is a magic, a version and the z,
+        // u and sigmoid(opacity) tensors, each float32 [N, 1]; it is discarded.
+        constexpr uint32_t LEGACY_ADMM_MAGIC = 0x4C464153; // "LFAS"
+        constexpr uint32_t LEGACY_ADMM_VERSION = 1;
+
+        size_t consume_legacy_admm_state(std::istream& is) {
+            uint32_t magic = 0;
+            uint32_t version = 0;
+            lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "sparsity-ADMM magic");
+            lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "sparsity-ADMM version");
+            if (magic != LEGACY_ADMM_MAGIC)
+                throw std::runtime_error("Invalid sparsity ADMM checkpoint");
+            if (version != LEGACY_ADMM_VERSION)
+                throw std::runtime_error("Unsupported sparsity ADMM checkpoint version");
+            lfs::core::Tensor z;
+            lfs::core::Tensor u;
+            lfs::core::Tensor opa_sigmoid;
+            is >> z >> u >> opa_sigmoid;
+            const auto valid = [&z](const lfs::core::Tensor& tensor) {
+                return tensor.is_valid() && tensor.dtype() == lfs::core::DataType::Float32 && tensor.ndim() == 2 &&
+                       tensor.size(0) > 0 && tensor.size(1) == 1 && tensor.shape() == z.shape();
+            };
+            if (!valid(z) || !valid(u) || !valid(opa_sigmoid))
+                throw std::runtime_error("Invalid sparsity ADMM checkpoint tensor schema");
+            return z.size(0);
+        }
+
+        void validate_popspa_checkpoint(
+            const POPSpaController& controller,
+            const AdamOptimizer& optimizer,
+            const lfs::core::param::OptimizationParameters& params,
+            const lfs::core::SplatData& model,
+            const int iteration) {
+            const size_t rows = model.size();
+            if (const auto error = params.validate(); !error.empty())
+                throw std::runtime_error("Invalid POPSpa checkpoint parameters: " + error);
+            if (!params.enable_sparsity || !controller.is_initialized() || controller.state_size() != rows)
+                throw std::runtime_error("Invalid POPSpa checkpoint: method or model row count disagrees");
+            const auto& config = controller.config();
+            const size_t noise_rows = noise_infill_rows(model);
+            const size_t expected_first_count = params.popspa_first_prune_count == 0
+                                                    ? std::max(config.target_count, static_cast<size_t>(std::round(
+                                                                                        std::sqrt(static_cast<long double>(controller.input_size()) * config.target_count))))
+                                                    : static_cast<size_t>(params.popspa_first_prune_count) + noise_rows;
+            if (config.target_count != static_cast<size_t>(params.popspa_target_count) + noise_rows ||
+                config.first_prune_count != expected_first_count ||
+                config.sparsify_steps != static_cast<uint32_t>(params.popspa_sparsify_steps) ||
+                config.refine_steps != static_cast<uint32_t>(params.popspa_refine_steps) ||
+                config.projection_interval != static_cast<uint32_t>(params.popspa_projection_interval) ||
+                config.rho != params.popspa_rho || config.erank_weight != params.popspa_erank_weight ||
+                config.thin_scale_weight != params.popspa_thin_scale_weight || config.erank_epsilon != params.popspa_erank_epsilon)
+                throw std::runtime_error("Invalid POPSpa checkpoint: controller config disagrees with saved parameters");
+
+            uint64_t completed_steps = 0;
+            uint64_t optimizer_age = 0;
+            switch (controller.phase()) {
+            case POPSpaPhase::FirstScore:
+            case POPSpaPhase::FirstPrune:
+                break;
+            case POPSpaPhase::Sparsify:
+                completed_steps = optimizer_age = controller.phase_step();
+                break;
+            case POPSpaPhase::SecondScore:
+            case POPSpaPhase::FinalPrune:
+                completed_steps = optimizer_age = config.sparsify_steps;
+                break;
+            case POPSpaPhase::Recover:
+                optimizer_age = controller.phase_step();
+                completed_steps = uint64_t(config.sparsify_steps) + optimizer_age;
+                break;
+            case POPSpaPhase::Complete:
+                optimizer_age = config.refine_steps;
+                completed_steps = uint64_t(config.sparsify_steps) + config.refine_steps;
+                break;
+            default:
+                throw std::runtime_error("Invalid POPSpa checkpoint phase");
+            }
+            if (uint64_t(iteration) != uint64_t(params.iterations) + completed_steps)
+                throw std::runtime_error("Invalid POPSpa checkpoint: phase and iteration disagree");
+            const auto& adam = optimizer.get_config();
+            if (adam.beta1 != 0.9 || adam.beta2 != 0.999 || adam.eps != 1e-15)
+                throw std::runtime_error("Invalid POPSpa checkpoint: Adam profile disagrees");
+            const std::pair<ParamType, float> learning_rates[] = {
+                {ParamType::Means, params.popspa_means_lr},
+                {ParamType::Scaling, params.popspa_scales_lr},
+                {ParamType::Rotation, params.popspa_quaternions_lr},
+                {ParamType::Opacity, params.popspa_opacities_lr},
+                {ParamType::Sh0, params.popspa_sh0_lr},
+                {ParamType::ShN, params.popspa_shn_lr}};
+            for (const auto& [type, rate] : learning_rates) {
+                const double expected_rate = type == ParamType::Means
+                                                 ? rate * static_cast<double>(model.get_scene_scale())
+                                                 : static_cast<double>(rate);
+                if (!optimizer.has_param_lr(type) || optimizer.get_param_lr(type) != expected_rate)
+                    throw std::runtime_error("Invalid POPSpa checkpoint: Adam learning rate disagrees");
+                const auto step = optimizer.get_step_count(type);
+                // Higher SH coefficients may be inactive during warmup.
+                if (step < 0 || static_cast<uint64_t>(step) > optimizer_age ||
+                    (type != ParamType::ShN && static_cast<uint64_t>(step) != optimizer_age))
+                    throw std::runtime_error("Invalid POPSpa checkpoint: Adam step count disagrees with phase");
+                if (const auto* state = optimizer.get_state(type);
+                    state && type != ParamType::ShN && state->size != rows)
+                    throw std::runtime_error("Invalid POPSpa checkpoint: Adam row count disagrees");
+            }
+        }
+
         [[nodiscard]] lfs::core::SplatTensorAllocator make_checkpoint_tensor_allocator(
             lfs::core::SplatTensorAllocator allocator,
             const std::size_t target_row_capacity) {
@@ -43,18 +158,6 @@ namespace lfs::training {
                     capacity = target_row_capacity;
                 }
                 return allocator(std::move(shape), capacity, dtype, name);
-            };
-        }
-
-        [[nodiscard]] ADMMSparsityOptimizer::Config sparsity_config_from_params(
-            const lfs::core::param::OptimizationParameters& params) {
-            const int start_iteration = static_cast<int>(params.iterations);
-            return {
-                .sparsify_steps = params.enable_sparsity ? std::max(0, params.sparsify_steps) : 0,
-                .init_rho = params.init_rho,
-                .prune_ratio = params.prune_ratio,
-                .update_every = 50,
-                .start_iteration = start_iteration,
             };
         }
 
@@ -77,6 +180,218 @@ namespace lfs::training {
     using lfs::core::CheckpointHeader;
     using lfs::core::has_flag;
 
+    namespace {
+        // The calibration correction field follows the parameter JSON: this tag, the byte length of the
+        // tensor, then the tensor. Readers locate the JSON by its header offset and require the state to
+        // end there, so builds without the field never read these bytes and load the file unchanged.
+        constexpr uint32_t CALIBRATION_CORRECTION_TAG = 0x4C464343; // "LFCC"
+
+        // On true, `file` is positioned after the tag.
+        bool seek_calibration_correction_block(std::istream& file, const CheckpointHeader& header,
+                                               const uint64_t file_size) {
+            uint32_t tag = 0;
+            const uint64_t start = header.params_json_offset + header.params_json_size;
+            if (header.params_json_size == 0 || file_size - start < sizeof(tag))
+                return false;
+            file.clear();
+            file.seekg(static_cast<std::streamoff>(start));
+            file.read(reinterpret_cast<char*>(&tag), sizeof(tag));
+            return file && tag == CALIBRATION_CORRECTION_TAG;
+        }
+
+        lfs::core::Tensor read_calibration_correction_block(std::istream& file, const uint64_t file_size) {
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "calibration correction length");
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
+                throw std::runtime_error("block is cut short");
+            std::string payload(bytes, '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "calibration correction");
+            std::istringstream block(payload, std::ios::binary);
+            lfs::core::Tensor field;
+            block >> field;
+            if (block.tellg() != std::streampos(static_cast<std::streamoff>(bytes)))
+                throw std::runtime_error("block length does not match its tensor");
+            return field;
+        }
+    } // namespace
+
+    bool checkpoint_has_calibration_correction(std::istream& source, const uint64_t source_bytes,
+                                               const CheckpointHeader& header) {
+        return has_flag(header.flags, CheckpointFlags::HAS_CALIBRATION_CORRECTION) ||
+               seek_calibration_correction_block(source, header, source_bytes);
+    }
+
+    namespace {
+        // This cursor visits existing checkpoint sections without materializing the
+        // Gaussian model or its optimizer. The ordinary resume reader is unchanged.
+        template <typename T>
+        T appearance_read(std::istream& source) {
+            T value{};
+            lfs::core::serialization_detail::read_exact(source, &value, sizeof(value), "appearance checkpoint cursor");
+            return value;
+        }
+
+        void appearance_skip(std::istream& source, const uint64_t bytes) {
+            lfs::core::TensorArchiveReader(source).require_remaining_bytes(bytes, "appearance checkpoint cursor");
+            source.seekg(static_cast<std::streamoff>(bytes), std::ios::cur);
+            if (!source)
+                throw std::runtime_error("Cannot seek in appearance checkpoint");
+        }
+
+        void appearance_skip_name(std::istream& source) {
+            const auto bytes = appearance_read<uint32_t>(source);
+            if (bytes > lfs::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
+                throw std::runtime_error("Appearance checkpoint name is too long");
+            appearance_skip(source, bytes);
+        }
+
+        void appearance_skip_optimizer(std::istream& source) {
+            if (appearance_read<uint32_t>(source) != 0x4C464144)
+                throw std::runtime_error("Invalid appearance checkpoint optimizer");
+            const auto version = appearance_read<uint32_t>(source);
+            if (version < 1 || version > 3)
+                throw std::runtime_error("Unsupported appearance checkpoint optimizer version");
+            appearance_skip(source, sizeof(float) * 2 + sizeof(double) * 3 + sizeof(size_t));
+            const auto lr_count = appearance_read<uint32_t>(source);
+            if (lr_count > AdamOptimizer::all_param_types().size())
+                throw std::runtime_error("Invalid appearance checkpoint learning-rate count");
+            for (uint32_t i = 0; i < lr_count; ++i) {
+                appearance_skip_name(source);
+                appearance_skip(source, sizeof(double));
+            }
+            const auto states = appearance_read<uint32_t>(source);
+            if (states > AdamOptimizer::all_param_types().size())
+                throw std::runtime_error("Invalid appearance checkpoint optimizer state count");
+            for (uint32_t i = 0; i < states; ++i) {
+                appearance_skip_name(source);
+                appearance_skip(source, sizeof(int64_t) + sizeof(size_t) * 2);
+                const auto bits = version >= 3 ? appearance_read<int32_t>(source) : 0;
+                if (bits != 0 && bits != 8 && bits != 16)
+                    throw std::runtime_error("Invalid appearance checkpoint moment codec");
+                const int tensors = version == 1 || bits != 0 ? 2 : 4;
+                for (int j = 0; j < tensors; ++j)
+                    lfs::core::TensorArchiveReader(source).skip_tensor();
+            }
+        }
+
+        void appearance_skip_strategy(std::istream& source, const std::string_view strategy) {
+            const auto start = source.tellg();
+            const auto magic = appearance_read<uint32_t>(source);
+            const auto version = appearance_read<uint32_t>(source);
+            if (strategy == "igs+" && magic != 0x4C464947) {
+                // Legacy igs+ checkpoints contain no strategy section.
+                source.seekg(start);
+                return;
+            }
+            if (!((strategy == "mcmc" && magic == 0x4C464D43 && version == 1) ||
+                  (strategy == "mrnf" && magic == 0x4C464252 && version >= 1 && version <= 3) ||
+                  (strategy == "igs+" && magic == 0x4C464947 && version <= 1)))
+                throw std::runtime_error("Unsupported appearance checkpoint strategy");
+            if (appearance_read<uint8_t>(source))
+                appearance_skip_optimizer(source);
+            if (appearance_read<uint8_t>(source)) {
+                if (appearance_read<uint32_t>(source) != 0x4C465345 || appearance_read<uint32_t>(source) != 1)
+                    throw std::runtime_error("Unsupported appearance checkpoint scheduler");
+                appearance_skip(source, sizeof(double));
+                const auto count = appearance_read<uint32_t>(source);
+                if (count > AdamOptimizer::all_param_types().size())
+                    throw std::runtime_error("Invalid appearance checkpoint scheduler parameter count");
+                appearance_skip(source, count);
+            }
+            if (strategy == "igs+") {
+                appearance_skip(source, sizeof(int64_t) + sizeof(int) * 2);
+                const auto count = appearance_read<uint32_t>(source);
+                appearance_skip(source, uint64_t{count} * sizeof(int64_t));
+            }
+            if (strategy == "igs+" || (strategy == "mrnf" && version >= 2)) {
+                if (appearance_read<uint8_t>(source))
+                    lfs::core::TensorArchiveReader(source).skip_tensor();
+            }
+            if (strategy == "mrnf" && version >= 3)
+                appearance_skip(source, sizeof(double) * 2);
+        }
+
+        void appearance_skip_grid(std::istream& source) {
+            if (appearance_read<uint32_t>(source) != 0x4C464247)
+                throw std::runtime_error("Invalid appearance checkpoint grid");
+            const auto version = appearance_read<uint32_t>(source);
+            if (version < 1 || version > 3)
+                throw std::runtime_error("Unsupported appearance checkpoint grid version");
+            const auto images = appearance_read<int>(source);
+            if (images <= 0)
+                throw std::runtime_error("Invalid appearance checkpoint grid image count");
+            appearance_skip(source, sizeof(int) * 3);
+            if (version == 1) {
+                struct LegacyConfig {
+                    double lr, beta1, beta2, eps;
+                    int warmup_steps;
+                    double warmup_start_factor, final_lr_factor;
+                };
+                appearance_skip(source, sizeof(LegacyConfig));
+            } else {
+                (void)appearance_read<uint32_t>(source);
+                const auto bytes = appearance_read<uint32_t>(source);
+                appearance_skip(source, bytes);
+            }
+            appearance_skip(source, sizeof(int64_t) + sizeof(double) * 2 + sizeof(int));
+            for (int i = 0; i < 3; ++i)
+                lfs::core::TensorArchiveReader(source).skip_tensor();
+            if (version >= 3)
+                appearance_skip(source, uint64_t{static_cast<uint32_t>(images)} * sizeof(int64_t));
+        }
+    } // namespace
+
+    lfs::Result<CheckpointAppearance> load_checkpoint_appearance(
+        std::istream& source, const uint64_t source_bytes) {
+        const auto failure = [](std::string detail) {
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::DataLoss,
+                .domain = lfs::ErrorDomain::Training,
+                .user_message = "Could not restore appearance correction.",
+                .detail = std::move(detail),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        };
+        try {
+            auto header = lfs::core::load_checkpoint_header(source, source_bytes);
+            if (!header)
+                return failure(header.error());
+            CheckpointAppearance result;
+            if (!has_flag(header->flags, CheckpointFlags::HAS_PPISP))
+                return result;
+            source.seekg(sizeof(CheckpointHeader));
+            const auto name_bytes = appearance_read<uint32_t>(source);
+            if (name_bytes == 0 || name_bytes > lfs::core::MAX_CHECKPOINT_STRATEGY_NAME_BYTES)
+                return failure("Invalid appearance checkpoint strategy name");
+            std::string strategy(name_bytes, '\0');
+            lfs::core::serialization_detail::read_exact(source, strategy.data(), name_bytes, "appearance strategy name");
+            lfs::core::SplatData::skip_serialized(source);
+            appearance_skip_strategy(source, lfs::core::param::canonical_strategy_name(strategy));
+            if (has_flag(header->flags, CheckpointFlags::HAS_BILATERAL_GRID))
+                appearance_skip_grid(source);
+            result.ppisp = std::make_unique<PPISP>(1);
+            result.ppisp->deserialize(source);
+            if (has_flag(header->flags, CheckpointFlags::HAS_PPISP_CONTROLLER)) {
+                result.controller = std::make_unique<PPISPControllerPool>(result.ppisp->num_cameras(), 1);
+                result.controller->deserialize(source);
+            }
+            // Publish the restored tensors to the viewport thread only after upload.
+            lfs::core::TensorCompletion completion;
+            completion.include_current_gpu();
+            completion.wait();
+            return result;
+        } catch (const std::exception& error) {
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::DataLoss,
+                .domain = lfs::ErrorDomain::Training,
+                .user_message = "Could not restore appearance correction.",
+                .detail = error.what(),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+    }
+
     lfs::Result<CheckpointStreamResult>
     serialize_checkpoint(
         std::ostream& destination,
@@ -86,7 +401,9 @@ namespace lfs::training {
         const BilateralGrid* bilateral_grid,
         const PPISP* ppisp,
         const PPISPControllerPool* ppisp_controller_pool,
-        const ADMMSparsityOptimizer* sparsity_optimizer) {
+        const POPSpaController* popspa_controller,
+        const AdamOptimizer* popspa_optimizer,
+        const CalibrationCorrection* calibration_correction) {
         try {
             if (iteration < 0) {
                 return checkpoint_stream_error(
@@ -114,16 +431,14 @@ namespace lfs::training {
                     "Cannot serialize checkpoint: Gaussian count is out of bounds",
                     LFS_SOURCE_SITE_CURRENT());
             }
-            const bool save_sparsity =
-                sparsity_optimizer &&
-                sparsity_optimizer->is_initialized();
-            if (save_sparsity) {
-                // The legacy standalone writer used its byte estimate to
-                // validate this invariant before serialization. CKPT is now
-                // embedded directly, so the stream serializer must own the
-                // validation itself.
-                (void)sparsity_optimizer->checkpoint_size_bytes(
-                    model.size());
+            const bool save_popspa = popspa_controller && popspa_controller->is_initialized();
+            if (save_popspa) {
+                if (!popspa_optimizer)
+                    throw std::runtime_error("POPSpa checkpoint requires its dedicated Adam");
+                validate_popspa_checkpoint(*popspa_controller, *popspa_optimizer, params.optimization, model, iteration);
+            } else if (params.optimization.enable_sparsity &&
+                       uint64_t(iteration) > params.optimization.iterations) {
+                throw std::runtime_error("POPSpa checkpoint is missing initialized controller state");
             }
 
             CheckpointHeader header{};
@@ -143,11 +458,15 @@ namespace lfs::training {
                 header.flags =
                     header.flags |
                     CheckpointFlags::HAS_PPISP_CONTROLLER;
-            if (save_sparsity)
-                header.flags =
-                    header.flags | CheckpointFlags::HAS_SPARSITY;
 
             const auto header_pos = destination.tellp();
+            if (save_popspa)
+                header.flags = header.flags | CheckpointFlags::HAS_POPSPA;
+            // Only POPSpa state needs the newer layout; other checkpoints keep the
+            // older version and flags so builds that predate it read them. The
+            // calibration correction field adds no flag (it follows the JSON).
+            header.version = save_popspa ? lfs::core::CHECKPOINT_VERSION_HAS_POPSPA
+                                         : lfs::core::CHECKPOINT_VERSION_FIELDWISE_CONFIGS;
             if (header_pos == std::streampos(-1)) {
                 return checkpoint_stream_error(
                     lfs::ErrorCode::FailedPrecondition,
@@ -198,13 +517,12 @@ namespace lfs::training {
                     "PPISP controller pool staged: {} cameras",
                     ppisp_controller_pool->num_cameras());
             }
-            if (save_sparsity) {
-                sparsity_optimizer->serialize(destination);
-                LOG_DEBUG(
-                    "Sparsity ADMM state staged: {} rows",
-                    sparsity_optimizer->state_size());
+            if (save_popspa) {
+                auto serialized = popspa_controller->serialize(destination);
+                if (!serialized)
+                    return std::move(serialized).error();
+                popspa_optimizer->serialize(destination);
             }
-
             const auto params_pos = destination.tellp();
             if (params_pos == std::streampos(-1)) {
                 return checkpoint_stream_error(
@@ -262,10 +580,26 @@ namespace lfs::training {
             destination.write(
                 params_text.data(),
                 static_cast<std::streamsize>(params_text.size()));
+            const auto json_end = destination.tellp();
+            if (params.optimization.calibration_correction && calibration_correction) {
+                const uint32_t tag = CALIBRATION_CORRECTION_TAG;
+                destination.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+                const auto length_pos = destination.tellp();
+                uint64_t bytes = 0;
+                destination.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+                destination << calibration_correction->field();
+                const auto block_end = destination.tellp();
+                bytes = static_cast<uint64_t>(block_end - length_pos) - sizeof(bytes);
+                destination.seekp(length_pos);
+                destination.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+                destination.seekp(block_end);
+            }
             const auto end_pos = destination.tellp();
             if (!destination ||
+                json_end == std::streampos(-1) ||
                 end_pos == std::streampos(-1) ||
-                end_pos < params_pos) {
+                json_end < params_pos ||
+                end_pos < json_end) {
                 return checkpoint_stream_error(
                     lfs::ErrorCode::DataLoss,
                     "Cannot serialize checkpoint: destination write failed",
@@ -276,7 +610,7 @@ namespace lfs::training {
                 static_cast<std::uint64_t>(
                     static_cast<std::streamoff>(params_pos));
             header.params_json_size =
-                static_cast<std::uint64_t>(end_pos - params_pos);
+                static_cast<std::uint64_t>(json_end - params_pos);
             destination.seekp(header_pos);
             destination.write(
                 reinterpret_cast<const char*>(&header),
@@ -316,8 +650,10 @@ namespace lfs::training {
         BilateralGrid* bilateral_grid,
         PPISP* ppisp,
         PPISPControllerPool* ppisp_controller_pool,
-        ADMMSparsityOptimizer* sparsity_optimizer,
-        lfs::core::SplatTensorAllocator tensor_allocator) {
+        lfs::core::SplatTensorAllocator tensor_allocator,
+        POPSpaController* popspa_controller,
+        AdamOptimizer* popspa_optimizer,
+        CalibrationCorrection* calibration_correction) {
         std::ifstream file;
         if (!lfs::core::open_file_for_read(
                 path, std::ios::binary, file)) {
@@ -328,7 +664,7 @@ namespace lfs::training {
 
         std::error_code size_error;
         const auto file_size =
-            std::filesystem::file_size(path, size_error);
+            lfs::core::native_fs::file_size(path, size_error);
         if (size_error) {
             return std::unexpected(
                 "Failed to inspect checkpoint size: " +
@@ -336,9 +672,10 @@ namespace lfs::training {
         }
         return load_checkpoint(
             file, file_size, strategy, params, bilateral_grid,
-            ppisp, ppisp_controller_pool, sparsity_optimizer,
+            ppisp, ppisp_controller_pool,
             std::move(tensor_allocator),
-            lfs::core::path_to_utf8(path));
+            lfs::core::path_to_utf8(path), nullptr,
+            popspa_controller, popspa_optimizer, calibration_correction);
     }
 
     CheckpointLoadResult load_checkpoint(
@@ -349,12 +686,16 @@ namespace lfs::training {
         BilateralGrid* bilateral_grid,
         PPISP* ppisp,
         PPISPControllerPool* ppisp_controller_pool,
-        ADMMSparsityOptimizer* sparsity_optimizer,
         lfs::core::SplatTensorAllocator tensor_allocator,
         const std::string_view source_name,
-        lfs::core::SplatData* preloaded_model) {
+        lfs::core::SplatData* preloaded_model,
+        POPSpaController* popspa_controller,
+        AdamOptimizer* popspa_optimizer,
+        CalibrationCorrection* calibration_correction) {
         try {
             const auto load_started = std::chrono::steady_clock::now();
+            if (bool(popspa_controller) != bool(popspa_optimizer))
+                return std::unexpected("POPSpa checkpoint load requires paired controller and Adam destinations");
             const auto milliseconds = [](const auto begin, const auto end) {
                 return std::chrono::duration<double, std::milli>(end - begin).count();
             };
@@ -393,12 +734,24 @@ namespace lfs::training {
             // Load params from checkpoint up front so strategy internals can be synced before deserialization.
             const auto strategy_state_pos = file.tellg();
             auto loaded_params = params;
+            auto saved_optimization = loaded_params.optimization;
+            // Builds with both methods saved "opacity_admm" or "popspa". Builds
+            // before POPSpa saved neither that key nor popspa_* settings; current
+            // builds save only the popspa_* settings.
+            bool saved_admm_sparsity = false;
             if (header.params_json_size > 0) {
                 file.seekg(static_cast<std::streamoff>(header.params_json_offset));
                 std::string params_str(header.params_json_size, '\0');
                 file.read(params_str.data(), static_cast<std::streamsize>(header.params_json_size));
                 if (!file)
                     return std::unexpected("Invalid checkpoint: truncated parameter JSON");
+                if (const auto saved = nlohmann::json::parse(params_str, nullptr, false);
+                    saved.is_object() && saved.contains("optimization") && saved.at("optimization").is_object()) {
+                    const auto& optimization = saved.at("optimization");
+                    const auto method = optimization.find("sparsity_method");
+                    saved_admm_sparsity = method != optimization.end() ? *method != "popspa"
+                                                                       : !optimization.contains("popspa_target_count");
+                }
 
                 const auto cli_data_path =
                     loaded_params.dataset.data_path;
@@ -428,6 +781,7 @@ namespace lfs::training {
                     loaded_params.optimization.bg_color;
 
                 loaded_params = lfs::core::parse_checkpoint_params_json(params_str, std::move(loaded_params));
+                saved_optimization = loaded_params.optimization;
 
                 if (!cli_data_path.empty())
                     loaded_params.dataset.data_path = cli_data_path;
@@ -497,6 +851,12 @@ namespace lfs::training {
                 lfs::core::SplatData::skip_serialized(file);
                 loaded_model = std::move(*preloaded_model);
                 reused_preloaded_model = true;
+                // A preloaded model is a plain copy of the scene's, and the commit below swaps it into the scene
+                // while the viewer may draw; the viewer renders only tensors in the caller's storage.
+                if (auto migrated = migrateTrainingModelToAllocator(loaded_params, loaded_model, tensor_allocator);
+                    !migrated) {
+                    throw std::runtime_error(migrated.error());
+                }
             } else {
                 loaded_model.deserialize(
                     file,
@@ -516,11 +876,16 @@ namespace lfs::training {
             // its camera hull and far-field mask during initialization. Adopting
             // a candidate without cameras would disable those protections.
             loaded_strategy->set_training_dataset(strategy.get_training_dataset());
+            // The saved strategy state fits the cap it was saved under; the trainer cuts the rows over a lower one once loaded.
+            auto strategy_params = loaded_params.optimization;
+            if (strategy_params.max_cap > 0 &&
+                (saved_optimization.max_cap == 0 || saved_optimization.max_cap > strategy_params.max_cap))
+                strategy_params.max_cap = saved_optimization.max_cap;
             auto* checkpoint_adopter = dynamic_cast<ICheckpointStateAdopter*>(&strategy);
             if (checkpoint_adopter && checkpoint_adopter->has_checkpoint_runtime_state())
-                loaded_strategy->initialize(loaded_params.optimization);
+                loaded_strategy->initialize(strategy_params);
             else
-                loaded_strategy->set_optimization_params(loaded_params.optimization);
+                loaded_strategy->set_optimization_params(strategy_params);
             const auto strategy_initialized_at = std::chrono::steady_clock::now();
             loaded_strategy->deserialize(file);
             const auto strategy_deserialized_at = std::chrono::steady_clock::now();
@@ -578,26 +943,61 @@ namespace lfs::training {
                 LOG_WARN("PPISP controller pool requested but not in checkpoint - using fresh state");
             }
 
-            // Sparsity ADMM state (if present in checkpoint)
-            std::unique_ptr<ADMMSparsityOptimizer> loaded_sparsity;
+            // Opacity ADMM state written by older builds is consumed and dropped.
             const bool has_sparsity =
                 header.version >= lfs::core::CHECKPOINT_VERSION_HAS_SPARSITY &&
                 has_flag(header.flags, CheckpointFlags::HAS_SPARSITY);
             if (has_sparsity) {
-                if (sparsity_optimizer) {
-                    auto parsed = std::make_unique<ADMMSparsityOptimizer>(
-                        sparsity_config_from_params(loaded_params.optimization));
-                    parsed->deserialize(file);
-                    if (parsed->state_size() != static_cast<size_t>(loaded_model.size()))
-                        throw std::runtime_error("Invalid checkpoint: sparsity ADMM state does not match model count");
-                    loaded_sparsity = std::move(parsed);
-                } else {
-                    if (ADMMSparsityOptimizer::consume_checkpoint(file) !=
-                        static_cast<size_t>(loaded_model.size())) {
-                        throw std::runtime_error("Invalid checkpoint: sparsity ADMM state does not match model count");
-                    }
-                    LOG_WARN("Checkpoint has sparsity ADMM state but none provided - skipping data");
+                if (consume_legacy_admm_state(file) != static_cast<size_t>(loaded_model.size()))
+                    throw std::runtime_error("Invalid checkpoint: sparsity ADMM state does not match model count");
+                LOG_WARN("Checkpoint carries opacity ADMM state from an older version; it is no longer used");
+            }
+
+            const bool has_popspa = has_flag(header.flags, CheckpointFlags::HAS_POPSPA);
+            std::unique_ptr<POPSpaController> loaded_popspa;
+            std::unique_ptr<AdamOptimizer> loaded_popspa_optimizer;
+            if (has_popspa) {
+                if (header.params_json_size == 0)
+                    throw std::runtime_error("Invalid POPSpa checkpoint: missing saved parameters");
+                if (saved_optimization.popspa_seed != loaded_params.optimization.popspa_seed ||
+                    saved_optimization.popspa_ssim_weight != loaded_params.optimization.popspa_ssim_weight)
+                    throw std::runtime_error("Invalid POPSpa checkpoint: resume overrides change seed or photometric loss");
+                loaded_popspa = std::make_unique<POPSpaController>();
+                auto parsed = loaded_popspa->deserialize(file);
+                if (!parsed)
+                    throw std::runtime_error(lfs::format_for_developer(parsed.error()));
+                loaded_popspa_optimizer = std::make_unique<AdamOptimizer>(loaded_model, AdamConfig{});
+                loaded_popspa_optimizer->deserialize(file);
+                // Gradients are transient and absent from checkpoint payloads.
+                // Materialize every resident group before the commit so an empty
+                // first view still advances the full Adam state after resume.
+                for (const auto type : AdamOptimizer::all_param_types()) {
+                    if (type == ParamType::ShN && loaded_model.max_sh_coeffs_rest() == 0)
+                        continue;
+                    (void)loaded_popspa_optimizer->get_grad(type);
                 }
+                validate_popspa_checkpoint(*loaded_popspa, *loaded_popspa_optimizer,
+                                           saved_optimization, loaded_model, header.iteration);
+                validate_popspa_checkpoint(*loaded_popspa, *loaded_popspa_optimizer,
+                                           loaded_params.optimization, loaded_model, header.iteration);
+            } else if (loaded_params.optimization.enable_sparsity &&
+                       (has_sparsity || uint64_t(header.iteration) > loaded_params.optimization.iterations)) {
+                if (!saved_admm_sparsity)
+                    throw std::runtime_error("Invalid POPSpa checkpoint: missing controller state");
+                // Saved during or after opacity ADMM sparsification. That phase no
+                // longer exists, so resume the model without sparsification.
+                LOG_WARN("Checkpoint was saved during opacity ADMM sparsification, which is no longer supported; "
+                         "resuming without sparsification");
+                loaded_params.optimization.enable_sparsity = false;
+            }
+
+            // Files with the flag carry the field as a bare tensor in front of the parameter JSON.
+            core::Tensor loaded_correction;
+            if (has_flag(header.flags, CheckpointFlags::HAS_CALIBRATION_CORRECTION)) {
+                if (calibration_correction)
+                    file >> loaded_correction;
+                else
+                    core::TensorArchiveReader(file).skip_tensor();
             }
 
             // Reserve capacity for densification after the checkpoint params are resolved.
@@ -611,6 +1011,25 @@ namespace lfs::training {
             } else if (!file) {
                 throw std::runtime_error("Invalid checkpoint: truncated serialized state");
             }
+
+            // The field only continues a fit, so a damaged block costs the field and nothing else.
+            if (calibration_correction && !has_flag(header.flags, CheckpointFlags::HAS_CALIBRATION_CORRECTION) &&
+                seek_calibration_correction_block(file, header, file_size)) {
+                try {
+                    loaded_correction = read_calibration_correction_block(file, file_size);
+                } catch (const std::exception& error) {
+                    LOG_WARN("Calibration correction checkpoint block is damaged ({}); starting from zero", error.what());
+                    loaded_correction = {};
+                }
+            }
+            if (calibration_correction && loaded_correction.is_valid() &&
+                (loaded_correction.shape() != calibration_correction->field().shape() ||
+                 loaded_correction.dtype() != core::DataType::Float32)) {
+                LOG_WARN("Calibration correction checkpoint grid or camera count differs; starting from zero");
+                loaded_correction = {};
+            }
+            if (loaded_correction.is_valid())
+                loaded_correction = loaded_correction.cuda();
 
             const size_t max_cap = static_cast<size_t>(loaded_params.optimization.max_cap);
             if (max_cap > loaded_model.size()) {
@@ -651,11 +1070,17 @@ namespace lfs::training {
                          ppisp_controller_pool->num_cameras(),
                          ppisp_controller_pool->get_learning_rate());
             }
-            if (loaded_sparsity) {
-                sparsity_optimizer->adopt_checkpoint_state(*loaded_sparsity);
-                LOG_INFO("Sparsity ADMM state restored: {} rows", sparsity_optimizer->state_size());
-            } else if (sparsity_optimizer && !has_sparsity) {
-                sparsity_optimizer->reset();
+            if (calibration_correction) {
+                if (loaded_correction.is_valid())
+                    calibration_correction->field() = std::move(loaded_correction);
+                else
+                    calibration_correction->field().zero_();
+            }
+            if (popspa_controller && loaded_popspa) {
+                popspa_controller->adopt_checkpoint_state(*loaded_popspa);
+                popspa_optimizer->adopt_checkpoint_state(*loaded_popspa_optimizer);
+            } else if (popspa_controller) {
+                popspa_controller->reset();
             }
 
             LOG_INFO("Checkpoint loaded: {} ({} Gaussians, iter {})",

@@ -3,7 +3,7 @@
 
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/event_bridge/localization_manager.hpp"
-#include "core/event_bus.hpp"
+#include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "core/services.hpp"
 #include "gui/film_strip_renderer.hpp"
@@ -59,6 +59,9 @@ namespace {
         EXPECT_EQ(native.reconstruction_fallback, "abort");
         EXPECT_TRUE(native.path.empty());
         EXPECT_TRUE(native.include_provenance);
+        EXPECT_EQ(native.codec, "h264");
+        EXPECT_EQ(state.videoExportRequest(1280, 720, 30, 18, "hevc.mp4", false, "hevc").codec, "hevc");
+        EXPECT_EQ(state.videoExportRequest(1280, 720, 30, 18, "av1.mp4", false, "av1").codec, "av1");
 
         state.reconstruction = {.backend_id = "missing", .preset_id = "quality", .fallback = lfs::io::video::VideoReconstructionFallback::Native};
         const auto request = state.videoExportRequest(1280, 720, 48, 22, "export.mp4", false);
@@ -97,6 +100,10 @@ namespace {
         EXPECT_FLOAT_EQ(actual.z, expected.z);
     }
 
+    float quaternionAngle(const glm::quat& a, const glm::quat& b) {
+        return 2.0f * std::acos(std::clamp(std::abs(glm::dot(glm::normalize(a), glm::normalize(b))), 0.0f, 1.0f));
+    }
+
     struct TempJsonPath {
         std::filesystem::path path = std::filesystem::temp_directory_path() /
                                      std::format("sequencer-regression-{}.json",
@@ -115,7 +122,6 @@ namespace {
                 previous_home_ = previous;
             setHome(temporary_.path.string().c_str());
             lfs::event::EventBridge::instance().clear_all();
-            lfs::core::event::bus().clear_all();
             lfs::vis::services().clear();
             lfs::vis::op::undoHistory().clear();
             ASSERT_TRUE(lfs::event::LocalizationManager::getInstance().initialize(
@@ -125,7 +131,6 @@ namespace {
         void TearDown() override {
             lfs::vis::op::undoHistory().clear();
             lfs::vis::services().clear();
-            lfs::core::event::bus().clear_all();
             lfs::event::EventBridge::instance().clear_all();
             lfs::event::LocalizationManager::getInstance().reset();
             setHome(previous_home_ ? previous_home_->c_str() : nullptr);
@@ -324,15 +329,17 @@ namespace {
         EXPECT_EQ(controller.timeline().getKeyframeById(deleted), nullptr);
     }
 
-    TEST_F(SequencerHistoryRegressionTest, ProtectedAndMissingDeleteCommandsDoNotCreateHistory) {
+    TEST_F(SequencerHistoryRegressionTest, FirstKeyDeleteIsOneUndoStepAndMissingDeleteAddsNone) {
         lfs::vis::VisualizerImpl viewer(options());
         auto& controller = viewer.getGuiManager()->sequencerUI().controller();
         const auto first = controller.addKeyframe(makeKeyframe(0.0f));
         auto& history = lfs::vis::op::undoHistory();
         lfs::core::events::cmd::SequencerDeleteKeyframe{.keyframe_index = 0}.emit();
+        EXPECT_EQ(controller.timeline().getKeyframeById(first), nullptr);
         lfs::core::events::cmd::SequencerDeleteKeyframe{.keyframe_index = 99}.emit();
+        ASSERT_EQ(history.undoCount(), 1u);
+        ASSERT_TRUE(history.undo().success);
         EXPECT_NE(controller.timeline().getKeyframeById(first), nullptr);
-        EXPECT_EQ(history.undoCount(), 0u);
     }
 
     TEST_F(SequencerHistoryRegressionTest, GroupedControllerDeletionIsOneUndoStep) {
@@ -342,12 +349,22 @@ namespace {
         controller.addKeyframe(makeKeyframe(0.0f));
         const auto second = controller.addKeyframe(makeKeyframe(1.0f));
         const auto third = controller.addKeyframe(makeKeyframe(2.0f));
-        {
-            lfs::vis::op::TransactionGuard transaction("Delete Keyframes");
-            ASSERT_TRUE(controller.removeKeyframeById(second));
-            ASSERT_TRUE(controller.removeKeyframeById(third));
-            transaction.commit();
-        }
+        size_t notifications = 0;
+        lfs::event::ScopedHandler handlers;
+        handlers.subscribe<lfs::core::events::state::KeyframeListChanged>([&](const auto& event) {
+            ++notifications;
+            EXPECT_EQ(event.count, controller.timeline().realKeyframeCount());
+        });
+        EXPECT_FALSE(controller.removeKeyframesById({}));
+        const std::array missing{lfs::sequencer::INVALID_KEYFRAME_ID};
+        EXPECT_FALSE(controller.removeKeyframesById(missing));
+        EXPECT_EQ(notifications, 0u);
+        EXPECT_EQ(history.undoCount(), 0u);
+        const std::array to_delete{third, second, third};
+        ASSERT_TRUE(controller.removeKeyframesById(to_delete));
+        EXPECT_EQ(notifications, 1u);
+        EXPECT_EQ(controller.timeline().getKeyframeById(second), nullptr);
+        EXPECT_EQ(controller.timeline().getKeyframeById(third), nullptr);
         ASSERT_EQ(history.undoCount(), 1u);
         ASSERT_TRUE(history.undo().success);
         EXPECT_NE(controller.timeline().getKeyframeById(second), nullptr);
@@ -1086,6 +1103,80 @@ namespace {
         }
     }
 
+    TEST(SequencerTimelineRegressionTest, RevealClipRoundTripsAndClampsProgress) {
+        Timeline timeline;
+        timeline.setRevealClip(lfs::sequencer::RevealClip{2.0f, 5.0f, 0.2f});
+        Timeline loaded;
+        ASSERT_TRUE(loaded.loadFromJson(timeline.saveToJson()));
+        ASSERT_TRUE(loaded.revealClip().has_value());
+        EXPECT_FLOAT_EQ(loaded.revealClip()->progress(1.0f), 0.0f);
+        EXPECT_FLOAT_EQ(loaded.revealClip()->progress(3.5f), 0.5f);
+        EXPECT_FLOAT_EQ(loaded.revealClip()->progress(6.0f), 1.0f);
+        EXPECT_FLOAT_EQ(loaded.revealClip()->softness, 0.2f);
+        EXPECT_EQ(loaded.revealClip()->effect, lfs::sequencer::RevealEffect::Spread);
+        for (const auto effect : {lfs::sequencer::RevealEffect::Magic, lfs::sequencer::RevealEffect::Spread,
+                                  lfs::sequencer::RevealEffect::Unroll, lfs::sequencer::RevealEffect::Twister,
+                                  lfs::sequencer::RevealEffect::Rain, lfs::sequencer::RevealEffect::Unveil,
+                                  lfs::sequencer::RevealEffect::LightEdge, lfs::sequencer::RevealEffect::Rainbow,
+                                  lfs::sequencer::RevealEffect::DarkToLight, lfs::sequencer::RevealEffect::Distortion,
+                                  lfs::sequencer::RevealEffect::CameraLight}) {
+            timeline.setRevealClip(lfs::sequencer::RevealClip{2.0f, 5.0f, 0.2f, effect});
+            ASSERT_TRUE(loaded.loadFromJson(timeline.saveToJson()));
+            EXPECT_EQ(loaded.revealClip()->effect, effect);
+        }
+        auto legacy = timeline.saveToJson();
+        legacy["reveal_clip"]["extension"] = true;
+        legacy["reveal_clip"].erase("effect");
+        ASSERT_TRUE(loaded.loadFromJson(legacy));
+        EXPECT_EQ(loaded.revealClip()->effect, lfs::sequencer::RevealEffect::Spread);
+        auto invalid_effect = legacy;
+        invalid_effect["reveal_clip"]["effect"] = 12;
+        EXPECT_FALSE(loaded.loadFromJson(invalid_effect));
+        EXPECT_EQ(loaded.revealClip()->effect, lfs::sequencer::RevealEffect::Spread);
+        auto invalid = loaded.saveToJson();
+        invalid["reveal_clip"]["end"] = 1.0f;
+        EXPECT_FALSE(loaded.loadFromJson(invalid));
+        ASSERT_TRUE(loaded.revealClip().has_value());
+        EXPECT_FLOAT_EQ(loaded.revealClip()->end, 5.0f);
+        loaded.setClipDuration(1.0f);
+        EXPECT_FLOAT_EQ(loaded.clipDuration(), 5.0f);
+        loaded.clear();
+        EXPECT_FALSE(loaded.revealClip().has_value());
+    }
+
+    TEST(SequencerTimelineRegressionTest, CustomRevealRequiresExactlyOneValidAssetAndLoadsAtomically) {
+        const auto asset = lfs::core::generate_uuid_v4();
+        lfs::sequencer::RevealClip clip{1.0f, 4.0f, 0.2f, lfs::sequencer::RevealEffect::Custom, asset};
+        Timeline timeline;
+        timeline.setRevealClip(clip);
+        const auto saved = timeline.saveToJson();
+        EXPECT_EQ(saved["reveal_clip"]["shader_id"], asset.to_string());
+        Timeline loaded;
+        ASSERT_TRUE(loaded.loadFromJson(saved));
+        EXPECT_EQ(loaded.revealClip(), clip);
+        for (const auto& bad : std::vector<nlohmann::json>{{{"effect", 12}},
+                                                           {{"shader_id", "invalid"}},
+                                                           {{"shader_id", nullptr}},
+                                                           {{"shader_id", lfs::core::Uuid{}.to_string()}},
+                                                           {{"effect", 2}},
+                                                           {{"effect", 13}},
+                                                           {{"effect", 12.5}},
+                                                           {{"softness", 0}},
+                                                           {{"start", 5}}}) {
+            auto invalid = saved;
+            invalid["reveal_clip"].update(bad);
+            if (bad == nlohmann::json{{"effect", 12}})
+                invalid["reveal_clip"].erase("shader_id");
+            EXPECT_FALSE(loaded.loadFromJson(invalid)) << invalid.dump();
+            EXPECT_EQ(loaded.saveToJson(), saved);
+        }
+        clip.effect = lfs::sequencer::RevealEffect::Spread;
+        EXPECT_FALSE(clip.validate());
+        clip.shader_id.reset();
+        EXPECT_TRUE(clip.validate());
+        EXPECT_FALSE(clip.toJson().contains("shader_id"));
+    }
+
     TEST(SequencerTimelineRegressionTest, SaveSkipsSyntheticLoopPoint) {
         Timeline timeline;
 
@@ -1151,6 +1242,181 @@ namespace {
                 }
             }
         }
+    }
+
+    TEST(SequencerTimelineRegressionTest, SavedCameraPathDoesNotFlipMidSegment) {
+        const std::array times{0.0f, 5.065666198730469f, 12.063790321350098f};
+        const std::array rotations{
+            glm::quat{0.7606963515281677f, -0.0820314958691597f, -0.6401920318603516f, -0.06903663277626038f},
+            glm::quat{0.7713736295700073f, -0.015757152810692787f, -0.6360547542572021f, -0.012992939911782742f},
+            glm::quat{0.308904767036438f, -0.04253435879945755f, 0.9412603378295898f, 0.1296059787273407f}};
+        Timeline timeline;
+        for (size_t i = 0; i < times.size(); ++i) {
+            auto keyframe = makeKeyframe(times[i]);
+            keyframe.rotation = rotations[i];
+            keyframe.easing = EasingType::LINEAR;
+            timeline.addKeyframe(keyframe);
+        }
+        for (size_t i = 0; i < times.size(); ++i) {
+            SCOPED_TRACE(times[i]);
+            EXPECT_NEAR(quaternionAngle(timeline.evaluate(times[i]).rotation, rotations[i]), 0.0f, 2.0e-3f);
+        }
+        auto previous = timeline.evaluate(times[1]).rotation;
+        for (int i = 1; i <= 840; ++i) {
+            const float time = times[1] + (times[2] - times[1]) * static_cast<float>(i) / 840.0f;
+            SCOPED_TRACE(time);
+            const auto current = timeline.evaluate(time).rotation;
+            EXPECT_TRUE(std::isfinite(current.w) && std::isfinite(current.x) &&
+                        std::isfinite(current.y) && std::isfinite(current.z));
+            EXPECT_NEAR(glm::length(current), 1.0f, 1.0e-5f);
+            EXPECT_LT(quaternionAngle(previous, current), glm::radians(1.0f));
+            previous = current;
+        }
+        for (int mask = 1; mask < 8; ++mask) {
+            Timeline equivalent;
+            for (size_t i = 0; i < times.size(); ++i) {
+                auto keyframe = makeKeyframe(times[i]);
+                keyframe.rotation = (mask & (1 << i)) ? -rotations[i] : rotations[i];
+                keyframe.easing = EasingType::LINEAR;
+                equivalent.addKeyframe(keyframe);
+            }
+            for (const float time : {8.555f, 8.56f, 10.0f}) {
+                SCOPED_TRACE(std::format("mask {} time {}", mask, time));
+                EXPECT_NEAR(quaternionAngle(timeline.evaluate(time).rotation, equivalent.evaluate(time).rotation), 0.0f, 2.0e-3f);
+            }
+        }
+    }
+
+    TEST(SequencerTimelineRegressionTest, ConstantOrientationDollyRemainsFixed) {
+        Timeline timeline;
+        const auto orientation = glm::angleAxis(glm::radians(60.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+        for (int i = 0; i < 3; ++i) {
+            auto keyframe = makeKeyframe(static_cast<float>(i), {0.0f, 0.0f, -static_cast<float>(i)});
+            keyframe.rotation = i == 1 ? -orientation : orientation;
+            keyframe.easing = EasingType::LINEAR;
+            timeline.addKeyframe(keyframe);
+        }
+        for (const float time : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f}) {
+            SCOPED_TRACE(time);
+            const auto state = timeline.evaluate(time);
+            EXPECT_TRUE(std::isfinite(state.rotation.w));
+            EXPECT_NEAR(glm::length(state.rotation), 1.0f, 1.0e-5f);
+            EXPECT_NEAR(quaternionAngle(state.rotation, orientation), 0.0f, 2.0e-3f);
+        }
+    }
+
+    TEST(SequencerTimelineRegressionTest, HoldThenTurnAndEvenYawStaySmooth) {
+        Timeline hold;
+        Timeline yaw;
+        for (int i = 0; i < 4; ++i) {
+            auto keyframe = makeKeyframe(static_cast<float>(i));
+            keyframe.easing = EasingType::LINEAR;
+            keyframe.rotation = glm::angleAxis(glm::radians(i < 2 ? 45.0f : 85.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+            hold.addKeyframe(keyframe);
+            keyframe.rotation = glm::angleAxis(glm::radians(15.0f + 20.0f * i), glm::vec3(0.0f, 1.0f, 0.0f));
+            yaw.addKeyframe(keyframe);
+        }
+        const auto held = glm::angleAxis(glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+        for (const float time : {0.25f, 0.5f, 0.75f}) {
+            SCOPED_TRACE(time);
+            EXPECT_LT(quaternionAngle(hold.evaluate(time).rotation, held), glm::radians(4.0f));
+        }
+        for (const float time : {1.25f, 1.5f, 1.75f}) {
+            SCOPED_TRACE(time);
+            const auto expected = glm::angleAxis(glm::radians(15.0f + 20.0f * time), glm::vec3(0.0f, 1.0f, 0.0f));
+            EXPECT_NEAR(quaternionAngle(yaw.evaluate(time).rotation, expected), 0.0f, 2.0e-3f);
+        }
+    }
+
+    TEST(SequencerTimelineRegressionTest, FocalLengthStaysWithinEachKeyedSegment) {
+        Timeline timeline;
+        const std::array focal_lengths{200.0f, 15.0f, 15.0f, 200.0f};
+        for (size_t i = 0; i < focal_lengths.size(); ++i) {
+            auto keyframe = makeKeyframe(static_cast<float>(i), {}, focal_lengths[i]);
+            keyframe.easing = EasingType::LINEAR;
+            timeline.addKeyframe(keyframe);
+        }
+        for (size_t segment = 0; segment + 1 < focal_lengths.size(); ++segment) {
+            for (const float fraction : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f}) {
+                SCOPED_TRACE(std::format("segment {} fraction {}", segment, fraction));
+                const float focal = timeline.evaluate(static_cast<float>(segment) + fraction).focal_length_mm;
+                EXPECT_GE(focal, std::min(focal_lengths[segment], focal_lengths[segment + 1]));
+                EXPECT_LE(focal, std::max(focal_lengths[segment], focal_lengths[segment + 1]));
+                const auto [fx, fy] = lfs::rendering::computePixelFocalLengths({1920, 1080}, focal);
+                EXPECT_TRUE(std::isfinite(fx) && fx > 0.0f);
+                EXPECT_TRUE(std::isfinite(fy) && fy > 0.0f);
+            }
+        }
+    }
+
+    TEST(SequencerTimelineRegressionTest, CameraPoseUsesCubicCurves) {
+        std::vector<Keyframe> keyframes{
+            makeKeyframe(0.0f, {0.0f, 0.0f, 0.0f}, 10.0f),
+            makeKeyframe(1.0f, {1.0f, 0.0f, 0.0f}, 20.0f),
+            makeKeyframe(2.0f, {3.0f, 0.0f, 0.0f}, 100.0f),
+            makeKeyframe(3.0f, {4.0f, 0.0f, 0.0f}, 110.0f)};
+        for (size_t index = 0; index < keyframes.size(); ++index) {
+            keyframes[index].rotation = glm::angleAxis(glm::radians(15.0f + 35.0f * static_cast<float>(index)), glm::vec3(0.0f, 1.0f, 0.0f));
+            keyframes[index].easing = EasingType::LINEAR;
+        }
+        keyframes[2].rotation = -keyframes[2].rotation;
+
+        const auto at_key = lfs::sequencer::interpolateSpline(keyframes, 1.0f);
+        expectVec3Eq(at_key.position, keyframes[1].position);
+        EXPECT_FLOAT_EQ(at_key.focal_length_mm, keyframes[1].focal_length_mm);
+        EXPECT_NEAR(quaternionAngle(at_key.rotation, keyframes[1].rotation), 0.0f, 1.0e-5f);
+
+        const auto curved = lfs::sequencer::interpolateSpline(keyframes, 1.25f);
+        EXPECT_NEAR(curved.focal_length_mm, 34.166667f, 1.0e-4f);
+        EXPECT_NE(curved.focal_length_mm, 40.0f);
+        EXPECT_NEAR(glm::length(curved.rotation), 1.0f, 1.0e-5f);
+        EXPECT_TRUE(std::isfinite(curved.rotation.w));
+
+        auto equivalent_signs = keyframes;
+        equivalent_signs[2].rotation = -equivalent_signs[2].rotation;
+        const auto equivalent_curve = lfs::sequencer::interpolateSpline(equivalent_signs, 1.25f);
+        EXPECT_NEAR(quaternionAngle(curved.rotation, equivalent_curve.rotation), 0.0f, 1.0e-5f);
+
+        constexpr float epsilon = 1.0e-3f;
+        const auto before = lfs::sequencer::interpolateSpline(keyframes, 1.0f - epsilon);
+        const auto after = lfs::sequencer::interpolateSpline(keyframes, 1.0f + epsilon);
+        EXPECT_NEAR(glm::length(before.rotation), 1.0f, 1.0e-5f);
+        EXPECT_NEAR(glm::length(after.rotation), 1.0f, 1.0e-5f);
+        EXPECT_LT(quaternionAngle(before.rotation, after.rotation), 1.0e-2f);
+    }
+
+    TEST(SequencerTimelineRegressionTest, LoopClosureUsesCyclicSplineNeighbors) {
+        std::vector<Keyframe> keyframes{
+            makeKeyframe(0.0f, {0.0f, 0.0f, 0.0f}, 30.0f),
+            makeKeyframe(1.0f, {2.0f, 0.0f, 0.0f}, 40.0f),
+            makeKeyframe(2.0f, {0.0f, 2.0f, 0.0f}, 60.0f)};
+        for (size_t index = 0; index < keyframes.size(); ++index) {
+            keyframes[index].rotation = glm::angleAxis(glm::radians(45.0f * static_cast<float>(index)), glm::vec3(0.0f, 1.0f, 0.0f));
+            keyframes[index].easing = EasingType::LINEAR;
+        }
+        auto loop_point = keyframes.front();
+        loop_point.time = 3.0f;
+        loop_point.is_loop_point = true;
+        keyframes.push_back(loop_point);
+
+        constexpr float epsilon = 1.0e-3f;
+        const auto seam = lfs::sequencer::interpolateSpline(keyframes, 0.0f);
+        const auto before = lfs::sequencer::interpolateSpline(keyframes, 3.0f - epsilon);
+        const auto after = lfs::sequencer::interpolateSpline(keyframes, epsilon);
+        expectVec3Eq(seam.position, keyframes.front().position);
+        EXPECT_FLOAT_EQ(seam.focal_length_mm, keyframes.front().focal_length_mm);
+        EXPECT_NEAR(glm::length((seam.position - before.position) / epsilon -
+                                (after.position - seam.position) / epsilon),
+                    0.0f, 1.0e-2f);
+        constexpr float lens_step = 1.0e-2f;
+        const float lens_before = lfs::sequencer::interpolateSpline(keyframes, 3.0f - lens_step).focal_length_mm;
+        const float lens_before2 = lfs::sequencer::interpolateSpline(keyframes, 3.0f - 2.0f * lens_step).focal_length_mm;
+        const float lens_after = lfs::sequencer::interpolateSpline(keyframes, lens_step).focal_length_mm;
+        const float lens_after2 = lfs::sequencer::interpolateSpline(keyframes, 2.0f * lens_step).focal_length_mm;
+        const float left_tangent = (3.0f * seam.focal_length_mm - 4.0f * lens_before + lens_before2) / (2.0f * lens_step);
+        const float right_tangent = (-3.0f * seam.focal_length_mm + 4.0f * lens_after - lens_after2) / (2.0f * lens_step);
+        EXPECT_NEAR(left_tangent, right_tangent, 3.0e-2f);
+        EXPECT_NEAR(quaternionAngle(before.rotation, seam.rotation), quaternionAngle(seam.rotation, after.rotation), 2.0e-4f);
     }
 
     TEST(SequencerTimelineRegressionTest, SortingOrderedKeysAndAddingLoopPointKeepEqualTimeOrder) {
@@ -1385,6 +1651,43 @@ namespace {
         EXPECT_FALSE(timeline.loadFromJson(file.path.string()));
         ASSERT_EQ(timeline.realKeyframeCount(), 1u);
         EXPECT_FLOAT_EQ(timeline.getKeyframe(0)->time, 9.0f);
+    }
+
+    TEST(SequencerTimelineRegressionTest, ExplicitZeroClipDurationClampsLikeTheSetter) {
+        const nlohmann::json keyframes = nlohmann::json::array({
+            {{"time", 0.0f},
+             {"position", {0.0f, 0.0f, 4.0f}},
+             {"rotation", {1.0f, 0.0f, 0.0f, 0.0f}},
+             {"focal_length_mm", 35.0f},
+             {"easing", static_cast<int>(EasingType::LINEAR)}},
+            {{"time", 0.0f},
+             {"position", {0.4f, 0.0f, 4.0f}},
+             {"rotation", {1.0f, 0.0f, 0.0f, 0.0f}},
+             {"focal_length_mm", 35.0f},
+             {"easing", static_cast<int>(EasingType::LINEAR)}},
+        });
+
+        Timeline reference;
+        reference.addKeyframe(makeKeyframe(0.0f, {0.0f, 0.0f, 4.0f}));
+        reference.addKeyframe(makeKeyframe(0.0f, {0.4f, 0.0f, 4.0f}));
+        reference.setClipDuration(0.0f);
+
+        Timeline explicit_zero;
+        ASSERT_TRUE(explicit_zero.loadFromJson({
+            {"version", 4},
+            {"clip_duration", 0.0f},
+            {"keyframes", keyframes},
+        }));
+        EXPECT_FLOAT_EQ(explicit_zero.clipDuration(), lfs::sequencer::MIN_CLIP_DURATION_SECONDS);
+        EXPECT_FLOAT_EQ(explicit_zero.clipDuration(), reference.clipDuration());
+        EXPECT_EQ(explicit_zero.realKeyframeCount(), 2u);
+
+        Timeline missing_duration;
+        ASSERT_TRUE(missing_duration.loadFromJson({
+            {"version", 4},
+            {"keyframes", keyframes},
+        }));
+        EXPECT_FLOAT_EQ(missing_duration.clipDuration(), lfs::sequencer::DEFAULT_CLIP_DURATION_SECONDS);
     }
 
     TEST(SequencerTimelineRegressionTest, LoadNormalizesCameraAndAnimationQuaternions) {
@@ -2264,10 +2567,12 @@ namespace {
             auto* element = document_->GetElementById(id);
             ASSERT_NE(element, nullptr);
             ASSERT_TRUE(element->IsVisible(true));
-            const auto origin = row()->GetAbsoluteOffset();
-            const auto x = element->GetAbsoluteOffset(Rml::BoxArea::Border).x;
-            row()->SetScrollLeft(row()->GetScrollLeft() + x - origin.x);
+            auto origin = row()->GetAbsoluteOffset();
+            auto* body = document_->GetElementById("body");
+            const auto y = element->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+            body->SetScrollTop(body->GetScrollTop() + y - body->GetAbsoluteOffset().y);
             context_->Update();
+            origin = row()->GetAbsoluteOffset();
             EXPECT_GE(element->GetAbsoluteOffset(Rml::BoxArea::Border).x, origin.x - 1.0f);
             EXPECT_LE(right(element), origin.x + row()->GetClientWidth() + 1.0f);
             EXPECT_GE(element->GetAbsoluteOffset(Rml::BoxArea::Border).y, origin.y - 1.0f);
@@ -2279,15 +2584,13 @@ namespace {
         Rml::ElementDocument* document_ = nullptr;
     };
 
-    TEST_F(SequencerToolbarLayoutTest, OverflowControlsRemainReachable) {
+    TEST_F(SequencerToolbarLayoutTest, GroupedControlsRemainReachableWithoutHorizontalScrolling) {
         for (const auto& language : {"en", "de"}) {
             for (const auto [width, scale] : {std::pair{1240, 1.0f}, {600, 1.0f}, {1240, 2.0f}}) {
                 SCOPED_TRACE(std::format("{} width={} scale={}", language, width, scale));
                 load(width, scale, language);
-                ASSERT_GT(row()->GetScrollWidth(), row()->GetClientWidth());
-                // A scroll range without a visible affordance still leaves these controls unreachable.
-                ASSERT_GT(row()->GetOffsetHeight() - row()->GetClientHeight(), 2.0f * scale);
-                for (const auto* id : {"quality-scrub", "btn-export", "btn-clear", "btn-dock-toggle", "btn-play"})
+                EXPECT_LE(row()->GetScrollWidth(), row()->GetClientWidth() + 1.0f);
+                for (const auto* id : {"btn-export", "btn-path-menu", "btn-dock-toggle", "btn-play"})
                     expectReachable(id);
             }
         }
@@ -2297,15 +2600,15 @@ namespace {
         load(1040, 2.0f, "en", 286);
         document_->GetElementById("duration")->SetInnerRML(" / 0:01.00");
         context_->Update();
-        for (const auto* id : {"btn-play", "btn-speed", "sequence-fps-field", "quality-scrub",
-                               "btn-export", "btn-clear", "btn-dock-toggle"})
+        for (const auto* id : {"btn-play", "btn-speed", "btn-load-sequence",
+                               "btn-export", "btn-path-menu", "btn-dock-toggle"})
             expectReachable(id);
-        auto* last_transport_button = document_->GetElementById("btn-add");
+        auto* last_transport_button = document_->GetElementById("transport");
         auto* display = document_->GetElementById("time-display");
         EXPECT_LE(right(last_transport_button), display->GetAbsoluteOffset(Rml::BoxArea::Border).x);
         EXPECT_LE(right(display), document_->GetElementById("btn-speed")->GetAbsoluteOffset(Rml::BoxArea::Border).x);
 
-        EXPECT_GE(document_->GetElementById("timeline")->GetOffsetHeight(), 112.0f);
+        EXPECT_GE(document_->GetElementById("timeline")->GetOffsetHeight(), 56.0f * 2.0f - 1.0f);
         auto* panel = document_->GetElementById("body");
         auto* strip = document_->GetElementById("film-strip-panel");
         ASSERT_GT(panel->GetScrollHeight(), panel->GetClientHeight());
@@ -2319,17 +2622,46 @@ namespace {
         EXPECT_FLOAT_EQ(strip->GetOffsetHeight(), 112.0f);
     }
 
+    TEST_F(SequencerToolbarLayoutTest, ExportPreferencesDoNotOccupyTheTransportRow) {
+        load(1240);
+        for (const char* id : {"btn-format", "resolution-field", "quality-scrub"})
+            EXPECT_EQ(document_->GetElementById(id), nullptr);
+        ASSERT_NE(document_->GetElementById("btn-export"), nullptr);
+        EXPECT_FALSE(document_->GetElementById("btn-export")->IsClassSet("disabled"));
+        expectReachable("btn-export");
+    }
+
     TEST_F(SequencerToolbarLayoutTest, WideToolbarNeedsNoScrollingAndKeepsTimelinePosition) {
         load(2400);
         EXPECT_FLOAT_EQ(row()->GetScrollWidth(), row()->GetClientWidth());
         EXPECT_FLOAT_EQ(row()->GetScrollLeft(), 0.0f);
-        EXPECT_FLOAT_EQ(row()->GetBox().GetSize(Rml::BoxArea::Content).y, 36.0f);
+        EXPECT_LE(row()->GetOffsetHeight(), 40.0f);
         const auto timeline_y = document_->GetElementById("timeline")->GetAbsoluteOffset().y;
-        for (const auto* id : {"btn-play", "quality-scrub", "btn-export", "btn-clear", "btn-dock-toggle"})
+        for (const auto* id : {"btn-play", "btn-export", "btn-path-menu", "btn-dock-toggle"})
             expectReachable(id);
         load(1240);
-        EXPECT_FLOAT_EQ(document_->GetElementById("timeline")->GetAbsoluteOffset().y, timeline_y);
+        EXPECT_GE(document_->GetElementById("timeline")->GetAbsoluteOffset().y, timeline_y);
+        load(600);
+        EXPECT_GT(row()->GetOffsetHeight(), 40.0f);
+        EXPECT_GE(document_->GetElementById("timeline")->GetAbsoluteOffset().y,
+                  row()->GetAbsoluteOffset().y + row()->GetOffsetHeight());
     }
+    TEST_F(SequencerToolbarLayoutTest, AllLocalesKeepSemanticGroupsAndOptionsReachable) {
+        for (const auto* language : {"en", "it", "de", "es", "fr", "ja", "ko", "nl", "pl", "zh"}) {
+            for (const auto [width, scale] : {std::pair{600, 1.0f}, {1040, 2.0f}, {2400, 1.0f}}) {
+                SCOPED_TRACE(std::format("{} {} {}", language, width, scale));
+                load(width, scale, language, 640);
+                EXPECT_EQ(document_->GetElementById("btn-speed")->GetParentNode()->GetId(), "playback-controls");
+                EXPECT_EQ(document_->GetElementById("btn-add")->GetParentNode()->GetId(), "editing-controls");
+                EXPECT_EQ(document_->GetElementById("sequence-fps-field")->GetParentNode()->GetId(), "file-controls");
+                EXPECT_LE(row()->GetScrollWidth(), row()->GetClientWidth() + 1.0f);
+                for (const auto* id : {"btn-play", "btn-speed", "btn-add", "btn-snap-options", "btn-preview-options",
+                                       "btn-camera-aspect", "btn-path-menu", "btn-load-sequence", "btn-export"})
+                    expectReachable(id);
+            }
+        }
+    }
+
     TEST_F(SequencerToolbarLayoutTest, RecordsLayoutUpdateCost) {
         load(1240);
         std::array<double, 7> batches;
@@ -2576,4 +2908,315 @@ namespace lfs::vis {
         std::sort(samples.begin(), samples.end());
         RecordProperty("median_position_ns", std::to_string(samples[samples.size() / 2]));
     }
+} // namespace lfs::vis
+
+namespace lfs::vis {
+
+    class SequencerFrameIntegrityTest : public ::SequencerHistoryRegressionTest {
+    protected:
+        static constexpr size_t FRAME_COUNT = 66;
+
+        void populate(VisualizerImpl& viewer) {
+            auto& manager = *viewer.getSceneManager();
+            auto& scene = manager.getScene();
+            auto& sequencer = viewer.getGuiManager()->sequencerUI();
+            std::vector<std::filesystem::path> paths;
+            std::vector<std::string> names;
+            std::vector<core::Uuid> uuids;
+            for (size_t i = 0; i < FRAME_COUNT; ++i) {
+                const auto name = std::format("frame_{}", i);
+                const auto path = temporary_.path / (name + ".ply");
+                const auto id = scene.addSplat(name, lfs::test::licht::make_splat(1));
+                ASSERT_NE(id, core::NULL_NODE);
+                const auto uuid = scene.getNodeById(id)->uuid;
+                manager.setPlyPath(uuid, path);
+                paths.push_back(path);
+                names.push_back(name);
+                uuids.push_back(uuid);
+                sequencer.loaded_ply_sequence_frames_.push_back(i);
+            }
+            sequencer.controller().setPlySequence(temporary_.path, "sequence", std::move(paths),
+                                                  std::move(names), 1.0f, {}, std::move(uuids));
+            sequencer.ply_stream_states_.assign(FRAME_COUNT, gui::SequencerUIManager::PlyStreamFrameState::Resident);
+            sequencer.last_ply_sequence_frame_ = 1;
+        }
+
+        static void evict(VisualizerImpl& viewer) {
+            (void)viewer.getGuiManager()->sequencerUI().evictPlySequenceFrames(0, {});
+        }
+
+        static void unload(VisualizerImpl& viewer, const size_t frame) {
+            auto& sequencer = viewer.getGuiManager()->sequencerUI();
+            (void)viewer.getSceneManager()->getScene().swapNodeModel(std::format("frame_{}", frame), nullptr);
+            std::erase(sequencer.loaded_ply_sequence_frames_, frame);
+            sequencer.ply_stream_states_[frame] = gui::SequencerUIManager::PlyStreamFrameState::Empty;
+        }
+
+        // Delivers a streamed frame through the production drain, which loads it and then evicts.
+        static void stream(VisualizerImpl& viewer, const size_t frame) {
+            auto& sequencer = viewer.getGuiManager()->sequencerUI();
+            gui::SequencerUIManager::PlyStreamResult result;
+            result.generation = sequencer.ply_stream_generation_.load();
+            result.frame_index = frame;
+            result.model = lfs::test::licht::make_splat(1);
+            {
+                std::lock_guard lock(sequencer.ply_stream_mutex_);
+                sequencer.ply_stream_completed_.push_back(std::move(result));
+            }
+            sequencer.drainPlySequenceStream();
+        }
+
+        static void selectOnly(core::Scene& scene, const size_t index) {
+            std::vector<int> values(scene.getSelectionGaussianCount(), 0);
+            values.at(index) = 1;
+            auto mask = core::Tensor::from_vector(values, core::TensorShape{values.size()}, core::Device::CPU)
+                            .to(core::DataType::UInt8);
+            scene.setSelectionMask(std::make_shared<core::Tensor>(std::move(mask)));
+        }
+
+        static size_t residentCount(VisualizerImpl& viewer) {
+            return viewer.getGuiManager()->sequencerUI().loaded_ply_sequence_frames_.size();
+        }
+
+        static bool isLoaded(VisualizerImpl& viewer, const size_t frame) {
+            const auto& loaded = viewer.getGuiManager()->sequencerUI().loaded_ply_sequence_frames_;
+            return std::ranges::find(loaded, frame) != loaded.end();
+        }
+
+        void expectRejectedImportPreservesState(VisualizerImpl& viewer,
+                                                const std::filesystem::path& directory) {
+            auto& sequencer = viewer.getGuiManager()->sequencerUI();
+            auto& controller = sequencer.controller();
+            auto& scene = viewer.getSceneManager()->getScene();
+            sequencer.ui_state_.sequence_fps = 7.0f;
+            controller.seek(2.0f);
+            controller.play();
+            const auto* sequence = controller.plySequence();
+            const auto* frames = sequence->frames.data();
+            const auto* model = scene.getNode("frame_65")->model.get();
+            const auto playhead = controller.playhead();
+            const auto loaded = sequencer.loaded_ply_sequence_frames_;
+            const auto states = sequencer.ply_stream_states_;
+            const auto generation = sequencer.ply_stream_generation_.load();
+            const auto result = sequencer.loadPlySequenceFromDirectory(directory, 12.0f);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error().code(), lfs::ErrorCode::InvalidArgument);
+            EXPECT_EQ(controller.plySequence(), sequence);
+            EXPECT_EQ(controller.plySequence()->frames.data(), frames);
+            EXPECT_FLOAT_EQ(controller.plySequenceFps(), 1.0f);
+            EXPECT_FLOAT_EQ(sequencer.ui_state_.sequence_fps, 7.0f);
+            EXPECT_FLOAT_EQ(controller.playhead(), playhead);
+            EXPECT_TRUE(controller.isPlaying());
+            EXPECT_EQ(sequencer.last_ply_sequence_frame_, 1u);
+            EXPECT_EQ(sequencer.loaded_ply_sequence_frames_, loaded);
+            EXPECT_EQ(sequencer.ply_stream_states_, states);
+            EXPECT_EQ(sequencer.ply_stream_generation_.load(), generation);
+            ASSERT_NE(scene.getNode("frame_65"), nullptr);
+            EXPECT_EQ(scene.getNode("frame_65")->model.get(), model);
+        }
+
+        static void stopStreaming(VisualizerImpl& viewer) {
+            viewer.getGuiManager()->sequencerUI().stopPlySequenceStreaming();
+        }
+    };
+
+    TEST_F(SequencerFrameIntegrityTest, EvictionPreservesEditedFramesAndStillReclaimsCleanFrames) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto* edited = scene.getNode("frame_65");
+        ASSERT_NE(edited, nullptr);
+        const auto* original = edited->model.get();
+        scene.markPayloadDiverged(edited->id);
+        evict(viewer);
+        EXPECT_EQ(edited->model.get(), original);
+        EXPECT_TRUE(edited->payload_diverged);
+        EXPECT_EQ(residentCount(viewer), 64u);
+        EXPECT_EQ(scene.getNode("frame_64")->model, nullptr);
+        EXPECT_EQ(scene.getNode("frame_63")->model, nullptr);
+        EXPECT_NE(scene.getNode("frame_0")->model, nullptr);
+        EXPECT_NE(scene.getNode("frame_1")->model, nullptr);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, RenamedEditedFramesAreProtectedByUuid) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto* frame = scene.getNode("frame_65");
+        const auto* original = frame->model.get();
+        scene.markPayloadDiverged(frame->id);
+        ASSERT_TRUE(scene.renameNode(frame->id, "renamed_frame"));
+        evict(viewer);
+        EXPECT_EQ(frame->model.get(), original);
+        EXPECT_EQ(residentCount(viewer), 64u);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, EvictionPreservesSelectedFrameAndItsMaskAcrossOffsetChanges) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        unload(viewer, 64);
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto* selected = scene.getNode("frame_65");
+        const auto* original = selected->model.get();
+        selectOnly(scene, FRAME_COUNT - 2);
+        stream(viewer, 64);
+        EXPECT_EQ(selected->model.get(), original);
+        EXPECT_EQ(residentCount(viewer), 64u);
+        const auto slices = scene.capturePerNodeSelectionSlices();
+        ASSERT_EQ(slices.size(), 1u);
+        ASSERT_TRUE(slices.contains(selected->uuid));
+        EXPECT_EQ(slices.at(selected->uuid).count_nonzero(), 1u);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, SelectionSurvivesAnEarlierFrameStreamingIn) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        unload(viewer, 0);
+        auto& scene = viewer.getSceneManager()->getScene();
+        const auto* selected = scene.getNode("frame_65");
+        const auto* original = selected->model.get();
+        selectOnly(scene, FRAME_COUNT - 2);
+        // Looping playback streams the first frame back in ahead of every other node.
+        stream(viewer, 0);
+        EXPECT_NE(scene.getNode("frame_0")->model, nullptr);
+        EXPECT_EQ(selected->model.get(), original);
+        const auto slices = scene.capturePerNodeSelectionSlices();
+        ASSERT_EQ(slices.size(), 1u);
+        ASSERT_TRUE(slices.contains(selected->uuid));
+        EXPECT_EQ(slices.at(selected->uuid).count_nonzero(), 1u);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, FramesWithoutANodeLeaveTheResidentSet) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        auto& scene = viewer.getSceneManager()->getScene();
+        scene.removeNode("frame_30");
+        evict(viewer);
+        EXPECT_FALSE(isLoaded(viewer, 30));
+        EXPECT_EQ(residentCount(viewer), 64u);
+        EXPECT_EQ(scene.getNode("frame_65")->model, nullptr);
+        EXPECT_NE(scene.getNode("frame_64")->model, nullptr);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, EvictionPreservesFramesWhoseSourceChanged) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        auto& manager = *viewer.getSceneManager();
+        auto& scene = manager.getScene();
+        const auto* frame = scene.getNode("frame_65");
+        const auto* original = frame->model.get();
+        manager.setPlyPath(frame->uuid, temporary_.path / "replacement.ply");
+        evict(viewer);
+        EXPECT_EQ(frame->model.get(), original);
+        EXPECT_EQ(residentCount(viewer), 64u);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, EvictionPreservesFramesWithoutSourceMetadata) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        auto& manager = *viewer.getSceneManager();
+        const auto* frame = manager.getScene().getNode("frame_65");
+        const auto* original = frame->model.get();
+        manager.clearPlyPath(frame->uuid);
+        evict(viewer);
+        EXPECT_EQ(frame->model.get(), original);
+        EXPECT_EQ(residentCount(viewer), 64u);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, ProtectedFramesMayExceedTheSoftBudget) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        auto& scene = viewer.getSceneManager()->getScene();
+        for (size_t i = 0; i < FRAME_COUNT; ++i)
+            scene.markPayloadDiverged(scene.getNode(std::format("frame_{}", i))->id);
+        evict(viewer);
+        EXPECT_EQ(residentCount(viewer), FRAME_COUNT);
+        for (size_t i = 0; i < FRAME_COUNT; ++i)
+            EXPECT_NE(scene.getNode(std::format("frame_{}", i))->model, nullptr);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, MissingImportDirectoryPreservesActiveSequence) {
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        expectRejectedImportPreservesState(viewer, temporary_.path / "missing");
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, ImportFileInsteadOfDirectoryPreservesActiveSequence) {
+        const auto path = temporary_.path / "not_a_directory.ply";
+        std::ofstream(path) << "not a directory";
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        expectRejectedImportPreservesState(viewer, path);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, EmptyImportDirectoryPreservesActiveSequence) {
+        const auto directory = temporary_.path / "empty";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        expectRejectedImportPreservesState(viewer, directory);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, DirectoryWithoutPlyFilesPreservesActiveSequence) {
+        const auto directory = temporary_.path / "other_files";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        std::ofstream(directory / "frame.txt") << "not a PLY";
+        ASSERT_TRUE(std::filesystem::create_directory(directory / "nested.ply"));
+        VisualizerImpl viewer(options());
+        populate(viewer);
+        expectRejectedImportPreservesState(viewer, directory);
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, DanglingPlyLinkDoesNotRejectTheImport) {
+        const auto directory = temporary_.path / "with_dangling_link";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        std::ofstream(directory / "frame_1.ply") << "invalid payload";
+        std::ofstream(directory / "frame_3.ply") << "invalid payload";
+        std::error_code ec;
+        std::filesystem::create_symlink(directory / "missing.ply", directory / "frame_2.ply", ec);
+        if (ec)
+            GTEST_SKIP() << "symbolic links unavailable: " << ec.message();
+        VisualizerImpl viewer(options());
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        ASSERT_TRUE(sequencer.loadPlySequenceFromDirectory(directory, 12.0f));
+        stopStreaming(viewer);
+        const auto* sequence = sequencer.controller().plySequence();
+        ASSERT_NE(sequence, nullptr);
+        ASSERT_EQ(sequence->frames.size(), 2u);
+        EXPECT_EQ(sequence->frames[0].path, directory / "frame_1.ply");
+        EXPECT_EQ(sequence->frames[1].path, directory / "frame_3.ply");
+    }
+
+    TEST_F(SequencerFrameIntegrityTest, AcceptedImportKeepsAsynchronousDecodeAndFrameOrder) {
+        const auto directory = temporary_.path / "incoming";
+        ASSERT_TRUE(std::filesystem::create_directory(directory));
+        // Discovery succeeds before decoding: invalid payloads remain worker errors.
+        std::ofstream(directory / "frame_2.PLY") << "invalid payload";
+        std::ofstream(directory / "frame_10.ply") << "invalid payload";
+        std::ofstream(directory / "ignored.txt") << "ignored";
+        VisualizerImpl viewer(options());
+        auto& manager = *viewer.getSceneManager();
+        const auto old_name = manager.addGeneratedSplatNode(lfs::test::licht::make_splat(1), "old", "old", false);
+        ASSERT_FALSE(old_name.empty());
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        ASSERT_TRUE(sequencer.loadPlySequenceFromDirectory(directory, 12.0f));
+        stopStreaming(viewer);
+        const auto* sequence = sequencer.controller().plySequence();
+        ASSERT_NE(sequence, nullptr);
+        ASSERT_EQ(sequence->frames.size(), 2u);
+        EXPECT_EQ(sequence->frames[0].path, directory / "frame_10.ply");
+        EXPECT_EQ(sequence->frames[1].path, directory / "frame_2.PLY");
+        EXPECT_FLOAT_EQ(sequence->fps, 12.0f);
+        EXPECT_EQ(manager.getScene().getNode(old_name), nullptr);
+        const auto* container = manager.getScene().getNodeByUuid(sequence->node_uuid);
+        ASSERT_NE(container, nullptr);
+        EXPECT_EQ(container->children.size(), 2u);
+        for (const auto& frame : sequence->frames) {
+            const auto* node = manager.getScene().getNodeByUuid(frame.node_uuid);
+            ASSERT_NE(node, nullptr);
+            EXPECT_EQ(node->model, nullptr);
+            EXPECT_EQ(manager.getPlyPath(node->uuid), frame.path);
+        }
+    }
+
 } // namespace lfs::vis

@@ -19,18 +19,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#ifdef LFS_PYTHON_RUNTIME_EXPORTS
-#define LFS_PYTHON_RUNTIME_API __declspec(dllexport)
-#else
-#define LFS_PYTHON_RUNTIME_API __declspec(dllimport)
-#endif
-#else
-#define LFS_PYTHON_RUNTIME_API
-#endif
+#include "python_runtime_api.hpp"
 
 namespace lfs::core {
     class IOperatorCallbacks;
@@ -307,6 +300,9 @@ namespace lfs::python {
         void (*draw_modals)() = nullptr;
         bool (*has_modals)() = nullptr;
 
+        // Panels: unloads the plugin that registered a panel; false if no plugin owns it.
+        bool (*unload_panel_plugin)(const char* panel_id) = nullptr;
+
         // Toolbar
 
         // Lifecycle
@@ -332,6 +328,7 @@ namespace lfs::python {
 
     LFS_PYTHON_RUNTIME_API void set_visualizer(vis::Visualizer* viewer);
     LFS_PYTHON_RUNTIME_API vis::Visualizer* get_visualizer();
+    LFS_PYTHON_RUNTIME_API void markProjectSessionChapterCommitted(std::string_view chapter);
 
     LFS_PYTHON_RUNTIME_API void set_parameter_manager(vis::ParameterManager* pm);
     LFS_PYTHON_RUNTIME_API vis::ParameterManager* get_parameter_manager();
@@ -391,6 +388,12 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API int get_selected_camera_uid();
     LFS_PYTHON_RUNTIME_API bool get_invert_masks();
 
+    // Transient Scene Graph request consumed by the built-in camera-selection panel.
+    LFS_PYTHON_RUNTIME_API void set_camera_selection_operation(std::string operation);
+    LFS_PYTHON_RUNTIME_API std::string get_camera_selection_operation();
+    LFS_PYTHON_RUNTIME_API void set_camera_selection_group_id(uint64_t group_id);
+    LFS_PYTHON_RUNTIME_API uint64_t get_camera_selection_group_id();
+
     // Sequencer visibility
     using IsSequencerVisibleCallback = bool (*)();
     using SetSequencerVisibleCallback = void (*)(bool);
@@ -409,6 +412,7 @@ namespace lfs::python {
         std::string format;
         std::string path;
         std::string error;
+        std::string warning;
     };
 
     struct OverlayImportState {
@@ -504,7 +508,7 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API void toggle_system_console();
 
     // Sequencer UI state access (for Python modification)
-    // Must match layout of vis::gui::panels::SequencerUIState
+    // Mirrored explicitly by VisualizerImpl; this is not a layout alias.
     struct SequencerUIStateData {
         bool show_camera_path = true;
         bool snap_to_grid = false;
@@ -522,6 +526,10 @@ namespace lfs::python {
         int framerate = 30;
         int quality = 18;
         int selected_keyframe = -1;
+        int camera_width = 16;
+        int camera_height = 9;
+        int framerate_denominator = 1;
+        int export_fit = 0;
     };
 
     using GetSequencerUIStateCallback = std::function<SequencerUIStateData*()>;
@@ -702,9 +710,17 @@ namespace lfs::python {
         void* (*get_context)(void* host);
         void (*set_foreground)(void* host, bool fg);
         void (*set_floating)(void* host, bool floating);
+        void (*set_window_presentation)(void* host, int state);
+        bool (*title_controls_bounds)(void* host, float* bounds);
+        void* (*native_window)(void* host);
+        void* (*native_graphics)(void* host);
+        bool (*external_allowed)(void* host);
+        bool (*restored_external_bounds)(void* host, float* bounds);
+        bool (*configure_external)(void* host, float x, float y, float w, float h, bool desktop_coordinates);
         void (*mark_content_dirty)(void* host);
         void (*set_input_clip_y)(void* host, float y_min, float y_max);
         void (*set_input)(void* host, const void* input);
+        void (*suspend_input)(void* host);
         void (*set_forced_height)(void* host, float h);
         bool (*needs_animation)(void* host);
         bool (*needs_immediate_animation)(void* host);
@@ -809,5 +825,27 @@ namespace lfs::python {
                                                         const float* cam_pos, const float* cam_fwd,
                                                         void* overlay_renderer,
                                                         void* draw_list);
+
+    /**
+     * @brief Set a callback evaluated at an absolute scene clip time.
+     * @param callback Function(clip_time) called with time in seconds.
+     */
+    LFS_PYTHON_RUNTIME_API void set_scene_time_callback(std::function<void(float)> callback);
+
+    /**
+     * @brief Clear the scene-time callback.
+     */
+    LFS_PYTHON_RUNTIME_API void clear_scene_time_callback();
+
+    /**
+     * @brief Call the scene-time callback if set.
+     * @param clip_time Absolute clip time in seconds.
+     */
+    LFS_PYTHON_RUNTIME_API void tick_scene_time_callback(float clip_time);
+
+    /**
+     * @brief Check if a scene-time callback is set.
+     */
+    LFS_PYTHON_RUNTIME_API bool has_scene_time_callback();
 
 } // namespace lfs::python

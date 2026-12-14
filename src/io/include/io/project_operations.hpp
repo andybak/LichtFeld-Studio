@@ -6,13 +6,19 @@
 #include "core/export.hpp"
 #include "io/project_inspector.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
+
+namespace lfs::core {
+    class SplatData;
+} // namespace lfs::core
 
 namespace lfs::io::project {
 
@@ -94,7 +100,7 @@ namespace lfs::io::project {
     // Explicit Contents actions append removals. Legacy reduction still compacts.
     struct ProjectReduceSelection {
         bool compact = true;
-        std::optional<lfs::core::Uuid> checkpoint;
+        std::vector<lfs::core::Uuid> checkpoints;
         std::uint64_t save_generation = 0;
         bool thumbnail = false;
         bool metrics = false;
@@ -128,6 +134,11 @@ namespace lfs::io::project {
         ProjectExportFormat format = ProjectExportFormat::Ply;
         std::uint64_t gaussian_count = 0;
         std::uint64_t bytes_written = 0;
+    };
+
+    struct LFS_IO_API ProjectSplatScene {
+        std::shared_ptr<lfs::core::SplatData> splats;
+        std::size_t node_count = 0;
     };
 
     struct LFS_IO_API ProjectRepairResult {
@@ -178,6 +189,32 @@ namespace lfs::io::project {
     set_dataset_reference(const std::filesystem::path& path,
                           const std::filesystem::path& dataset_dir,
                           bool accept_content_change = false);
+
+    // Write a new untrained project that trains from the file alone: the
+    // parameters, and the dataset folder embedded as embed_dataset_file
+    // embeds it. It has no scene, checkpoint or session state. Files
+    // outside the dataset (background image, PPISP sidecar, the training
+    // initialization file) are referenced like a save references
+    // them, not embedded. The destination must not exist. Its writer lock is
+    // held from the first save until the dataset is embedded; a failed or
+    // canceled embed removes the file again.
+    [[nodiscard]] LFS_IO_API lfs::Result<DatasetEmbedResult>
+    write_training_project(const std::filesystem::path& destination,
+                           ParameterManagerSnapshot parameters,
+                           const std::filesystem::path& dataset_root,
+                           const std::optional<TrainingProjectInitialization>& initialization = std::nullopt,
+                           ProjectOperationProgress progress = {},
+                           ProjectOperationCancel cancel = {});
+
+    // Merge the visible splat nodes of a saved project in project world space:
+    // parent visibility and transforms, the SH degree of each published asset,
+    // applied enabled crops and removal of each source's noise infill.
+    // External RAD sources are fully loaded. keep_lod_tree keeps the tree
+    // of a single untransformed LOD source for outputs that store one.
+    [[nodiscard]] LFS_IO_API lfs::Result<ProjectSplatScene>
+    load_project_splats(const std::filesystem::path& path,
+                        bool keep_lod_tree = false,
+                        ProjectOperationCancel cancel = {});
 
     [[nodiscard]] LFS_IO_API lfs::Result<ProjectExportResult>
     export_project_as(const std::filesystem::path& path,

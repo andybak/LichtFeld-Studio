@@ -28,6 +28,11 @@ namespace lfs::vis::gui::native_panels {
     VideoExtractorPanel::VideoExtractorPanel(lfs::gui::IVideoExtractorWidget* widget)
         : widget_(widget) {}
 
+    void VideoExtractorPanel::suspendInput() {
+        if (widget_)
+            widget_->suspendInput();
+    }
+
     void VideoExtractorPanel::draw(const PanelDrawContext& ctx) {
         (void)ctx;
         if (!widget_)
@@ -44,8 +49,13 @@ namespace lfs::vis::gui::native_panels {
         if (!widget_)
             return {};
         setPanelSpace(request.space);
+        widget_->prepareWindowPresentation(request, ctx);
+        float controls[4];
+        const auto bounds = request.input && request.input->mouse_clicked[0] && widget_->titleControlsBounds(controls)
+                                ? std::optional(PanelDrawBounds{controls[0], controls[1], controls[2], controls[3]})
+                                : std::nullopt;
         if (request.mode == PanelDirectRenderMode::Measure)
-            return {.handled = true, .height = getDirectDrawHeight()};
+            return {.handled = true, .height = getDirectDrawHeight(), .title_controls_bounds = bounds};
 
         setInputClipY(request.clip_y_min, request.clip_y_max);
         setInput(request.input);
@@ -79,7 +89,7 @@ namespace lfs::vis::gui::native_panels {
         setForcedHeight(0.0f);
         setInput(nullptr);
         setInputClipY(-1.0f, -1.0f);
-        return {.handled = handled, .height = height};
+        return {.handled = handled, .height = height, .title_controls_bounds = bounds};
     }
 
     void VideoExtractorPanel::preloadDirect(const float w, const float h,
@@ -126,6 +136,28 @@ namespace lfs::vis::gui::native_panels {
     void VideoExtractorPanel::setPanelSpace(const PanelSpace space) {
         if (widget_)
             widget_->setFloating(space == PanelSpace::Floating);
+    }
+
+    SDL_Window* VideoExtractorPanel::nativeWindow() const {
+        return widget_ ? widget_->nativeWindow() : nullptr;
+    }
+
+    bool VideoExtractorPanel::detachToDesktop(float x, float y, float w, float h) {
+        return widget_ && widget_->detachToDesktop(x, y, w, h);
+    }
+
+    bool VideoExtractorPanel::restoreDesktopWindow() {
+        return widget_ && widget_->restoreDesktopWindow();
+    }
+
+    void VideoExtractorPanel::resetDesktopRestoreState() {
+        if (widget_)
+            widget_->resetDesktopRestoreState();
+    }
+
+    void VideoExtractorPanel::releaseDesktopWindow() {
+        if (widget_)
+            widget_->releaseDesktopWindow();
     }
 
     bool VideoExtractorPanel::needsAnimationFrame() const {

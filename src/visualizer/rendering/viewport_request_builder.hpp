@@ -9,6 +9,8 @@
 #include "render_pass.hpp"
 #include "scene_renderer.hpp"
 #include "viewport_draw_types.hpp"
+#include <optional>
+#include <vector>
 
 namespace lfs::vis {
 
@@ -33,6 +35,9 @@ namespace lfs::vis {
 
     [[nodiscard]] LFS_VIS_API lfs::rendering::PointCloudRenderRequest buildPointCloudRenderRequest(
         const FrameContext& ctx, glm::ivec2 render_size, const std::vector<glm::mat4>& model_transforms);
+    // The request points at model_transforms; a temporary would dangle.
+    lfs::rendering::PointCloudRenderRequest buildPointCloudRenderRequest(
+        const FrameContext&, glm::ivec2, std::vector<glm::mat4>&&) = delete;
 
     // Point renderer request for `frame`: camera, filters, selection and depth
     // view. The caller supplies the points, revisions and deleted mask; the
@@ -46,16 +51,30 @@ namespace lfs::vis {
 
     // Environment background for this frame's camera; `enabled` decides whether it draws.
     [[nodiscard]] LFS_VIS_API ViewportEnvironment buildViewportEnvironment(
-        const FrameContext& ctx, const RenderSettings& settings, bool enabled);
+        const FrameContext& ctx, const RenderSettings& settings, bool enabled,
+        const std::shared_ptr<const std::filesystem::path>& environment_path);
 
     // Visible meshes shaded as the viewport draws them; exports reuse this to match it.
     [[nodiscard]] LFS_VIS_API std::vector<ViewportMeshDrawItem> buildViewportMeshDrawItems(
         const SceneRenderState& scene_state,
         const RenderSettings& settings,
-        const glm::vec3& camera_position);
+        const glm::vec3& camera_backward);
 
-    // Visible splat node shown in a PLY-comparison panel, or null when the
-    // scene has fewer than two visible splat slots.
+    // The transforms argument must outlive the returned request.
+    [[nodiscard]] LFS_VIS_API lfs::rendering::PointCloudRenderRequest buildPointCloudNodeRenderRequest(
+        const FrameContext& ctx, const core::Scene& scene, const core::SceneNode& node,
+        glm::ivec2 render_size, const std::vector<glm::mat4>& transforms);
+
+    struct PlyComparisonNode {
+        const core::SceneNode* node = nullptr;
+        // Combined-model slot of a splat node; empty for point clouds and meshes.
+        std::optional<size_t> splat_slot;
+        // Evaluated mesh the mesh pass draws for a mesh node; null for a splat node.
+        const core::MeshData* mesh = nullptr;
+    };
+
+    // Visible comparison-eligible nodes in depth-first scene-tree order.
+    [[nodiscard]] LFS_VIS_API std::vector<PlyComparisonNode> plyComparisonNodes(const core::Scene& scene);
 
     // Scope scene/crop/ellipsoid/selection overlay state to one visible splat node so
     // a per-node comparison render can use identity transform indices.
@@ -66,6 +85,11 @@ namespace lfs::vis {
         const FrameContext& ctx,
         const core::SceneNode& node,
         int visible_index);
+
+    // Keeps the object record of one slot, for a draw of that slot's model
+    // alone; drops the effect when no binding applies to it.
+    void scopeCustomEffectToSlot(std::optional<lfs::rendering::GaussianCustomEffectState>& effect,
+                                 int visible_index);
 
     struct PlyComparisonDepthSample {
         const core::SceneNode* node = nullptr;

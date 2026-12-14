@@ -18,9 +18,15 @@
 #include "training_snapshot_service.hpp"
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
+
+namespace lfs::io::project {
+    class LazyChunkValue;
+}
 
 namespace lfs::core {
     class Scene;
@@ -41,10 +47,12 @@ namespace lfs::training {
         lfs::core::Uuid save_as_project_uuid = {};
         std::optional<std::filesystem::path>
             source_path;
+        std::shared_ptr<lfs::io::project::ProjectReader> retained_source;
         lfs::io::project::ProjectChapter project;
         lfs::io::project::ReferencesChapter references;
         lfs::io::project::GuiLayoutChapter gui_layout;
         lfs::io::project::ViewSessionChapter view;
+        lfs::io::project::ShaderLibraryChapter shaders;
         lfs::io::project::EditorSessionChapter editor;
         lfs::io::project::SequencerSessionChapter
             sequencer;
@@ -57,10 +65,14 @@ namespace lfs::training {
         lfs::io::project::CommitKind
             durable_commit_kind =
                 lfs::io::project::CommitKind::Explicit;
+        std::array<std::uint64_t, 2> shader_token{};
         bool allow_existing_destination_replacement = false;
         std::optional<
             lfs::io::project::WriterLockLease>
             writer_lock_lease = std::nullopt;
+        // Retain unsaved mask bytes independently of the mutable GUI document.
+        std::vector<std::pair<lfs::core::Uuid, std::shared_ptr<const lfs::io::project::LazyChunkValue>>>
+            camera_mask_sources{};
     };
 
     struct ProjectSnapshotChapters {
@@ -70,8 +82,11 @@ namespace lfs::training {
         lfs::io::project::SelectionChapter selection;
         lfs::io::project::ParameterManagerSnapshot parameters;
         lfs::io::project::SfmObservationCameras sfm_observation_cameras;
+        lfs::io::project::CollisionPayloads collisions;
         std::optional<ProjectSnapshotDocumentContext>
             document_context;
+        // Write a new project holding only this checkpoint, never appending to an existing file.
+        bool standalone = false;
     };
 
     // Detached source of truth captured inside the optimizer safe-point.

@@ -59,7 +59,8 @@ namespace lfs::core::internal {
             mode | (input.dtype() == DataType::UInt8 ? IMAGE_WARP_UINT8 : 0), inverse,
             std::max(8, int(std::ceil(std::max(p.src_fx / p.dst_fx, p.src_fy / p.dst_fy))))};
         const auto context = acquire_vulkan_context();
-        const auto& pipeline = context->pipelines().specialized("image_warp", sizeof(push), {});
+        const std::array constants{uint32_t(push.mode), uint32_t(push.inverse), uint32_t(push.channels), uint32_t(push.quadrature), uint32_t(p.model_type)};
+        const auto& pipeline = context->pipelines().specialized("image_warp", sizeof(push), constants);
         const std::array reads{source, camera_storage};
         std::vector<StorageRef> writes{destination};
         if (mask.is_valid())
@@ -73,7 +74,9 @@ namespace lfs::core::internal {
             *validity = mask.to(DataType::UInt8);
         return output;
     }
-    Tensor VulkanBackendOps::image_undistort(const Tensor& input, const UndistortParams& p, bool mask, ExecContext) {
+    Tensor VulkanBackendOps::image_undistort(const Tensor& input, const UndistortParams& p, bool mask, ExecContext execution) {
+        if (p.view)
+            return image_warp(input, p, mask ? 1 : 0, false, nullptr, execution);
         LFS_FACADE_TRACE(image_undistort);
         Push push{.src_fx = p.src_fx, .src_fy = p.src_fy, .src_cx = p.src_cx, .src_cy = p.src_cy, .dst_fx = p.dst_fx, .dst_fy = p.dst_fy, .dst_cx = p.dst_cx, .dst_cy = p.dst_cy, .sw = p.src_width, .sh = p.src_height, .dw = p.dst_width, .dh = p.dst_height, .model = int(p.model_type), .num_distortion = p.num_distortion, .channels = mask ? 1 : int(input.size(0))};
         std::copy_n(p.distortion, 12, push.distortion);

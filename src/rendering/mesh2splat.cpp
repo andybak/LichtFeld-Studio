@@ -13,6 +13,7 @@
 #include "core/vulkan_queue_sync.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "mesh2splat_shared.hpp"
+#include "rendering/vulkan_buffer_copy.hpp"
 #include "rendering/vulkan_result.hpp"
 #include "rendering/vulkan_wait.hpp"
 
@@ -888,9 +889,7 @@ void main() {
                 auto cmd = beginCommands();
                 if (!cmd)
                     return cmd.error();
-                VkBufferCopy copy{};
-                copy.size = size;
-                vkCmdCopyBuffer(*cmd, staging->buffer, dst.buffer, 1, &copy);
+                copy_buffer_in_pieces(*cmd, staging->buffer, dst.buffer, size);
                 return submitAndWait(*cmd);
             }
 
@@ -1253,10 +1252,11 @@ void main() {
     std::expected<std::unique_ptr<SplatData>, std::string>
     mesh_to_splat(const MeshData& mesh,
                   const Mesh2SplatOptions& options,
-                  Mesh2SplatProgressCallback progress) {
+                  Mesh2SplatProgressCallback progress,
+                  const uint64_t min_output_entries) {
         // The reusable context owns one queue and command pool. Public callers may
         // arrive from the converter, Python, or the GUI task system concurrently.
-        static std::mutex conversion_mutex;
+        static std::recursive_mutex conversion_mutex;
         std::lock_guard conversion_lock(conversion_mutex);
 
         auto report = [&](float pct, const std::string& stage) -> bool {
@@ -1272,7 +1272,8 @@ void main() {
         const float scene_scale = prepared->scene_scale;
         const int res = options.resolution_target;
         const uint64_t triangle_count = prepared->triangle_count;
-        const uint32_t ssbo_entries = prepared->output_capacity;
+        const uint32_t ssbo_entries = static_cast<uint32_t>(
+            std::max<uint64_t>(prepared->output_capacity, min_output_entries));
         const VkDeviceSize ssbo_size = static_cast<VkDeviceSize>(ssbo_entries) * sizeof(GaussianVertex);
 
         LOG_INFO("mesh2splat: Vulkan converter, {} submeshes, {} triangles, resolution={}",
@@ -1625,6 +1626,9 @@ void main() {
         if (num_gaussians == 0)
             return std::unexpected("Conversion produced zero gaussians");
         if (num_gaussians > ssbo_entries) {
+            // More surface than the estimate holds, which would leave holes: the atomic count gives the space it needs.
+            if (min_output_entries == 0)
+                return mesh_to_splat(mesh, options, std::move(progress), num_gaussians);
             LOG_WARN("mesh2splat: atomic counter ({}) exceeds SSBO capacity ({}), clamping", num_gaussians, ssbo_entries);
             num_gaussians = ssbo_entries;
         }
@@ -1641,8 +1645,7 @@ void main() {
         auto read_cmd = ctx.beginCommands();
         if (!read_cmd)
             return std::unexpected(read_cmd.error());
-        VkBufferCopy output_copy{0, 0, readback_size};
-        vkCmdCopyBuffer(*read_cmd, output_buffer->buffer, output_readback->buffer, 1, &output_copy);
+        copy_buffer_in_pieces(*read_cmd, output_buffer->buffer, output_readback->buffer, readback_size);
         if (auto submit_error = ctx.submitAndWait(*read_cmd))
             return std::unexpected(*submit_error);
 
